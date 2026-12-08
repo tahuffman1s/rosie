@@ -50,3 +50,7 @@ pub use install::{install, prune, Updater};
 pub use keys::{keygen, sign_file, verify_file};
 pub use package::{pack, FileEntry, Manifest};
 pub use state::{launch_choice, mark_healthy, rollback, State, MAX_TRIES};
+
+/// The public key Rosie's releases are signed with (minisign, key id 6A9CD19CF1D57778;
+/// also `keys/rosie-release.pub`). CI signs with the `ROSIE_SIGNING_KEY` secret.
+pub const RELEASE_PUBLIC_KEY: &str = "RWR4d9XxnNGcagfOSTaKRaUyBgTtaMvHEDH0d/St+UVjyI9B6euWrN5u";
