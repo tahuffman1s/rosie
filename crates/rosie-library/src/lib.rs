@@ -1,1 +1,246 @@
-//! See docs/DESIGN.md. Owned by its workstream; nothing here yet.
+//! The book library: scans the books folder, reads metadata and covers, keeps them in
+//! SQLite with reading state. See docs/DESIGN.md section 5. Owned by workstream C.
+//!
+//! The types and the `Library` method signatures below are the contract the UI uses;
+//! change them only through workstream C.
+
+use std::path::{Path, PathBuf};
+
+/// Stable id of a book in the database (survives rescans while the file stays put).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BookId(pub i64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    Epub,
+    Pdf,
+    Cbz,
+    Fb2,
+    Mobi,
+}
+
+impl Format {
+    /// By file extension, case-insensitive. `None` for files the library ignores.
+    pub fn from_path(path: &Path) -> Option<Format> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "epub" => Format::Epub,
+            "pdf" => Format::Pdf,
+            "cbz" => Format::Cbz,
+            "fb2" => Format::Fb2,
+            "mobi" | "azw" | "azw3" => Format::Mobi,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Status {
+    New,
+    Reading,
+    Finished,
+}
+
+/// Seconds since the Unix epoch.
+pub type Timestamp = i64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    pub name: String,
+    /// Position in the series (Calibre allows 1.5 and the like).
+    pub index: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Book {
+    pub id: BookId,
+    pub title: String,
+    /// Title for sorting ("Hobbit, The"); from Calibre's title_sort, else derived.
+    pub sort_title: String,
+    /// Display names, in the book's order.
+    pub authors: Vec<String>,
+    pub series: Option<Series>,
+    /// Tags and Calibre collections, together.
+    pub tags: Vec<String>,
+    /// Language code as the book gives it, e.g. "en".
+    pub language: Option<String>,
+    pub format: Format,
+    /// Absolute path of the book file.
+    pub path: PathBuf,
+    /// Cached grey thumbnail at the grid size (PNG), if the book has a cover.
+    pub cover_thumb: Option<PathBuf>,
+    /// Same at the hero (continue reading) size.
+    pub cover_hero: Option<PathBuf>,
+    pub added: Timestamp,
+    pub last_read: Option<Timestamp>,
+    /// 0.0 ..= 1.0
+    pub progress: f32,
+    pub status: Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sort {
+    /// Most recently read first, then most recently added.
+    Recent,
+    Title,
+    /// By first author's sort name, then series order, then sort title.
+    Author,
+    /// Most recently added first.
+    Added,
+}
+
+/// Thumbnail sizes (width, height) in pixels; covers are fit inside, 8-bit grey PNG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbSizes {
+    pub grid: (u32, u32),
+    pub hero: (u32, u32),
+}
+
+impl Default for ThumbSizes {
+    fn default() -> Self {
+        ThumbSizes { grid: (180, 270), hero: (360, 540) }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The books folder, scanned recursively (on the device: /mnt/ext1).
+    pub books_dir: PathBuf,
+    /// The SQLite database file.
+    pub db_path: PathBuf,
+    /// Where thumbnails are cached.
+    pub thumbs_dir: PathBuf,
+    pub thumbs: ThumbSizes,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    /// Files whose metadata could not be read; they are still listed under their file name.
+    pub failed: usize,
+}
+
+/// A group in the by-author, by-series and by-tag views.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    Db(String),
+    NotFound(BookId),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "io: {e}"),
+            Error::Db(e) => write!(f, "database: {e}"),
+            Error::NotFound(id) => write!(f, "no book {}", id.0),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The library. Own it on one thread.
+pub struct Library {
+    inner: imp::Inner,
+}
+
+impl Library {
+    /// Opens (or creates) the database. Does not scan.
+    pub fn open(config: Config) -> Result<Library> {
+        Ok(Library { inner: imp::Inner::open(config)? })
+    }
+
+    /// Incremental scan: new, changed (mtime or size) and removed files.
+    pub fn scan(&mut self) -> Result<ScanReport> {
+        self.inner.scan()
+    }
+
+    pub fn book(&self, id: BookId) -> Result<Book> {
+        self.inner.book(id)
+    }
+
+    /// Books with status Reading, most recently read first.
+    pub fn continue_reading(&self, limit: usize) -> Result<Vec<Book>> {
+        self.inner.continue_reading(limit)
+    }
+
+    /// Most recently added first.
+    pub fn recently_added(&self, limit: usize) -> Result<Vec<Book>> {
+        self.inner.recently_added(limit)
+    }
+
+    pub fn all(&self, sort: Sort) -> Result<Vec<Book>> {
+        self.inner.all(sort)
+    }
+
+    /// Authors with their book counts, by name.
+    pub fn authors(&self) -> Result<Vec<Group>> {
+        self.inner.authors()
+    }
+
+    /// Books of one author, by sort title.
+    pub fn by_author(&self, author: &str) -> Result<Vec<Book>> {
+        self.inner.by_author(author)
+    }
+
+    /// Series with their book counts, by name.
+    pub fn series(&self) -> Result<Vec<Group>> {
+        self.inner.series()
+    }
+
+    /// Books of one series, in series order.
+    pub fn by_series(&self, series: &str) -> Result<Vec<Book>> {
+        self.inner.by_series(series)
+    }
+
+    /// Tags and collections with their book counts, by name.
+    pub fn tags(&self) -> Result<Vec<Group>> {
+        self.inner.tags()
+    }
+
+    /// Books with one tag, by sort title.
+    pub fn by_tag(&self, tag: &str) -> Result<Vec<Book>> {
+        self.inner.by_tag(tag)
+    }
+
+    /// Case-insensitive substring match on title, authors, series and tags; by sort title.
+    pub fn search(&self, query: &str) -> Result<Vec<Book>> {
+        self.inner.search(query)
+    }
+
+    /// Saves reading state: progress 0..=1 and the reader's opaque location string
+    /// (`rosie_reader::Location::to_string`). Sets last_read to now and status to
+    /// Reading (Finished when progress >= 0.999).
+    pub fn set_progress(&mut self, id: BookId, progress: f32, location: &str) -> Result<()> {
+        self.inner.set_progress(id, progress, location)
+    }
+
+    /// The location last saved with `set_progress`.
+    pub fn location(&self, id: BookId) -> Result<Option<String>> {
+        self.inner.location(id)
+    }
+
+    pub fn set_status(&mut self, id: BookId, status: Status) -> Result<()> {
+        self.inner.set_status(id, status)
+    }
+}
+
+mod imp;
