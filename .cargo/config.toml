@@ -1,0 +1,6 @@
+# The device: ARMv7 hard-float, musl, fully static. The linker is the Bootlin
+# toolchain that eros's rootfs/fastfetch.sh unpacks (the eros repository next to this
+# one); ROSIE_ARM_LINKER in the environment is not read by cargo, so change it here.
+[target.armv7-unknown-linux-musleabihf]
+linker = "../eros/third_party/armv7-musl/bin/arm-linux-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=cortex-a7"]

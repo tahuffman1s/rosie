@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["app", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/tahuffman1s/rosie"
+
+[workspace.dependencies]
+rosie-platform = { path = "crates/rosie-platform" }
+rosie-ui = { path = "crates/rosie-ui" }
+rosie-library = { path = "crates/rosie-library" }
+rosie-reader = { path = "crates/rosie-reader" }
+rosie-calibre = { path = "crates/rosie-calibre" }
+rosie-update = { path = "crates/rosie-update" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
