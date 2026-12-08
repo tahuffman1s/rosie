@@ -3,6 +3,11 @@
 Status: design, nothing implemented. No eros boot code has been changed. Every step that
 touches the boot path is tried on a spare card by the lead first.
 
+Note (round 2, `eros/docs/re/bootloader.md`): the boot ROM does not boot from the SD slot
+on this device, so in practice the slots are the eMMC's (same sectors, both currently hold
+the identical stock package). Nothing in the chain is signed, and boot0 keeps two copies at
+eMMC sectors 384 and 512.
+
 ## What the hardware path gives us (from eros `docs/boot.md`, `boot/stub.S`)
 
 - boot0 reads a sunxi-package from sector **32800**; if its additive checksum is bad it

@@ -39,6 +39,7 @@ reference). Blocking std sockets, no async.
   to be explicit).
 - Layout under a root (device: `/mnt/ext1/rosie`): `versions/<ver>/`, `state.json`
   (atomic writes). Keeps current, previous, pending; prunes the rest.
+- Release key: `RELEASE_PUBLIC_KEY` (secret in the GH secret `ROSIE_SIGNING_KEY`).
 - Rollback: `Updater::stage` → `launch_choice` (launcher, before each start; pending
   gets `MAX_TRIES` = 3 starts, then is marked bad and current runs) → `mark_healthy`
   (app, after its first drawn screen) promotes; `rollback` swaps back manually.
@@ -46,13 +47,20 @@ reference). Blocking std sockets, no async.
   pack <dir> <ver> <target> <out>`. Secret key is unencrypted.
 - Tests: `cargo test -p rosie-update` (local HTTP fixture, test key, tamper, wrong key,
   traversal, rollback, pruning).
-- Open: the real public key const; the launcher itself (who owns it: app/B or A);
+- Open: the launcher (owned by A);
   `/mnt/ext1` is FAT, so exec bits come from mount options (`showexec` or an fmask), not
   from the package; check `.minisig` files with the real `minisign` tool.
 
 ## System updates
 
 Design only: `docs/streams/D-system-update.md`.
+
+## Bootloader analysis (round 2: done, analysis only)
+
+`../eros/docs/re/bootloader.md`: stock chain (BROM → boot0 → toc1 package → u-boot →
+kernel), nothing signed, recovery paths, DRAM table (device DDR3 672 MHz vs vendor
+LPDDR3 552), options ranked (stock boot0 + own second stage first). Open: hardware checks
+listed there (SD boot cause, strap `0x01c00024` bit 8).
 
 ## Later rounds
 

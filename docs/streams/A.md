@@ -18,6 +18,11 @@
 eros repository: `rootfs/buildroot/` builds busybox, dropbear, wpa_supplicant, iw,
 zlib from source (Buildroot, musl) into `build/eros-rootfs-buildroot.tar`.
 
+eros repository, round 2: own waveform format EWF (`docs/waveform.md`), tools in
+`tools/waveform/` (wbf -> `waveform/src/` text -> .ewf, DC-balance checker), driver
+reader takes .ewf or .wbf by magic (default still .wbf). Tests:
+`python3 tools/waveform/test_roundtrip.py`, `sh driver/test/run.sh`.
+
 ## How to test
 
     export CARGO_TARGET_DIR=target/A
