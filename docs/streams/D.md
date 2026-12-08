@@ -76,3 +76,11 @@ listed there (SD boot cause, strap `0x01c00024` bit 8).
   optional digest/basic auth; reuse rosie-update's ureq client; needs from B browse and
   search screens, from C an import call taking file + Calibre metadata (the same
   `CalibreBook` shape).
+
+## XR819 Wi-Fi firmware (round 3: done, analysis only)
+
+`../eros/docs/re/xr819-firmware.md`: format (`XR01` records, word-sum check, unsigned),
+ARM9-class core, WSM dispatch map, TX power path, build diffs, SDD decode, a table of
+regulatory control points (channels 1-11, power at or below certified), feasibility.
+Recommendation: keep stock firmware/SDD, enforce US rules in the host driver. Open: the
+device's FCC ID and certified power; frequency/PLL path; SDD calibration blobs.
