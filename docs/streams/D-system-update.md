@@ -1,0 +1,113 @@
+# System updates: A/B boot slots (design only)
+
+Status: design, nothing implemented. No eros boot code has been changed. Every step that
+touches the boot path is tried on a spare card by the lead first.
+
+## What the hardware path gives us (from eros `docs/boot.md`, `boot/stub.S`)
+
+- boot0 reads a sunxi-package from sector **32800**; if its additive checksum is bad it
+  tries **24576**. That checksum test is the *only* selection boot0 makes: a valid
+  package at 32800 always wins.
+- Slot sizes on the card: 24576..32800 = 8224 sectors (**~4.0 MiB**), 32800..49152 =
+  16352 sectors (~8 MiB). A package (stub + zImage + DTB + built-in initramfs) must fit
+  in 4 MiB to be usable in either slot.
+- The stub arms the watchdog (16 s, full reset) and writes RTC general purpose register 2
+  (`0x01c20508`). RTC GP registers survive a watchdog reset (that is how the FEL fallback
+  works today) but not a power loss.
+- The stub cannot write the card; it has no SD driver. boot0 leaves SMHC0 initialised
+  and the card in transfer state when it jumps to the stub.
+
+Names used below: slot **P** (primary, 32800) and slot **F** (fallback, 24576).
+
+## Plan 1 (no stub SD access): "invalidate P to fall back"
+
+The known-good system always ends up in F before P is replaced.
+
+Update, done by Rosie (root, raw access to the card's block device):
+
+1. Download and verify the system package (same minisign key and manifest as app
+   updates, `kind: "system"`, containing `boot.pkg` and optionally `rootfs.img`).
+2. If F is not byte-identical to P, copy P to F, read F back and compare. Now F = running
+   system.
+3. Write the new package into P **with its checksum word zeroed** (all data first, then
+   `fsync`/`BLKFLSBUF`), read back and compare, then write the one sector holding the
+   correct checksum last. A power cut at any point before that last sector leaves P
+   invalid, so boot0 boots F (good). The last write is a single 512-byte sector, which
+   SD cards write atomically in practice.
+4. Write the marker (below) with `state = trial, tries = 0`, then reboot.
+
+Trial and tries counter:
+
+- The marker lives in a reserved sector, e.g. **sector 49150** (just below the raw log
+  area at 49152; needs agreeing with workstream A / the eros layout), two copies with a
+  sequence number and CRC32 so a torn write leaves the older copy valid:
+  `magic "EROSAB01", seq u32, state {good, trial}, tries u8, max_tries u8,
+  p_sha256, f_sha256, crc32`.
+- eros `init` (pid 1, in the initramfs, which runs before anything else) reads the
+  marker. If `state = trial`: increments `tries` and writes the marker; if `tries >
+  max_tries` (3), it zeroes P's checksum word and reboots, so boot0 takes F, then
+  sets `state = good` for F's view (F's init sees P invalid and the marker in trial
+  and records the rollback for Rosie to report).
+- Rosie, after its first drawn screen *and* after the app-level health check, sets
+  `state = good` (the same "healthy" call that app updates use). From then on the next
+  update copies this P into F.
+- Hangs before init: the stub's watchdog resets the device after 16 s. The RTC GP
+  register then holds the FEL flag, so boot0 stops in USB download mode: recovery needs
+  the computer. This is the one hole of Plan 1 (a kernel that never reaches init), and
+  it is why Plan 2 exists. Kernel and DTB changes are the rare part of a system update;
+  rootfs-only updates (below) never hit it.
+
+## Plan 2 (recommended end state): the stub chooses
+
+The stub gains a tiny read-only SD path: SMHC0 is already set up by boot0, so the stub
+only needs CMD18 (multi-block read) with PIO FIFO reads, about 100 lines of assembly or
+freestanding C, and no writes.
+
+- The stub in P becomes a selector. It reads the marker sector and an RTC GP register
+  used as the tries counter (a different register from the FEL flag, and stops arming
+  the FEL flag in normal builds):
+  - `state = good`: boot the kernel image it carries (or the one named "active").
+  - `state = trial` and RTC tries < max: increment the RTC counter, load the *trial*
+    kernel + DTB from the inactive slot with CMD18 into RAM (low 128 MiB, as for FEL
+    loads; reuses the existing `kernel_abs`/`dtb_abs` path), boot it.
+  - `state = trial` and RTC tries >= max: boot the known-good image, pass
+    `eros.rollback=1` on the command line (or a DT chosen property) so Rosie can tell
+    the user.
+- The watchdog stays armed until the kernel's watchdog driver takes over, so a kernel
+  hang ends in a reset that the counter catches: no computer needed.
+- The counter is in RTC (no card writes in the stub). On power loss mid-trial the
+  counter restarts at 0, which only costs extra tries.
+- Rosie clears trial by writing the marker `state = good, active = <new slot>`.
+- The checksum trick from Plan 1 stays as the last resort: a P that does not load at all
+  still falls to F through boot0.
+
+## Root filesystem
+
+The boot package currently carries the built-in initramfs. If the root filesystem
+becomes a separate image (eros `rootfs/`), it gets the same A/B treatment as two image
+files or partitions (`rootfs-a`, `rootfs-b`) on the card; init mounts the one the marker
+names for the slot that booted, and a rootfs-only update needs no boot-path writes at
+all: write the inactive image to a temp file, fsync, verify sha256, rename, flip the
+marker to trial. That is the safe, common case and should come first.
+
+## How Rosie writes the inactive slot safely (both plans)
+
+- Only after the package's minisign signature and every sha256 verify.
+- Refuse unless on mains/battery above 50 % (platform battery API, workstream A).
+- Open the card's raw block device `O_SYNC`; never touch sectors outside
+  [24576, 32800) / [32800, 49152) / the marker sectors; check the package fits the slot
+  (F: 4 MiB) before writing anything.
+- Read back and compare every write; write the commit sector (checksum or marker) last.
+- Keep the downloaded package on the FAT partition until the new system reports good,
+  so a rollback can be retried without a download.
+
+## Needs and open questions
+
+- eros changes (workstream A / lead, spare card): marker sector reservation in the card
+  layout; init reading/writing the marker (Plan 1); stub SD read + selector (Plan 2);
+  a normal build that does not set the FEL flag on every boot.
+- Confirm on hardware that RTC GP registers other than #2 survive watchdog reset and
+  are not used by boot0.
+- Confirm boot0 really falls back on a bad checksum at 32800 (vendor source says so;
+  `boot/test_image.py` could model it).
+- Platform API for Rosie: `raw_card_device()`, battery level, `reboot()`.
