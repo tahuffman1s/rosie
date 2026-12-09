@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rosie-platform.workspace = true
 rosie-ui.workspace = true
+rosie-markdown.workspace = true
 rosie-library.workspace = true
 rosie-reader.workspace = true
 rosie-dict.workspace = true

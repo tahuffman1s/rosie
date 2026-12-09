@@ -839,6 +839,7 @@ impl App {
         crate::settings::refresh(self, p);
         crate::quick::start(self, p);
         crate::settings::start(self, p);
+        crate::timeset::start(self, p);
         self.redraw(p, Change::Screen)?;
         loop {
             // Wake every second only while something is busy; otherwise wake rarely (the Wi-Fi
@@ -886,8 +887,7 @@ impl App {
 
 /// "9:41" from the platform clock.
 fn clock_text(p: &Platform) -> String {
-    let t = p.clock.local();
-    format!("{}:{:02}", t.hour, t.minute)
+    p.clock.time_text()
 }
 
 /// Opens the library under the platform's paths and scans it; if the data folder cannot

@@ -218,19 +218,21 @@ impl Canvas {
     }
 
     fn paint_path(&mut self, path: &Path, grey: u8, stroke: Option<f32>) {
+        let st = stroke.map(|w| Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() });
+        self.paint_path_ex(path, grey, FillRule::Winding, st);
+    }
+
+    fn paint_path_ex(&mut self, path: &Path, grey: u8, rule: FillRule, stroke: Option<Stroke>) {
         let bb = path.bounds();
-        let pad = stroke.map_or(0.0, |w| w / 2.0 + 1.0);
+        let pad = stroke.as_ref().map_or(0.0, |s| s.width * s.miter_limit.max(1.0) / 2.0 + 1.0);
         let bbox = (bb.left() - pad, bb.top() - pad, bb.right() + pad, bb.bottom() + pad);
         self.paint(bbox, grey, |pm, ts| {
             let mut paint = Paint::default();
             paint.set_color(Color::BLACK);
             paint.anti_alias = true;
-            match stroke {
-                None => pm.fill_path(path, &paint, FillRule::Winding, ts, None),
-                Some(w) => {
-                    let st = Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-                    pm.stroke_path(path, &paint, &st, ts, None);
-                }
+            match &stroke {
+                None => pm.fill_path(path, &paint, rule, ts, None),
+                Some(st) => pm.stroke_path(path, &paint, st, ts, None),
             }
         });
     }
@@ -277,6 +279,17 @@ impl Canvas {
 
     pub fn fill_path(&mut self, path: &Path, grey: u8) {
         self.paint_path(path, grey, None);
+    }
+
+    /// Fill with the even-odd rule (`even_odd`) or non-zero winding.
+    pub fn fill_path_rule(&mut self, path: &Path, even_odd: bool, grey: u8) {
+        self.paint_path_ex(path, grey, if even_odd { FillRule::EvenOdd } else { FillRule::Winding }, None);
+    }
+
+    /// Stroke with the given caps and joins.
+    pub fn stroke_path_styled(&mut self, path: &Path, width: f32, cap: LineCap, join: LineJoin, grey: u8) {
+        let st = Stroke { width, line_cap: cap, line_join: join, ..Stroke::default() };
+        self.paint_path_ex(path, grey, FillRule::Winding, Some(st));
     }
 
     /// Stroke with round caps and joins.

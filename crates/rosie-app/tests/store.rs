@@ -53,6 +53,7 @@ fn entry(w: &World, version: &str) -> (IndexEntry, Vec<u8>) {
         sha256: sha,
         size,
         icon_png: None,
+        icon_svg: None,
     };
     (e, bytes)
 }
@@ -178,6 +179,7 @@ fn entry_for(bytes: &[u8]) -> IndexEntry {
         sha256: sha256_hex(bytes),
         size: bytes.len() as u64,
         icon_png: None,
+        icon_svg: None,
     }
 }
 
@@ -213,4 +215,25 @@ fn a_failed_update_keeps_the_old_version() {
     e2.sha256 = "f".repeat(64);
     assert!(install(&e2, &p2, &w.apps, &w.data, ROSIE).is_err());
     assert_eq!(Manifest::load(&w.apps.join("dev.test.hello")).unwrap().version, "1.0.0");
+}
+
+#[test]
+fn index_entry_icon_svg_round_trips_and_stays_compatible() {
+    let mut e = entry_for(b"x");
+    let plain = serde_json::to_string(&e).unwrap();
+    assert!(!plain.contains("icon_svg") && !plain.contains("icon_png"));
+    let back: IndexEntry = serde_json::from_str(&plain).unwrap();
+    assert!(back.icon_svg.is_none() && back.icon_svg_bytes().is_none());
+
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'/>";
+    use base64::Engine;
+    e.icon_svg = Some(base64::engine::general_purpose::STANDARD.encode(svg));
+    let j = serde_json::to_string(&e).unwrap();
+    assert!(j.contains("\"icon_svg\""));
+    let back: IndexEntry = serde_json::from_str(&j).unwrap();
+    assert_eq!(back.icon_svg_bytes().as_deref(), Some(&svg[..]));
+    // An old index (no icon_svg key) still parses.
+    let old = j.replace(&format!(",\"icon_svg\":\"{}\"", e.icon_svg.as_ref().unwrap()), "");
+    assert!(!old.contains("icon_svg"));
+    assert!(serde_json::from_str::<IndexEntry>(&old).is_ok());
 }

@@ -23,7 +23,7 @@ id          = "dev.example.hello"      # reverse-DNS, [a-z0-9._-], 3..64 chars; 
 name        = "Hello"
 version     = "1.2.3"                  # semver
 exec        = "bin/hello"              # relative path to a static armv7-unknown-linux-musleabihf binary
-icon        = "icon.png"               # optional, relative; square PNG, 128x128 grey recommended
+icon        = "icon.png"               # optional, relative; square .png (128x128 grey recommended) or .svg
 min_rosie   = "0.2.0"                  # semver; the app is offered only to Rosie >= this
 description = "A counter."
 author      = "Someone"
@@ -33,7 +33,9 @@ permissions = ["wifi", "books-read"]   # wifi light power books-read books-write
 `id`, `name`, `version`, `exec` are required; the rest default (`min_rosie` to `0.0.0`).
 Permissions are declared and shown at install; they are advisory for now (not enforced).
 Unknown keys are ignored; an unknown permission name is kept as `Unknown`. `exec` and
-`icon` must be relative and must not contain `..`.
+`icon` must be relative, must not contain `..` and must end in `.png` or `.svg` (an SVG
+is rasterised at the size shown, 144 px in the grid, 72 px in the store list; no text or
+external images, so convert text to paths). Without an icon Rosie shows a generic tile.
 
 ## How Rosie starts an app
 
@@ -112,6 +114,23 @@ Only changed areas are refreshed. `Stay` leaves the screen as is (and undoes pre
   page your lists; only the panel's 16 greys. `rosie_app::rosie_platform` is re-exported too.
 - Build for `armv7-unknown-linux-musleabihf`, static; release profile `opt-level = "s"`,
   `lto`, `panic = "abort"`, `strip`.
+
+### Icons
+
+The whole icon set of Rosie is available to apps: `rosie_app::Icon`, `Style`, `names()`,
+`by_name()` (re-exported from `rosie_ui::icons`). Heroicons v2.2.0 (MIT), 24 px, 324 icons,
+each in two styles: **outline** (default; use for most things) and **solid** (use for
+selected or active state).
+
+- Names: browse https://heroicons.com (the name under each icon, e.g. `command-line`), or the
+  vendored files `assets/icons/heroicons/outline/<name>.svg` and `.../solid/`, or call
+  `rosie_app::names()` at run time. Rosie's own extras are listed in `docs/icons.md`.
+- By name from a string: `Icon::named("command-line") -> Option<Icon>` (None if unknown), usable
+  wherever an icon is taken: `icon_button(Icon::named("bolt").unwrap(), Msg::Go)`,
+  `button("Run", m).icon(Icon::named(n)?)`, `icon(...)`. With a literal, `Icon::Hero("bolt")`
+  does the same without the lookup (a wrong name draws nothing).
+- Style: `draw_style(c, icon, Style::Solid, rect, grey)` or `draw_named(c, "bolt", Style::Solid,
+  rect, grey)` when drawing on a canvas yourself.
 
 ### Example
 
@@ -246,7 +265,7 @@ signed index. `index.json`:
  "apps":[{"id":"dev.example.hello","name":"Hello","version":"1.2.3","description":"...",
           "author":"...","min_rosie":"0.2.0","permissions":["wifi"],
           "url":"https://github.com/tahuffman1s/rosie-apps/releases/download/hello-1.2.3/dev.example.hello-1.2.3.tar.gz",
-          "sha256":"<hex>","size":123456,"icon_png":"<base64 PNG, optional>"}]}
+          "sha256":"<hex>","size":123456,"icon_png":"<base64 PNG, optional>","icon_svg":"<base64 SVG, optional>"}]}
 ```
 
 **Install** (`store::install`): download to a temp file; check size and sha256; extract to
@@ -266,7 +285,7 @@ size for the index) and signs the index with `rosie_update::sign_file`. All of i
 
 ## Rosie side (app/src/apps)
 
-Apps tab: 3-column paged grid of icons (PNG reduced to grey), tap opens, long press gives
+Apps tab: 3-column paged grid of icons (SVG rendered or PNG reduced to grey), tap opens, long press gives
 Open / Details / Remove (confirmed). Store (header button): index fetched and verified on a
 thread, then Install / Update / Installed per app, details with permissions, progress while
 downloading. Offline shows "Connect to Wi-Fi first", a 404 shows "The store is empty for

@@ -1,0 +1,12 @@
+[package]
+name = "rosie-markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+rosie-ui.workspace = true
+
+[dev-dependencies]
+png = "0.18.1"

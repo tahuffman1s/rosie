@@ -105,6 +105,10 @@ impl Manifest {
             if !safe_relative(i) {
                 return err(format!("icon {:?} must be a relative path without '..'", i));
             }
+            let ext = Path::new(i).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+            if !matches!(ext.as_deref(), Some("png" | "svg")) {
+                return err(format!("icon {:?} must be a .png or .svg file", i));
+            }
         }
         Ok(())
     }

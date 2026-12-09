@@ -116,3 +116,40 @@ marker to trial. That is the safe, common case and should come first.
 - Confirm boot0 really falls back on a bad checksum at 32800 (vendor source says so;
   `boot/test_image.py` could model it).
 - Platform API for Rosie: `raw_card_device()`, battery level, `reboot()`.
+
+## Implemented flow: eros firmware update (`rosie_update::system`)
+
+Backend for updating the eros OS itself (not Rosie). All calls block; the UI runs them on
+a worker thread. Releases are published in the public repo `tahuffman1s/eros-releases`
+(`system::EROS_RELEASES_REPO`).
+
+1. **Check.** `check(api_base, current)` GETs `{api_base}/repos/tahuffman1s/eros-releases/releases/latest`
+   (unauthenticated, User-Agent `rosie`) and returns `UpToDate` or `Available(SystemRelease)`
+   (version from tag `vX.Y.Z`, `published_at`, Markdown notes, assets). Errors are distinct:
+   `Offline` (DNS/connect failure), `RateLimited` (403 with `X-RateLimit-Remaining: 0` or
+   `Retry-After`, or 429; reset time included), `NoReleases` (404), `Http`. The running
+   version comes from `running_version(root)`: `/etc/eros-release` (bare `X.Y.Z` or
+   `VERSION=`/`VERSION_ID=`), else `/etc/os-release` `VERSION_ID`; unknown counts as older
+   than any release. `should_auto_check(last, now, enabled, on_wifi)` gives the daily
+   automatic check.
+2. **Manifest.** Assets `eros-update.json` + `eros-update.json.minisig` are downloaded to
+   the staging dir, verified with the Rosie release key (same as app updates), then parsed
+   (`format` must be 1; unknown fields ignored). `version` must equal the release tag and
+   `min_rosie` must be <= the running Rosie, else `MinRosie`.
+3. **Download.** `download_image` writes `eros-system-vX.Y.Z.img.gz.part`, first checking
+   free space (size + 16 MiB margin, `NoSpace`). An existing `.part` is resumed with a
+   `Range` header (a 200 reply restarts from zero). The sha256 is checked against the
+   manifest; on mismatch the file is deleted. Then the file is renamed to its final name.
+   The boot package is fetched the same way when `boot.changed`. Cancelling keeps the
+   `.part` for the next resume.
+4. **Install.** `install()` runs `/usr/sbin/eros-update install <manifest> <sig> <img.gz>`;
+   stdout `progress N` lines drive the progress bar, other output becomes the error text.
+   On success the inactive slot is armed as a trial slot.
+5. **Restart.** The UI offers a restart: `reboot()` = `eros-bootctl reboot normal` (unmounts
+   the FAT volumes first).
+6. **Trial and confirm.** The new system boots in state `trial`. After Rosie's first healthy
+   start, `confirm_boot_good()` reads `eros-bootctl show` and only if `state=trial` runs
+   `eros-bootctl good` (state=good, tries=0).
+7. **Fallback.** If the new system never calls `good`, the boot code counts tries and
+   falls back to the previous slot by itself (`rollback=1` in `show`, see `boot_state()`);
+   Rosie can tell the user the update was rolled back.

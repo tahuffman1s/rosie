@@ -6,6 +6,7 @@ pub mod parts;
 mod shots;
 #[cfg(test)]
 mod tests;
+mod update;
 mod wifi;
 
 use crate::app::{App, Msg as AppMsg, Screen};
@@ -41,6 +42,8 @@ pub enum Page {
     ScreenTest,
     Version,
     DeviceInfo,
+    /// Look for, download and install a new eros.
+    Update,
     /// What the panel shows while the device sleeps (drawn by the power key only).
     Sleeping,
 }
@@ -51,12 +54,14 @@ pub enum Msg {
     Wifi(wifi::Msg),
     Img(images::Msg),
     Dev(dev::Msg),
+    Update(update::Msg),
 }
 
 pub struct State {
     pub wifi: wifi::Model,
     pub img: images::Model,
     pub dev: dev::Model,
+    pub upd: update::Model,
 }
 
 /// The power key is ignored this long after `suspend` returns (`App::last_wake`):
@@ -69,6 +74,7 @@ impl State {
             wifi: wifi::Model::new(p),
             img: images::Model::new(p),
             dev: dev::Model::new(p),
+            upd: update::Model::new(p),
         }
     }
 }
@@ -78,17 +84,19 @@ pub use wifi::POLL as WIFI_POLL;
 
 pub fn wants_tick(app: &App) -> bool {
     // Fast ticks only while Wi-Fi is changing; the slow status poll is App::run's idle timeout.
-    wifi::busy(app)
+    wifi::busy(app) || update::wants_tick(app)
 }
 
 pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
     let busy = wifi::tick(app, p);
     let polled = wifi::poll(app, p);
-    Ok((busy || polled).then_some(Change::Content))
+    let upd = update::tick(app, p);
+    Ok(if busy || polled { Some(Change::Content) } else { upd })
 }
 
 /// Applies the saved Wi-Fi on/off (`wifi.on`; airplane mode wins); once before the first redraw.
 pub fn start(app: &mut App, p: &mut Platform) {
+    update::start(app, p);
     if app.quick.airplane {
         return;
     }
@@ -133,10 +141,10 @@ pub fn root_view(app: &mut App) -> E {
     conn.extend(tail(crate::cal::settings_rows(app)));
     // Groups are never split across pages.
     let groups: Vec<Vec<E>> = vec![
+        crate::timeset::settings_rows(app),
         reading,
         vec![section("Light"), nav_row("Frontlight", Some(light), open(Page::Frontlight), true)],
         conn,
-        crate::timeset::settings_rows(app),
         vec![
             section("Display"),
             list_row("Full refresh every").trailing(Trailing::Text(refresh)).on_tap(AppMsg::CycleFull).el(),
@@ -147,6 +155,7 @@ pub fn root_view(app: &mut App) -> E {
         vec![
             section("Device"),
             nav_row("Device info", None, open(Page::DeviceInfo), false),
+            nav_row("System update", update::row_value(app), open(Page::Update), false),
             nav_row("Developer", None, open(Page::Developer), true),
         ],
     ];
@@ -230,6 +239,7 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::ScreenTest => dev::test_view(app),
         Page::Version => dev::version_view(app),
         Page::DeviceInfo => dev::info_view(app),
+        Page::Update => update::view(app),
         Page::Sleeping => sleeping_view(app),
     }
 }
@@ -261,6 +271,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Wifi(m) => wifi::update(app, p, m),
         Msg::Img(m) => images::update(app, p, m),
         Msg::Dev(m) => dev::update(app, p, m),
+        Msg::Update(m) => update::update(app, p, m),
     }
 }
 
@@ -278,6 +289,7 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
             app.settings.dev.load_developer(p);
             wifi::refresh_status(app, p);
         }
+        Page::Update => app.settings.upd.on_open(),
         Page::Logs => app.settings.dev.load_logs(p),
         Page::Version | Page::DeviceInfo => app.settings.dev.load_info(p),
         Page::ScreenTest => change = Change::LeaveBook,

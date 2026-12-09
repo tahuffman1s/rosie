@@ -6,6 +6,8 @@
 
 pub use rosie_platform;
 pub use rosie_ui;
+/// The icon set: `Icon`, `Icon::named`, `Style`, `names`, `by_name` (docs/apps.md, Icons).
+pub use rosie_ui::icons::{self, by_name, names, Icon, Style};
 
 pub mod env;
 pub mod manifest;

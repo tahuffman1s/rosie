@@ -418,7 +418,8 @@ impl<M> Widget<M> for TabBar<M> {
             if on {
                 c.fill_rect(Rect::new(cell.x, cell.y, cell.w, 4), INK);
             }
-            icons::draw(c, *ic, Rect::new(cell.x + (cell.w as i32 - ICON as i32) / 2, top, ICON, ICON), g);
+            let style = if on { icons::Style::Solid } else { icons::Style::Outline };
+            icons::draw_style(c, *ic, style, Rect::new(cell.x + (cell.w as i32 - ICON as i32) / 2, top, ICON, ICON), g);
             cx.text.draw(c, s, &LABEL.color(g), Rect::new(cell.x, top + ICON as i32, cell.w, label_h as u32), TextAlign::Center, Some(1));
         }
     }

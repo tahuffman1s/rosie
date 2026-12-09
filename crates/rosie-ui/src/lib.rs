@@ -6,6 +6,7 @@ pub mod canvas;
 pub mod gesture;
 pub mod icons;
 pub mod refresh;
+pub mod svg;
 pub mod text;
 pub mod theme;
 pub mod widget;

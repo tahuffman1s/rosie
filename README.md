@@ -12,4 +12,4 @@ Early work in progress. See [docs/DESIGN.md](docs/DESIGN.md).
     cargo run -p rosie -- --sim out/                      # screens as PNG
     cargo build --release --target armv7-unknown-linux-musleabihf   # the device
 
-License: AGPL-3.0-or-later (Rosie embeds MuPDF).
+License: AGPL-3.0-or-later (Rosie embeds MuPDF). Vendored third-party files: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Icons: [docs/icons.md](docs/icons.md).

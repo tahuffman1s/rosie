@@ -59,7 +59,7 @@ pub fn latest_release(api_base: &str, repo: &str) -> Result<Release> {
     Ok(serde_json::from_reader(resp.into_reader().take(8 * 1024 * 1024))?)
 }
 
-fn fetch_to(url: &str, dest: &Path) -> Result<()> {
+pub(crate) fn fetch_to(url: &str, dest: &Path) -> Result<()> {
     let resp = agent().get(url).call().map_err(http_err)?;
     let mut r = resp.into_reader().take(MAX_DOWNLOAD + 1);
     let mut f = File::create(dest)?;

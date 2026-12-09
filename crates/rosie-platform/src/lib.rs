@@ -228,6 +228,10 @@ pub struct LocalTime {
 }
 
 impl LocalTime {
+    /// "9:41" (24-hour) or "9:41 AM" / "12:00 PM" (12-hour). The one place clock text is made.
+    pub fn clock_text(&self, h24: bool) -> String {
+        fmt_clock(self.hour, self.minute, h24)
+    }
     /// Break `unix + offset` seconds into a calendar date (proleptic Gregorian).
     pub fn from_unix(unix: i64, offset_s: i32) -> LocalTime {
         let t = unix + offset_s as i64;
@@ -255,6 +259,19 @@ impl LocalTime {
     }
 }
 
+/// "9:41" or "9:41 PM" (0:xx is 12:xx AM, 12:xx is PM).
+pub fn fmt_clock(hour: u8, minute: u8, h24: bool) -> String {
+    if h24 {
+        format!("{hour}:{minute:02}")
+    } else {
+        let h = match hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{h}:{minute:02} {}", if hour < 12 { "AM" } else { "PM" })
+    }
+}
+
 pub trait Clock {
     /// Seconds since the Unix epoch, UTC.
     fn unix(&self) -> i64;
@@ -268,6 +285,18 @@ pub trait Clock {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
     fn set_utc_offset(&mut self, offset_s: i32) -> io::Result<()>;
+    /// 24-hour display (the user's choice in Settings, Date and time); default on.
+    fn hour24(&self) -> bool {
+        true
+    }
+    /// Remember the display format where apps started later can see it.
+    fn set_hour24(&mut self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+    /// The local time as text in the chosen format (status bars of apps).
+    fn time_text(&self) -> String {
+        self.local().clock_text(self.hour24())
+    }
 }
 
 /// One network seen by a scan, best signal per SSID.

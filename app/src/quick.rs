@@ -62,6 +62,8 @@ pub enum Msg {
     /// Reader text size, in points.
     Font(i32),
     Sleep,
+    /// Close the panel and open Settings, Date & time.
+    DateTime,
 }
 
 pub fn view(app: &mut App, _page: Page) -> E {
@@ -83,6 +85,11 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             app.quick.open = false;
             app.quick.note = None;
             Ok(Change::Content)
+        }
+        Msg::DateTime => {
+            app.quick.open = false;
+            app.quick.note = None;
+            crate::timeset::update(app, p, crate::timeset::Msg::Open(crate::timeset::Page::Main))
         }
         Msg::Wifi => {
             app.quick.note = None;
@@ -207,10 +214,10 @@ pub fn overlay(app: &mut App, root: E) -> E {
         .flex(1, tile(Icon::Rotate, "Rotate", q.rotated, Msg::Rotate));
     let r2 = row(vec![])
         .gap(M)
-        .flex(1, tile(Icon::Font, "Text \u{2212}", false, Msg::Font(-1)))
-        .flex(1, tile(Icon::Font, "Text +", false, Msg::Font(1)))
+        .flex(1, tile(Icon::TextSmaller, "Text \u{2212}", false, Msg::Font(-1)))
+        .flex(1, tile(Icon::TextLarger, "Text +", false, Msg::Font(1)))
         .flex(1, tile(Icon::Moon, "Sleep", false, Msg::Sleep))
-        .flex(1, spacer_el());
+        .flex(1, tile(Icon::Clock, "Date & time", false, Msg::DateTime));
     let mut col = column(vec![
         gap_px(S as u32),
         list_row("Frontlight")
@@ -316,7 +323,8 @@ impl Widget<AppMsg> for Tile {
             c.stroke_rounded(Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2)), RADIUS - 1.0, 2.0, INK);
             INK
         };
-        icons::draw(c, self.icon, Rect::new(r.x + (r.w as i32 - ICON as i32) / 2, r.y + 16, ICON, ICON), fg);
+        let style = if self.on { icons::Style::Solid } else { icons::Style::Outline };
+        icons::draw_style(c, self.icon, style, Rect::new(r.x + (r.w as i32 - ICON as i32) / 2, r.y + 16, ICON, ICON), fg);
         let st = LABEL.color(fg);
         cx.text.draw(c, &self.label, &st, Rect::new(r.x, r.y + 16 + ICON as i32 + 10, r.w, 36), rosie_ui::widget::TextAlign::Center, Some(1));
     }

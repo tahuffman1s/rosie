@@ -196,7 +196,7 @@ impl Widget<AppMsg> for Tile {
         }
         let g = Rect::new(r.x + (r.w as i32 - 40) / 2, r.y + 10, 40, 40);
         match &self.glyph {
-            Glyph::Icon(i) => icons::draw(c, *i, g, fg),
+            Glyph::Icon(i) => icons::draw_style(c, *i, if self.on { icons::Style::Solid } else { icons::Style::Outline }, g, fg),
             Glyph::Text(t) => {
                 let st = TITLE.color(fg);
                 let tw = cx.text.width(t, &st);
@@ -314,7 +314,7 @@ pub fn menu_panel(app: &App) -> E {
         vec![
             tile(Glyph::Icon(Icon::List), "Contents", AppMsg::OpenToc, false),
             tile(Glyph::Icon(Icon::Bookmark), "Notes", msg(Msg::Open(Page::Annots)), false),
-            tile(Glyph::Icon(Icon::Forward), "Go to", msg(Msg::Open(Page::GoTo)), false),
+            tile(Glyph::Icon(Icon::Hero("hashtag")), "Go to", msg(Msg::Open(Page::GoTo)), false),
             tile(Glyph::Text("Aa"), "Font", AppMsg::Typo(crate::typo::Msg::Open(crate::typo::Page::Main)), false),
         ],
     );

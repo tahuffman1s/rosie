@@ -142,10 +142,9 @@ impl Ctx {
         self.planner.force_full();
     }
 
-    /// Local time as `H:MM`.
+    /// Local time as `H:MM`, or `H:MM AM` / `H:MM PM` when the user chose the 12-hour clock.
     pub fn time_text(&self) -> String {
-        let t = self.platform.clock.local();
-        format!("{}:{:02}", t.hour, t.minute)
+        self.platform.clock.time_text()
     }
 
     pub fn battery(&self) -> Option<BatteryState> {

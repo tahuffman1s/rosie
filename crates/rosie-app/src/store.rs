@@ -66,6 +66,9 @@ pub struct IndexEntry {
     /// Base64 PNG, optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_png: Option<String>,
+    /// Base64 of the SVG bytes, optional (contract with the rosie-apps xtask).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_svg: Option<String>,
 }
 
 fn zero() -> String {
@@ -80,6 +83,10 @@ impl IndexEntry {
 
     pub fn icon_bytes(&self) -> Option<Vec<u8>> {
         base64::engine::general_purpose::STANDARD.decode(self.icon_png.as_ref()?).ok()
+    }
+
+    pub fn icon_svg_bytes(&self) -> Option<Vec<u8>> {
+        base64::engine::general_purpose::STANDARD.decode(self.icon_svg.as_ref()?).ok()
     }
 }
 
@@ -289,6 +296,10 @@ pub fn pack(dir: &Path, out: &Path) -> Result<(String, u64)> {
     if let Some(i) = &m.icon {
         if !safe_relative(i) || !dir.join(i).is_file() {
             return bad(format!("icon {i:?} is missing"));
+        }
+        let ext = Path::new(i).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("png" | "svg")) {
+            return bad(format!("icon {i:?} must be a .png or .svg file"));
         }
     }
     let mut files = Vec::new();

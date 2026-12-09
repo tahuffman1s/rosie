@@ -117,6 +117,7 @@ pub fn headless_in(root: &Path) -> (Platform, SimHandle) {
         clock: Box::new(SimClock {
             unix: SIM_UNIX,
             offset: 0,
+            h12: false,
         }),
         wifi: Some(Box::new(SimWifi(state.clone()))),
         system: Box::new(SimSystem {
@@ -136,6 +137,7 @@ pub const SIM_UNIX: i64 = 1_796_722_860;
 pub struct SimClock {
     pub unix: i64,
     pub offset: i32,
+    pub h12: bool,
 }
 
 impl crate::Clock for SimClock {
@@ -151,6 +153,13 @@ impl crate::Clock for SimClock {
     }
     fn set_utc_offset(&mut self, offset_s: i32) -> io::Result<()> {
         self.offset = offset_s;
+        Ok(())
+    }
+    fn hour24(&self) -> bool {
+        !self.h12
+    }
+    fn set_hour24(&mut self, on: bool) -> io::Result<()> {
+        self.h12 = !on;
         Ok(())
     }
 }

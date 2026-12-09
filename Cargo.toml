@@ -11,6 +11,7 @@ repository = "https://github.com/tahuffman1s/rosie"
 [workspace.dependencies]
 rosie-platform = { path = "crates/rosie-platform" }
 rosie-ui = { path = "crates/rosie-ui" }
+rosie-markdown = { path = "crates/rosie-markdown" }
 rosie-library = { path = "crates/rosie-library" }
 rosie-reader = { path = "crates/rosie-reader" }
 rosie-dict = { path = "crates/rosie-dict" }

@@ -6,46 +6,33 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
-/// A 128 x 128 grey icon; `seed` changes the picture.
-pub fn icon_png(seed: u8) -> Vec<u8> {
-    let n = 128usize;
-    let mut px = vec![255u8; n * n];
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = (x as i32 - 64, y as i32 - 64);
-            let r2 = dx * dx + dy * dy;
-            px[y * n + x] = if dx.abs() > 58 || dy.abs() > 58 {
-                255
-            } else if r2 < 30 * 30 {
-                0
-            } else if r2 < 40 * 40 {
-                255
-            } else {
-                let band = ((x + y) / (8 + seed as usize % 4 * 3) + seed as usize) % 4;
-                [68u8, 119, 170, 221][band]
-            };
-        }
-    }
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, n as u32, n as u32);
-        enc.set_color(png::ColorType::Grayscale);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().expect("png header");
-        w.write_image_data(&px).expect("png data");
-    }
-    out
+/// The real app icons (copies of the SVGs from the rosie-apps repository); `seed` 1..=6 picks one.
+/// Any other seed has no icon, so the placeholder shows.
+pub fn icon_svg(seed: u8) -> Option<&'static [u8]> {
+    Some(match seed {
+        1 => &include_bytes!("fixtures/terminal.svg")[..],
+        2 => include_bytes!("fixtures/calendar.svg"),
+        3 => include_bytes!("fixtures/notes.svg"),
+        4 => include_bytes!("fixtures/files.svg"),
+        5 => include_bytes!("fixtures/localsend.svg"),
+        6 => include_bytes!("fixtures/buttons.svg"),
+        _ => return None,
+    })
 }
 
 /// An app folder `apps_root/<id>` whose exec is the shell script `script`.
 pub fn write_app(apps_root: &Path, id: &str, name: &str, version: &str, description: &str, script: &str, seed: u8) -> PathBuf {
     let dir = apps_root.join(id);
     std::fs::create_dir_all(dir.join("bin")).expect("app dir");
+    let icon = icon_svg(seed);
+    let icon_line = if icon.is_some() { "icon = \"icon.svg\"\n" } else { "" };
     let toml = format!(
-        "id = \"{id}\"\nname = \"{name}\"\nversion = \"{version}\"\nexec = \"bin/run\"\nicon = \"icon.png\"\ndescription = \"{description}\"\nauthor = \"Test Author\"\npermissions = [\"wifi\", \"books-read\"]\n"
+        "id = \"{id}\"\nname = \"{name}\"\nversion = \"{version}\"\nexec = \"bin/run\"\n{icon_line}description = \"{description}\"\nauthor = \"Test Author\"\npermissions = [\"wifi\", \"books-read\"]\n"
     );
     std::fs::write(dir.join("app.toml"), toml).expect("app.toml");
-    std::fs::write(dir.join("icon.png"), icon_png(seed)).expect("icon");
+    if let Some(svg) = icon {
+        std::fs::write(dir.join("icon.svg"), svg).expect("icon");
+    }
     let exec = dir.join("bin/run");
     std::fs::write(&exec, format!("#!/bin/sh\n{script}\n")).expect("exec");
     set_exec(&exec);
@@ -138,8 +125,9 @@ pub fn store(work: &Path, apps: &[Spec], tamper: bool) -> FakeStore {
         let (sha, size) = store::pack(&dir, &pkg).expect("pack");
         files.insert(format!("/pkg/{}-{}.tar.gz", a.id, a.version), std::fs::read(&pkg).expect("pkg"));
         entries.push(format!(
-            "{{\"id\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\"description\":\"{}\",\"author\":\"Test Author\",\"min_rosie\":\"0.1.0\",\"permissions\":[\"wifi\",\"books-read\"],\"url\":\"{base}/pkg/{}-{}.tar.gz\",\"sha256\":\"{sha}\",\"size\":{size},\"icon_png\":\"{}\"}}",
-            a.id, a.name, a.version, a.description, a.id, a.version, b64(&icon_png(a.seed))
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\"description\":\"{}\",\"author\":\"Test Author\",\"min_rosie\":\"0.1.0\",\"permissions\":[\"wifi\",\"books-read\"],\"url\":\"{base}/pkg/{}-{}.tar.gz\",\"sha256\":\"{sha}\",\"size\":{size}{}}}",
+            a.id, a.name, a.version, a.description, a.id, a.version,
+            icon_svg(a.seed).map(|b| format!(",\"icon_svg\":\"{}\"", b64(b))).unwrap_or_default()
         ));
     }
     let keys = work.join("keys");

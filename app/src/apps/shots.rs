@@ -45,7 +45,7 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
         ("dev.example.sudoku", "Sudoku", "0.9.1", "Number puzzles.", "exit 0", 2),
         ("dev.example.notes", "Notes", "2.0.0", "Quick notes.", "exit 0", 3),
         ("dev.example.clock", "World Clock", "1.0.0", "Time around the world.", "exit 0", 4),
-        ("dev.example.broken", "Crashy", "0.1.0", "Always fails.", "echo boom >&2; exit 3", 5),
+        ("dev.example.broken", "Crashy", "0.1.0", "Always fails.", "echo boom >&2; exit 3", 0),
     ];
     for (id, name, ver, desc, script, seed) in local {
         fake::write_app(&app.apps.apps_root, id, name, ver, desc, script, seed);

@@ -61,3 +61,14 @@ fn load_reads_app_toml() {
     std::fs::write(d.path().join("app.toml"), GOOD).unwrap();
     assert_eq!(Manifest::load(d.path()).unwrap().name, "Hello");
 }
+
+#[test]
+fn icon_may_be_png_or_svg_only() {
+    let with = |to: &str| Manifest::parse(&GOOD.replace("icon.png", to));
+    assert!(with("icon.png").is_ok());
+    assert!(with("art/Icon.SVG").is_ok());
+    assert!(with("icon.svg").is_ok());
+    let e = with("icon.gif").unwrap_err().to_string();
+    assert!(e.contains(".png or .svg"), "{e}");
+    assert!(with("icon").is_err(), "no extension");
+}

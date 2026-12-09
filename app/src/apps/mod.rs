@@ -181,29 +181,45 @@ impl State {
         self.job = Some(Job { id: entry.id, name: entry.name, kind, total: entry.size, done, rx });
     }
 
-    /// Icon of an installed app (its PNG reduced to grey; a lettered tile without one).
-    fn app_icon(&mut self, text: &mut rosie_ui::text::Text, i: usize) -> Rc<GreyImage> {
-        let (id, name) = (self.list[i].manifest.id.clone(), self.list[i].manifest.name.clone());
-        if let Some(g) = self.icons.get(&id) {
-            return g.clone();
-        }
-        let a = &self.list[i];
-        let g = a.manifest.icon_path(&a.dir).and_then(|p| std::fs::read(p).ok()).and_then(|b| grey_from_png(&b)).unwrap_or_else(|| placeholder(text, &name, ICON_PX, ICON_PX));
-        let g = Rc::new(g);
-        self.icons.insert(id, g.clone());
-        g
-    }
-
-    fn entry_icon(&mut self, text: &mut rosie_ui::text::Text, e: &IndexEntry) -> Rc<GreyImage> {
-        let key = format!("store:{}:{}", e.id, e.version);
+    /// Icon of an installed app at `px`: its SVG rendered at that size, or its PNG reduced
+    /// to grey, else the placeholder SVG.
+    fn app_icon(&mut self, i: usize, px: u32) -> Rc<GreyImage> {
+        let id = self.list[i].manifest.id.clone();
+        let key = format!("{id}@{px}");
         if let Some(g) = self.icons.get(&key) {
             return g.clone();
         }
-        let g = e.icon_bytes().and_then(|b| grey_from_png(&b)).unwrap_or_else(|| placeholder(text, &e.name, ICON_PX, ICON_PX));
+        let a = &self.list[i];
+        let bytes = a.manifest.icon_path(&a.dir).and_then(|p| std::fs::read(p).ok());
+        let is_svg = a.manifest.icon.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with(".svg"));
+        let g = Rc::new(icon_grey(bytes.as_deref(), is_svg, px));
+        self.icons.insert(key, g.clone());
+        g
+    }
+
+    fn entry_icon(&mut self, e: &IndexEntry, px: u32) -> Rc<GreyImage> {
+        let key = format!("store:{}:{}@{px}", e.id, e.version);
+        if let Some(g) = self.icons.get(&key) {
+            return g.clone();
+        }
+        let g = match (e.icon_svg_bytes(), e.icon_bytes()) {
+            (Some(b), _) => icon_grey(Some(&b), true, px),
+            (None, Some(b)) => icon_grey(Some(&b), false, px),
+            _ => icon_grey(None, false, px),
+        };
         let g = Rc::new(g);
         self.icons.insert(key, g.clone());
         g
     }
+}
+
+/// The app placeholder (own work, AGPL): shown for apps without a usable icon.
+const PLACEHOLDER_SVG: &[u8] = include_bytes!("../../../assets/icons/brand/app-placeholder.svg");
+
+/// Grey tile of `px` x `px`: the SVG rendered at that size, or the PNG, or the placeholder.
+fn icon_grey(bytes: Option<&[u8]>, svg: bool, px: u32) -> GreyImage {
+    let g = bytes.and_then(|b| if svg { rosie_ui::svg::render_grey(b, px) } else { grey_from_png(b) });
+    g.or_else(|| rosie_ui::svg::render_grey(PLACEHOLDER_SVG, px)).unwrap_or(GreyImage { width: px, height: px, pixels: vec![255; (px * px) as usize] })
 }
 
 /// Decode an image (PNG) into the grey the panel can show (alpha over white).
@@ -306,7 +322,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             if let Err(e) = store::remove(&id, &app.apps.apps_root, &app.apps.data_root) {
                 app.apps.notice = Some(format!("Could not remove the app: {e}"));
             }
-            app.apps.icons.remove(&id);
+            app.apps.icons.retain(|k, _| k.rsplit_once('@').map_or(k.as_str(), |x| x.0) != id);
             app.apps.reload();
             if matches!(app.screen, Screen::Apps(Page::Details(_))) {
                 return Ok(app.update(AppMsg::Back));
@@ -525,7 +541,7 @@ pub fn view(app: &mut App, page: Page) -> E {
 }
 
 fn icon_el(g: Rc<GreyImage>, px: u32) -> E {
-    sized(Some(px), Some(px), image(g).radius(RADIUS).el()).el()
+    sized(Some(px), Some(px), image(g).radius(RADIUS).outline(false).el()).el()
 }
 
 fn centered_message(title: &str, text: &str, button: Option<E>) -> E {
@@ -558,7 +574,7 @@ fn main_view(app: &mut App) -> E {
         let mut cells: Vec<E> = chunk
             .iter()
             .map(|&i| {
-                let g = app.apps.app_icon(&mut app.text, i);
+                let g = app.apps.app_icon(i, ICON_PX);
                 let (id, name) = (app.apps.list[i].manifest.id.clone(), app.apps.list[i].manifest.name.clone());
                 let col = column(vec![icon_el(g, ICON_PX), gap(S as u32), label(name, LABEL).lines(2).center().el()]).cross(Cross::Center);
                 sized(Some(cw), None, tappable(col.el(), AppMsg::Apps(Msg::Launch(id.clone()))).on_long(AppMsg::Apps(Msg::Sheet(id))).el()).el()
@@ -626,7 +642,7 @@ fn details_view(app: &mut App, id: &str) -> E {
         let body = column(vec![header("App").back(AppMsg::Back).el()]).flex(1, centered_message("Not installed", "This app is gone.", None));
         return frame(app, body.el(), None, false);
     };
-    let g = app.apps.app_icon(&mut app.text, i);
+    let g = app.apps.app_icon(i, ICON_PX);
     let m = app.apps.list[i].manifest.clone();
     let size = app.apps.size.map(human).unwrap_or_default();
     let perms = if m.permissions.is_empty() { "None".to_string() } else { m.permissions.iter().map(|p| permission_text(&perm_name(*p))).collect::<Vec<_>>().join(", ") };
@@ -720,7 +736,7 @@ fn store_view(app: &mut App) -> E {
             let mut col = column(vec![]);
             let last = entries.len();
             for (k, e) in entries.iter().enumerate() {
-                let g = app.apps.entry_icon(&mut app.text, e);
+                let g = app.apps.entry_icon(e, 72);
                 let st = status_of(app, e);
                 let mut r = list_row(&e.name)
                     .title_style(BOOK_TITLE)
@@ -750,7 +766,7 @@ fn store_app_view(app: &mut App, id: &str) -> E {
         let body = column(vec![header("App").back(AppMsg::Back).el()]).flex(1, centered_message("Not in the store", "Go back and refresh the list.", None));
         return frame(app, body.el(), None, false);
     };
-    let g = app.apps.entry_icon(&mut app.text, &e);
+    let g = app.apps.entry_icon(&e, ICON_PX);
     let st = status_of(app, &e);
     let perms = if e.permissions.is_empty() { "None".to_string() } else { e.permissions.iter().map(|p| permission_text(p)).collect::<Vec<_>>().join(", ") };
     let top = row(vec![icon_el(g, ICON_PX), column(vec![label(&e.name, HEADLINE).lines(2).el(), label(format!("Version {}", e.version), BODY.color(INK_2)).el()]).gap(XS).el()]).gap(L).cross(Cross::Center);

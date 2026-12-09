@@ -201,3 +201,145 @@ fn a_failed_sync_shows_the_reason_and_keeps_the_clock() {
     assert_eq!(r.p.clock.unix(), SIM_UNIX);
     assert!(r.app.timeset.next_probe > Instant::now() + Duration::from_secs(200));
 }
+
+fn keys(r: &mut Rig, text: &str) {
+    for c in text.chars() {
+        r.send(Msg::Key(if c == ' ' { KeyPress::Space } else { KeyPress::Char(c) }));
+    }
+}
+
+#[test]
+fn twelve_hour_edge_cases() {
+    assert_eq!(format_clock(0, 0, false), "12:00 AM");
+    assert_eq!(format_clock(0, 59, false), "12:59 AM");
+    assert_eq!(format_clock(11, 59, false), "11:59 AM");
+    assert_eq!(format_clock(12, 0, false), "12:00 PM");
+    assert_eq!(format_clock(12, 30, false), "12:30 PM");
+    assert_eq!(format_clock(13, 5, false), "1:05 PM");
+    assert_eq!(format_clock(23, 59, false), "11:59 PM");
+    assert_eq!(format_clock(23, 59, true), "23:59");
+}
+
+#[test]
+fn every_place_follows_the_choice_status_bar_settings_row_apps_and_manual() {
+    let mut r = Rig::new();
+    r.send(Msg::Toggle24);
+    // The status bar widget gets the AM/PM text; the platform clock (apps) agrees.
+    assert_eq!(r.app.time(), "9:41 AM");
+    assert_eq!(r.p.clock.time_text(), "9:41 AM");
+    assert!(!r.p.clock.hour24());
+    let sub = |r: &Rig| {
+        let rows = settings_rows(&r.app);
+        assert_eq!(rows.len(), 2);
+        r.app.timeset.h24
+    };
+    assert!(!sub(&r));
+    r.p.clock.set_unix(SIM_UNIX + 6 * 3600).unwrap(); // 15:41 UTC
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
+    assert_eq!(r.app.time(), "3:41 PM");
+    r.send(Msg::Open(Page::Manual));
+    r.app.timeset.draft.hour = 0;
+    assert_eq!(manual_hour_text(&r.app), "12 AM");
+    r.app.timeset.draft.hour = 12;
+    assert_eq!(manual_hour_text(&r.app), "12 PM");
+}
+
+#[test]
+fn zone_picker_region_then_city_with_paging() {
+    let mut r = Rig::new();
+    r.send(Msg::Open(Page::Zones));
+    assert_eq!(r.app.screen, Screen::Timeset(Page::Zones));
+    r.send(Msg::Open(Page::Region("America".into())));
+    // America has far more than one page of cities.
+    let n = tz::in_region("America").len();
+    assert!(n > PER_PAGE);
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    assert_eq!(r.app.pages, n.div_ceil(PER_PAGE));
+    assert_eq!(r.app.page, 0);
+    r.app.dispatch(&mut r.p, AppMsg::PageNext).unwrap();
+    assert_eq!(r.app.page, 1);
+    r.app.dispatch(&mut r.p, AppMsg::PagePrev).unwrap();
+    assert_eq!(r.app.page, 0);
+    r.send(Msg::Pick("America/Chicago".into()));
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    assert_eq!(r.app.timeset.zone.as_deref(), Some("America/Chicago"));
+    assert_eq!(r.p.clock.utc_offset(), -21_600);
+}
+
+#[test]
+fn search_filters_case_insensitively_and_picks() {
+    assert!(search_zones("").is_empty());
+    assert_eq!(search_zones("NEW YORK"), vec!["America/New_York"]);
+    assert_eq!(search_zones("new_york"), vec!["America/New_York"]);
+    assert!(search_zones("tokyo").contains(&"Asia/Tokyo"));
+    assert!(search_zones("zzzq").is_empty());
+    // Region words match too.
+    assert!(search_zones("europe ber").contains(&"Europe/Berlin"));
+    let mut r = Rig::new();
+    r.send(Msg::Open(Page::Zones));
+    r.send(Msg::Open(Page::Search));
+    keys(&mut r, "Ber");
+    assert_eq!(r.app.timeset.query, "Ber");
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    let hits = search_zones(&r.app.timeset.query);
+    assert!(hits.contains(&"Europe/Berlin"));
+    assert_eq!(r.app.pages, hits.len().div_ceil(SEARCH_PER_PAGE));
+    // Backspace widens the search and returns to page 0.
+    r.send(Msg::Key(KeyPress::Backspace));
+    assert_eq!(r.app.timeset.query, "Be");
+    r.send(Msg::Pick("Europe/Berlin".into()));
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    assert_eq!(r.p.clock.utc_offset(), 3600);
+    // Reopening starts with an empty field.
+    r.send(Msg::Open(Page::Search));
+    assert_eq!(r.app.timeset.query, "");
+}
+
+#[test]
+fn search_results_page_with_the_keys() {
+    let mut r = Rig::new();
+    r.send(Msg::Open(Page::Search));
+    keys(&mut r, "a");
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    assert!(r.app.pages > 3 && search_zones("a").len() > SEARCH_PER_PAGE);
+    r.app.dispatch(&mut r.p, AppMsg::PageNext).unwrap();
+    assert_eq!(r.app.page, 1);
+    keys(&mut r, "m");
+    assert_eq!(r.app.page, 0);
+}
+
+#[test]
+fn zone_and_clock_format_survive_a_restart_and_dst_is_applied_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut p, _st) = sim::headless_in(dir.path());
+    let mut app = App::new(&p, true);
+    app.dispatch(&mut p, AppMsg::Timeset(Msg::Pick("Europe/Berlin".into()))).unwrap();
+    app.dispatch(&mut p, AppMsg::Timeset(Msg::Toggle24)).unwrap();
+    // The system-wide files next to Rosie's data folder.
+    let sys = system_dir(&app).unwrap();
+    assert_eq!(std::fs::read_to_string(sys.join("timezone")).unwrap(), "Europe/Berlin\n");
+    assert_eq!(std::fs::read_to_string(sys.join("localtime")).unwrap(), format!("{}\n", tz::rule_of("Europe/Berlin").unwrap()));
+    drop(app);
+    // A new process: the platform offset is stale (saved in winter, now it is summer).
+    let (mut p2, _st2) = sim::headless_in(dir.path());
+    p2.clock.set_unix(SIM_UNIX + 200 * 86_400).unwrap();
+    p2.clock.set_utc_offset(3600).unwrap();
+    let mut app2 = App::new(&p2, true);
+    assert_eq!(app2.timeset.zone.as_deref(), Some("Europe/Berlin"));
+    assert!(!app2.timeset.h24);
+    start(&mut app2, &mut p2);
+    assert_eq!(p2.clock.utc_offset(), 7200);
+    assert!(!p2.clock.hour24());
+    app2.redraw(&mut p2, Change::Screen).unwrap();
+    assert!(app2.time().ends_with("AM") || app2.time().ends_with("PM"));
+}
+
+#[test]
+fn quick_settings_has_a_date_and_time_tile() {
+    let mut r = Rig::new();
+    r.app.dispatch(&mut r.p, AppMsg::Quick(crate::quick::Msg::Toggle)).unwrap();
+    assert!(r.app.quick.open);
+    r.app.dispatch(&mut r.p, AppMsg::Quick(crate::quick::Msg::DateTime)).unwrap();
+    assert!(!r.app.quick.open);
+    assert_eq!(r.app.screen, Screen::Timeset(Page::Main));
+}

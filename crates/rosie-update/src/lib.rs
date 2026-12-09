@@ -43,6 +43,7 @@ mod install;
 mod keys;
 mod package;
 mod state;
+pub mod system;
 
 pub use error::{Error, Result};
 pub use fetch::{download, latest_release, Asset, Release};

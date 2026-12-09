@@ -5,7 +5,8 @@
 //! (default `/dev/rtc0`), `EROS_SSH_START_CMD` (default `dropbear -R -B -P {pidfile}`),
 //! `EROS_SSH_PIDFILE` (default `<sys root>/run/dropbear.pid`).
 //!
-//! Persisted next to Rosie's data (`<data>/`): `utc_offset` (seconds, text) and
+//! Persisted next to Rosie's data (`<data>/`): `utc_offset` (seconds, text),
+//! `time_format` (`12` or `24`, for apps) and
 //! `ssh-enabled` (`1` or `0`).
 
 use crate::{Clock, DeviceInfo, Paths, System};
@@ -26,6 +27,8 @@ fn data_root() -> PathBuf {
 
 pub struct ErosClock {
     offset: i32,
+    h12: bool,
+    fmt_file: PathBuf,
     file: PathBuf,
     rtc: PathBuf,
 }
@@ -45,7 +48,9 @@ impl ErosClock {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        ErosClock { offset, file, rtc }
+        let fmt_file = data.join("time_format");
+        let h12 = std::fs::read_to_string(&fmt_file).is_ok_and(|s| s.trim() == "12");
+        ErosClock { offset, h12, fmt_file, file, rtc }
     }
 }
 
@@ -129,6 +134,17 @@ impl Clock for ErosClock {
         }
         std::fs::write(&self.file, format!("{offset_s}\n"))?;
         self.offset = offset_s;
+        Ok(())
+    }
+    fn hour24(&self) -> bool {
+        !self.h12
+    }
+    fn set_hour24(&mut self, on: bool) -> io::Result<()> {
+        if let Some(dir) = self.fmt_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&self.fmt_file, if on { "24\n" } else { "12\n" })?;
+        self.h12 = !on;
         Ok(())
     }
 }
