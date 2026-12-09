@@ -455,7 +455,6 @@ fn name_image(app: &mut App, f: &Family, w: u32) -> Option<Rc<GreyImage>> {
 
 // ---------------------------------------------------------------- views
 
-const PER_PAGE: usize = 7;
 const SAMPLE_H: u32 = 250;
 
 fn preview(app: &mut App, h: u32) -> E {
@@ -552,13 +551,9 @@ fn layout_view(app: &mut App) -> E {
 }
 
 fn fonts_view(app: &mut App) -> E {
-    let total = app.typo.families.len();
-    let (range, pages) = page_range(total, PER_PAGE, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
     let w = 560;
-    let mut col = column(vec![header("Font").back(AppMsg::Back).el()]);
-    let fams: Vec<Family> = app.typo.families[range].to_vec();
+    let mut list: Vec<E> = vec![];
+    let fams: Vec<Family> = app.typo.families.to_vec();
     let user_any = app.typo.families.iter().any(|f| f.user);
     for (i, f) in fams.iter().enumerate() {
         let on = f.id == app.typo.family;
@@ -576,20 +571,17 @@ fn fonts_view(app: &mut App) -> E {
         if on {
             r = r.push(icon(Icon::Check).size(32).el());
         }
-        col = col.push(tappable(padding((XS, MARGIN, XS, MARGIN), r.el()).el(), AppMsg::Typo(Msg::Family(f.id.clone()))).el());
+        let mut cell = column(vec![tappable(padding((XS, MARGIN, XS, MARGIN), r.el()).el(), AppMsg::Typo(Msg::Family(f.id.clone()))).el()]);
         if i + 1 < fams.len() {
-            col = col.push(divider().inset(MARGIN).el());
+            cell = cell.push(divider().inset(MARGIN).el());
         }
+        list.push(cell.el());
     }
     if !user_any {
         let dir = app.typo.fonts_dir().display().to_string();
-        col = col.push(crate::settings::parts::note(format!("To add fonts, copy .ttf or .otf files to {dir}"), CAPTION));
+        list.push(crate::settings::parts::note(format!("To add fonts, copy .ttf or .otf files to {dir}"), CAPTION));
     }
-    let mut body = column(vec![]).flex(1, col.el());
-    if pages > 1 {
-        body = body.push(crate::screens::pager_row(app, pages));
-    }
-    body.el()
+    column(vec![header("Font").back(AppMsg::Back).el()]).flex(1, crate::screens::paged_list(app).items(list).el()).el()
 }
 
 /// Rows this feature adds to the Settings tab (a section title and nav rows).

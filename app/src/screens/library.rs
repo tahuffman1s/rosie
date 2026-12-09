@@ -7,9 +7,6 @@ use rosie_ui::canvas::GreyImage;
 use rosie_ui::icons::Icon;
 use std::rc::Rc;
 
-const GRID_PER_PAGE: usize = 6;
-const LIST_PER_PAGE: usize = 6;
-const GROUP_PER_PAGE: usize = 7;
 const GRID_COVER_W: u32 = 196;
 const AUTHOR_COVER_W: u32 = 216;
 
@@ -39,45 +36,34 @@ fn thumb(app: &mut App, b: &Book, w: u32, h: u32) -> E {
     sized(Some(w), Some(h), image(img).el()).el()
 }
 
-/// 3 columns of covers with title, author and reading state; `rows` rows per page.
-fn book_grid(app: &mut App, books: &[Book], cw: u32) -> E {
+/// One grid cell: cover with state, title (2 lines) and author, `cw` wide.
+fn book_cell(app: &mut App, b: &Book, cw: u32) -> E {
     let ch = cover_h(cw);
-    let row_h = ch + 86;
-    let mut rows: Vec<E> = Vec::new();
-    for chunk in books.chunks(3) {
-        let mut cells: Vec<E> = chunk
-            .iter()
-            .map(|b| {
-                let (st, prog) = (b.status, b.progress);
-                let img = app.cover(b, cw, ch);
-                let cs = match st {
-                    Status::Reading => CoverState::Reading(prog),
-                    Status::Finished => CoverState::Finished,
-                    Status::New => CoverState::New,
-                };
-                let col = column(vec![
-                    status_cover(image(img), cs).el(),
-                    gap(S as u32 - 2),
-                    label(&b.title, BOOK_TITLE).lines(2).el(),
-                    label(author(b), CAPTION).lines(1).el(),
-                ]);
-                sized(Some(cw), None, tappable(col.el(), Msg::Open(b.id)).on_long(Msg::Open(b.id)).el()).el()
-            })
-            .collect();
-        while cells.len() < 3 {
-            cells.push(sized(Some(cw), Some(1), spacer_el()).el());
-        }
-        rows.push(row(cells).justify(Justify::SpaceBetween).cross(Cross::Start).el());
-    }
-    let mut col = column(vec![]).gap(L);
-    for r in rows {
-        col = col.fixed(row_h, r);
-    }
-    col.el()
+    let (st, prog) = (b.status, b.progress);
+    let img = app.cover(b, cw, ch);
+    let cs = match st {
+        Status::Reading => CoverState::Reading(prog),
+        Status::Finished => CoverState::Finished,
+        Status::New => CoverState::New,
+    };
+    let col = column(vec![
+        status_cover(image(img), cs).el(),
+        gap(S as u32 - 2),
+        label(&b.title, BOOK_TITLE).lines(2).el(),
+        label(author(b), CAPTION).lines(1).el(),
+    ]);
+    sized(Some(cw), Some(ch + 86), tappable(col.el(), Msg::Open(b.id)).on_long(Msg::Open(b.id)).el()).el()
 }
 
-fn book_list(app: &mut App, books: &[Book], numbered: bool) -> E {
-    let mut col = column(vec![]);
+/// 3 columns of covers as many rows as fit; the pager sits at the bottom.
+fn book_grid(app: &mut App, books: &[Book], cw: u32) -> Paged<Msg> {
+    let gx = ((825 - 2 * MARGIN - 3 * cw as i32) / 2).max(0);
+    let cells: Vec<E> = books.iter().map(|b| book_cell(app, b, cw)).collect();
+    paged_list(app).padding((0, MARGIN, 0, MARGIN)).grid(3, gx, M).items(cells)
+}
+
+fn book_list(app: &mut App, books: &[Book], numbered: bool) -> Paged<Msg> {
+    let mut rows: Vec<E> = vec![];
     let n = books.len();
     for (k, b) in books.iter().enumerate() {
         let (st, prog) = (b.status, b.progress);
@@ -107,13 +93,13 @@ fn book_list(app: &mut App, books: &[Book], numbered: bool) -> E {
         if k + 1 == n {
             r = r.no_divider();
         }
-        col = col.push(r.el());
+        rows.push(r.el());
     }
-    col.el()
+    paged_list(app).items(rows)
 }
 
-fn author_rows(names: &[Group]) -> E {
-    let mut col = column(vec![]);
+fn author_rows(app: &App, names: &[Group]) -> Paged<Msg> {
+    let mut rows: Vec<E> = vec![];
     for (k, Group { name, count: n }) in names.iter().enumerate() {
         let mut r = list_row(name)
             .subtitle(format!("{n} {}", if *n == 1 { "book" } else { "books" }))
@@ -122,13 +108,13 @@ fn author_rows(names: &[Group]) -> E {
         if k + 1 == names.len() {
             r = r.no_divider();
         }
-        col = col.push(r.el());
+        rows.push(r.el());
     }
-    col.el()
+    paged_list(app).items(rows)
 }
 
-fn series_rows(app: &mut App, list: &[Group]) -> E {
-    let mut col = column(vec![]);
+fn series_rows(app: &mut App, list: &[Group]) -> Paged<Msg> {
+    let mut rows: Vec<E> = vec![];
     for (k, Group { name, count: n }) in list.iter().enumerate() {
         let in_series = app.lib.by_series(name).unwrap_or_default();
         let author = in_series.first().map(author).unwrap_or_default();
@@ -150,15 +136,15 @@ fn series_rows(app: &mut App, list: &[Group]) -> E {
         if k + 1 == list.len() {
             r = r.no_divider();
         }
-        col = col.push(r.el());
+        rows.push(r.el());
     }
-    col.el()
+    paged_list(app).items(rows)
 }
 
 /// Calibre collections (and tags) with a fan of covers; a collection holds the books in
 /// `collection_books` order.
-fn collection_rows(app: &mut App, list: &[Group]) -> E {
-    let mut col = column(vec![]);
+fn collection_rows(app: &mut App, list: &[Group]) -> Paged<Msg> {
+    let mut rows: Vec<E> = vec![];
     for (k, Group { name, count: n }) in list.iter().enumerate() {
         let firsts: Vec<Book> = collection_books(app, name).into_iter().take(3).collect();
         let imgs: Vec<rosie_ui::widget::Image> = firsts.iter().map(|b| image(app.cover(b, 56, 84))).collect();
@@ -171,9 +157,9 @@ fn collection_rows(app: &mut App, list: &[Group]) -> E {
         if k + 1 == list.len() {
             r = r.no_divider();
         }
-        col = col.push(r.el());
+        rows.push(r.el());
     }
-    col.el()
+    paged_list(app).items(rows)
 }
 
 /// The books of a collection: books of one series stay together in series order, the
@@ -205,76 +191,57 @@ pub fn view(app: &mut App) -> E {
         top = top.push(controls.el());
     }
 
-    let (content, pages) = match app.view {
+    let content: E = match app.view {
         View::Grid | View::List => {
             let books = books_for(app);
-            let per = if app.view == View::Grid { GRID_PER_PAGE } else { LIST_PER_PAGE };
-            let (range, pages) = page_range(books.len(), per, app.page);
-            let slice = &books[range];
-            let c = if slice.is_empty() {
+            if books.is_empty() {
                 empty_note()
             } else if app.view == View::Grid {
-                padding((0, MARGIN, 0, MARGIN), book_grid(app, slice, GRID_COVER_W)).el()
+                book_grid(app, &books, GRID_COVER_W).el()
             } else {
-                book_list(app, slice, false)
-            };
-            (c, pages)
+                book_list(app, &books, false).el()
+            }
         }
         View::Authors => {
             let all = app.authors();
-            let (range, pages) = page_range(all.len(), GROUP_PER_PAGE, app.page);
-            (author_rows(&all[range]), pages)
+            author_rows(app, &all).el()
         }
         View::Series => {
             let all = app.series();
-            let (range, pages) = page_range(all.len(), GROUP_PER_PAGE, app.page);
-            (series_rows(app, &all[range]), pages)
+            series_rows(app, &all).el()
         }
         View::Collections => {
             let all = app.lib.tags().unwrap_or_default();
-            let (range, pages) = page_range(all.len(), GROUP_PER_PAGE, app.page);
-            let c = if all.is_empty() {
+            if all.is_empty() {
                 center(label("No collections yet. Calibre tags and collections appear here.", BODY.color(INK_2)).lines(3).center().el()).el()
             } else {
-                collection_rows(app, &all[range])
-            };
-            (c, pages)
+                collection_rows(app, &all).el()
+            }
         }
     };
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
 
-    let body = column(vec![hdr, top.el(), gap(XS as u32)]).flex(1, content).push(pager_row(app, pages)).push(gap(S as u32));
+    let body = column(vec![hdr, top.el(), gap(XS as u32)]).flex(1, content).push(gap(S as u32));
     frame(app, body.el(), Some(Tab::Library), false)
 }
 
 pub fn author_view(app: &mut App, name: &str) -> E {
     let books: Vec<Book> = app.lib.by_author(name).unwrap_or_default();
-    let (range, pages) = page_range(books.len(), GRID_PER_PAGE, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let grid = padding((0, MARGIN, 0, MARGIN), book_grid(app, &books[range], AUTHOR_COVER_W)).el();
-    let body = column(vec![header(name).back(Msg::Back).el(), gap(L as u32)]).flex(1, grid).push(pager_row(app, pages)).push(gap(L as u32));
+    let grid = book_grid(app, &books, AUTHOR_COVER_W).el();
+    let body = column(vec![header(name).back(Msg::Back).el(), gap(L as u32)]).flex(1, grid).push(gap(L as u32));
     frame(app, body.el(), None, false)
 }
 
 pub fn series_view(app: &mut App, name: &str) -> E {
     let books: Vec<Book> = app.lib.by_series(name).unwrap_or_default();
-    let (range, pages) = page_range(books.len(), 7, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let list = book_list(app, &books[range], true);
-    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(pager_row(app, pages)).push(gap(L as u32));
+    let list = book_list(app, &books, true).el();
+    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(L as u32));
     frame(app, body.el(), None, false)
 }
 
 pub fn collection_view(app: &mut App, name: &str) -> E {
     let books = collection_books(app, name);
-    let (range, pages) = page_range(books.len(), 6, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let list = book_list(app, &books[range], false);
-    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(pager_row(app, pages)).push(gap(L as u32));
+    let list = book_list(app, &books, false).el();
+    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(L as u32));
     frame(app, body.el(), None, false)
 }
 

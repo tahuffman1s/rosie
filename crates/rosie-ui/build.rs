@@ -1,5 +1,4 @@
-//! Converts the vendored Heroicons (assets/icons/heroicons) and Rosie's own icons in the
-//! same style (assets/icons/eros) from SVG into Rust constants: path segments (move, line,
+//! Converts the vendored Heroicons (assets/icons/heroicons) from SVG into Rust constants: path segments (move, line,
 //! cubic, close; quads are raised to cubics) with their paint (stroke width, caps, joins, or
 //! fill rule). `usvg` is a build-dependency only; nothing parses SVG at run time.
 //! Output: $OUT_DIR/icons_gen.rs, included by src/icons.rs. See docs/icons.md.
@@ -114,7 +113,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.display());
     println!("cargo:rerun-if-changed=build.rs");
     let (mut outline, mut solid) = (BTreeMap::new(), BTreeMap::new());
-    for set in ["heroicons", "eros"] {
+    for set in ["heroicons"] {
         collect(&root.join(set).join("outline"), &mut outline);
         collect(&root.join(set).join("solid"), &mut solid);
     }

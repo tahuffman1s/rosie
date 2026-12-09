@@ -53,7 +53,7 @@ impl WifiConfig {
             net_dir: env_path("EROS_NET_DIR", "/sys/class/net"),
             on_cmd: cmd("EROS_WIFI_ON_CMD").or_else(|| tool("on")),
             off_cmd: cmd("EROS_WIFI_OFF_CMD").or_else(|| tool("down")),
-            dhcp_cmd: env_or("EROS_DHCP_CMD", "udhcpc -i {iface} -q -n -t 5"),
+            dhcp_cmd: env_or("EROS_DHCP_CMD", ""),
             reply_timeout: Duration::from_secs(4),
         }
     }
@@ -321,12 +321,15 @@ impl Wifi for ErosWifi {
         out.state = match st.wpa_state.as_str() {
             "COMPLETED" => {
                 if st.ip_address.is_some() {
+                    self.stop_dhcp(); // reap a finished client (no zombie)
                     self.pending = None;
                     self.failed = None;
                     WifiState::Connected
                 } else {
                     let bssid = st.bssid.clone().unwrap_or_default();
-                    if self.dhcp_for.as_deref() != Some(&bssid) {
+                    // eros-wifi owns DHCP: only an explicitly configured command runs one.
+                    if self.cfg.dhcp_cmd.trim().is_empty() {
+                    } else if self.dhcp_for.as_deref() != Some(&bssid) {
                         self.stop_dhcp();
                         let cmd = dhcp_command(&self.cfg.dhcp_cmd, &self.cfg.iface);
                         self.dhcp = Command::new("sh").arg("-c").arg(cmd).spawn().ok();
@@ -341,7 +344,7 @@ impl Wifi for ErosWifi {
                         self.fail("No address from the router");
                         WifiState::Failed("No address from the router".into())
                     } else {
-                        WifiState::Connecting
+                        WifiState::GettingAddress
                     }
                 }
             }
@@ -706,7 +709,7 @@ mod tests {
         assert!(cmds.contains(&"SAVE_CONFIG".to_string()));
         assert_eq!(w.status().unwrap().state, WifiState::Connecting);
         *state.lock().unwrap() = "NOIP".into();
-        assert_eq!(w.status().unwrap().state, WifiState::Connecting);
+        assert_eq!(w.status().unwrap().state, WifiState::GettingAddress);
         for _ in 0..100 {
             if f.dir.join("dhcp-wlan0").exists() {
                 break;
@@ -722,6 +725,20 @@ mod tests {
             (Some("Hearth"), Some("192.168.1.9"), Some(80))
         );
         assert_eq!(s.mac.as_deref(), Some("02:00:00:00:00:01"));
+    }
+
+    #[test]
+    fn completed_without_ip_spawns_no_dhcp_when_none_configured() {
+        let f = Fake::new(|c| match c.split(' ').next().unwrap() {
+            "STATUS" => "wpa_state=COMPLETED\nssid=Hearth\nbssid=aa:aa:aa:aa:aa:01\n".into(),
+            _ => "FAIL\n".into(),
+        });
+        let mut w = f.wifi();
+        w.cfg.dhcp_cmd = String::new();
+        assert_eq!(w.status().unwrap().state, WifiState::GettingAddress);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!f.dir.join("dhcp-wlan0").exists());
+        assert!(w.dhcp.is_none());
     }
 
     #[test]

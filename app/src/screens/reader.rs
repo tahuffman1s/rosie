@@ -11,7 +11,6 @@ use std::rc::Rc;
 
 pub const MIN_PT: f32 = 8.0;
 pub const MAX_PT: f32 = 20.0;
-const TOC_PER_PAGE: usize = 9;
 
 /// An open book.
 pub struct Reader {
@@ -348,13 +347,9 @@ pub fn contents_view(app: &mut App) -> E {
     let here = r.page;
     // The entry the reader is in: the last one that starts on or before this page.
     let current = toc.iter().rposition(|e| e.page.is_some_and(|p| p <= here));
-    let (range, pages) = page_range(toc.len(), TOC_PER_PAGE, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let start = range.start;
-    let mut list = column(vec![]);
-    for (k, e) in toc[range.clone()].iter().enumerate() {
-        let st = if current == Some(start + k) { TextStyle { weight: 600, ..BODY } } else { BODY };
+    let mut rows: Vec<E> = vec![];
+    for (k, e) in toc.iter().enumerate() {
+        let st = if current == Some(k) { TextStyle { weight: 600, ..BODY } } else { BODY };
         let mut row_ = list_row(&e.title).title_style(st);
         if e.level > 0 {
             row_ = row_.leading(sized(Some(e.level.min(3) * 32), Some(1), spacer_el()).el());
@@ -362,13 +357,13 @@ pub fn contents_view(app: &mut App) -> E {
         if let Some(p) = e.page {
             row_ = row_.trailing(Trailing::Text(format!("{}", p + 1))).on_tap(Msg::Goto(p));
         }
-        if k + 1 == range.len() {
+        if k + 1 == toc.len() {
             row_ = row_.no_divider();
         }
-        list = list.push(row_.el());
+        rows.push(row_.el());
     }
-    let content = if toc.is_empty() { center(label("This book has no table of contents.", BODY.color(INK_2)).el()).el() } else { list.el() };
-    let body = column(vec![header("Contents").back(Msg::Back).el(), gap(S as u32)]).flex(1, content).push(pager_row(app, pages)).push(gap(L as u32));
+    let content = if toc.is_empty() { center(label("This book has no table of contents.", BODY.color(INK_2)).el()).el() } else { paged_list(app).items(rows).el() };
+    let body = column(vec![header("Contents").back(Msg::Back).el(), gap(S as u32)]).flex(1, content).push(gap(L as u32));
     frame(app, body.el(), None, false)
 }
 

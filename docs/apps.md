@@ -35,7 +35,8 @@ Permissions are declared and shown at install; they are advisory for now (not en
 Unknown keys are ignored; an unknown permission name is kept as `Unknown`. `exec` and
 `icon` must be relative, must not contain `..` and must end in `.png` or `.svg` (an SVG
 is rasterised at the size shown, 144 px in the grid, 72 px in the store list; no text or
-external images, so convert text to paths). Without an icon Rosie shows a generic tile.
+external images, so convert text to paths). Follow the outlined tile template in
+`docs/icons.md` (white tile, dark border, dark Heroicons glyph). Without an icon Rosie shows a generic tile.
 
 ## How Rosie starts an app
 

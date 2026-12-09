@@ -218,3 +218,54 @@ fn app_can_ask_for_a_book() {
     assert!(!r.app.apps.data_root.join("dev.test.req/request.toml").exists());
     r.app.show(Screen::Root(Tab::Apps));
 }
+
+#[test]
+fn apps_grid_fills_its_pages_and_reports_what_it_shows() {
+    let mut r = Rig::new();
+    for i in 0..30 {
+        fake::write_app(&r.app.apps.apps_root, &format!("dev.test.a{i:02}"), &format!("App {i:02}"), "1.0.0", "x", "exit 0", 7);
+    }
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    let info = r.app.paged.get().expect("the grid reports");
+    assert!(info.pages >= 2, "30 apps need several pages: {info:?}");
+    assert_eq!((info.first, info.shown % COLS), (0, 0), "full rows on a non-last page: {info:?}");
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 2);
+}
+
+#[test]
+fn few_apps_share_one_page_without_a_pager() {
+    let mut r = Rig::new();
+    for i in 0..5 {
+        fake::write_app(&r.app.apps.apps_root, &format!("dev.test.a{i}"), &format!("App {i}"), "1.0.0", "x", "exit 0", 7);
+    }
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    let info = r.app.paged.get().unwrap();
+    assert_eq!((info.pages, info.first, info.shown), (1, 0, 5));
+}
+
+#[test]
+fn store_list_fills_its_pages() {
+    let mut r = Rig::new();
+    let apps = (0..40)
+        .map(|i| IndexEntry {
+            id: format!("dev.test.s{i}"),
+            name: format!("Store app {i}"),
+            version: "1.0.0".into(),
+            description: "A store app with a description.".into(),
+            author: "A".into(),
+            min_rosie: "0.0.0".into(),
+            permissions: vec![],
+            url: String::new(),
+            sha256: String::new(),
+            size: 1000,
+            icon_png: None,
+            icon_svg: None,
+        })
+        .collect();
+    r.app.apps.store = Load::Ready(Index { format: 1, generated: String::new(), apps });
+    r.app.show(Screen::Apps(Page::Store));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 2, "40 store apps need several pages");
+}

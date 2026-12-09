@@ -10,8 +10,6 @@ use rosie_ui::widget::*;
 use rosie_ui::Rect;
 use std::io;
 
-const LOG_LINES: usize = 22;
-const INFO_ROWS: usize = 9;
 pub const TEST_PAGES: usize = 5;
 // Pattern order: steps, black, checkerboard, white, text. A tap shows the pressed
 // (inverted) screen first, so no pattern may follow its own inverse.
@@ -231,36 +229,21 @@ fn with_confirm(page: E, t: BootTarget) -> E {
 // ---------------------------------------------------------------- logs
 
 pub fn logs_view(app: &mut App) -> E {
-    let page = app.page;
+    let mut list = crate::screens::paged_list(app);
     let m = &app.settings.dev;
-    let (range, pages) = page_range(m.logs.len(), LOG_LINES, page);
-    let mut col = column(vec![header("Logs").back(AppMsg::Back).el(), gap(S as u32)]);
     if m.logs.is_empty() {
-        col = col.push(note("The log is empty.", BODY.color(INK_2)));
+        list = list.item(note("The log is empty.", BODY.color(INK_2)));
     }
-    for line in &m.logs[range] {
-        col = col.push(
+    for line in &m.logs {
+        list = list.item(
             padding(
                 (0, MARGIN, 0, MARGIN),
-                sized(
-                    None,
-                    Some(36),
-                    label(line.clone(), CAPTION.color(INK)).lines(1).el(),
-                )
-                .el(),
+                sized(None, Some(36), label(line.clone(), CAPTION.color(INK)).lines(1).el()).el(),
             )
             .el(),
         );
     }
-    app.pages = pages;
-    app.page = page.min(pages - 1);
-    let body = column(vec![]).flex(1, col.el()).push(
-        padding(
-            (0, MARGIN, S, MARGIN),
-            pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el(),
-        )
-        .el(),
-    );
+    let body = column(vec![header("Logs").back(AppMsg::Back).el(), gap(S as u32)]).flex(1, list.el());
     crate::screens::frame(app, body.el(), None, false)
 }
 
@@ -402,7 +385,6 @@ pub fn version_view(app: &mut App) -> E {
 }
 
 pub fn info_view(app: &mut App) -> E {
-    let page = app.page;
     let m = &app.settings.dev;
     let i = &m.info;
     let mut rows: Vec<(String, String)> = vec![
@@ -447,22 +429,7 @@ pub fn info_view(app: &mut App) -> E {
         rows.push(("Serial".into(), s.clone()));
     }
     rows.retain(|r| !r.1.is_empty());
-    let (range, pages) = page_range(rows.len(), INFO_ROWS, page);
-    let mut col = column(vec![
-        header("Device info").back(AppMsg::Back).el(),
-        gap(S as u32),
-    ]);
-    for (k, v) in &rows[range] {
-        col = col.push(kv(k, v));
-    }
-    app.pages = pages;
-    app.page = page.min(pages - 1);
-    let body = column(vec![]).flex(1, col.el()).push(
-        padding(
-            (0, MARGIN, S, MARGIN),
-            pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el(),
-        )
-        .el(),
-    );
+    let list = crate::screens::paged_list(app).items(rows.iter().map(|(k, v)| kv(k, v)));
+    let body = column(vec![header("Device info").back(AppMsg::Back).el(), gap(S as u32)]).flex(1, list.el());
     crate::screens::frame(app, body.el(), None, false)
 }

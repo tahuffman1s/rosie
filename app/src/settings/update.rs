@@ -12,7 +12,6 @@ use super::{Msg as SMsg, Page, E};
 use crate::app::{App, Msg as AppMsg, Screen};
 use rosie_markdown::MarkdownView;
 use rosie_platform::{BatteryState, LocalTime, Platform, WifiState};
-use rosie_ui::icons::Icon;
 use rosie_ui::refresh::Change;
 use rosie_ui::theme::*;
 use rosie_ui::widget::*;
@@ -42,7 +41,6 @@ pub const CONFIRM_DELAY: Duration = Duration::from_secs(30);
 /// A failed automatic check is tried again no sooner than this.
 const AUTO_RETRY: Duration = Duration::from_secs(15 * 60);
 /// Height of the release notes area.
-const NOTES_H: u32 = 720;
 /// Below this charge a boot loader update is not started (unless charging).
 const MIN_BATTERY: u8 = 25;
 
@@ -755,39 +753,60 @@ fn check_view(app: &mut App, phase: &Phase) -> E {
     screen(app, "System update", parts)
 }
 
-/// The release notes, drawn by the shared Markdown view.
+/// The release notes, drawn by the shared Markdown view: fills the room it is given, pages
+/// to fit it and draws its own pager at the foot (reported to the app like a `Paged`).
 struct Notes {
     md: Rc<RefCell<MarkdownView>>,
     page: usize,
+    sink: rosie_ui::widget::PageSink,
+    pager: Option<Pager<AppMsg>>,
+    shown: u32,
     r: Rect,
 }
 
-impl<M> Widget<M> for Notes {
-    fn measure(&mut self, _: &mut Ctx, max_w: u32, _: u32) -> (u32, u32) {
-        (max_w, NOTES_H)
+impl Widget<AppMsg> for Notes {
+    fn measure(&mut self, _: &mut Ctx, max_w: u32, max_h: u32) -> (u32, u32) {
+        (max_w, max_h)
     }
-    fn layout(&mut self, _: &mut Ctx, r: Rect) {
+    fn layout(&mut self, cx: &mut Ctx, r: Rect) {
         self.r = r;
+        let (w, full) = (r.w.saturating_sub(2 * MARGIN as u32), r.h.saturating_sub(M as u32));
+        let mut md = self.md.borrow_mut();
+        md.layout(cx.text, w);
+        let mut avail = full;
+        let mut pages = md.page_count(avail);
+        if pages > 1 {
+            avail = full.saturating_sub(TARGET);
+            pages = md.page_count(avail);
+        }
+        let page = self.page.min(pages - 1);
+        self.shown = avail;
+        self.sink.set(Some(PageInfo { page, pages, avail, ..Default::default() }));
+        self.page = page;
+        self.pager = None;
+        if pages > 1 {
+            let mut p = pager(page, pages, AppMsg::PagePrev, AppMsg::PageNext);
+            p.layout(cx, Rect::new(r.x + MARGIN, r.bottom() - TARGET as i32, r.w.saturating_sub(2 * MARGIN as u32), TARGET));
+            self.pager = Some(p);
+        }
     }
     fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
-        self.md.borrow_mut().draw(cx.text, c, self.r, self.page);
+        let area = Rect::new(self.r.x + MARGIN, self.r.y + M, self.r.w.saturating_sub(2 * MARGIN as u32), self.shown);
+        self.md.borrow_mut().draw(cx.text, c, area, self.page);
+        if let Some(p) = &self.pager {
+            p.draw(cx, c);
+        }
     }
     fn rect(&self) -> Rect {
         self.r
     }
+    fn tap(&self, x: i32, y: i32) -> Option<(AppMsg, Rect)> {
+        self.pager.as_ref().and_then(|p| p.tap(x, y))
+    }
 }
 
 fn available_view(app: &mut App) -> E {
-    let notes_w = app.settings.upd.width.saturating_sub(2 * MARGIN as u32);
     let md = app.settings.upd.md.clone();
-    let mut pages = 1;
-    if let Some(md) = &md {
-        let mut md = md.borrow_mut();
-        md.layout(&mut app.text, notes_w);
-        pages = md.page_count(NOTES_H);
-    }
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
     let u = &app.settings.upd;
     let ver = u.new_version();
     let mut parts = vec![
@@ -813,27 +832,22 @@ fn available_view(app: &mut App) -> E {
         parts.push(pad(label(s, BODY.color(INK_2)).lines(2).el()));
     }
     parts.push(divider().inset(MARGIN).el());
-    if let Some(md) = md {
-        parts.push(padding((M, MARGIN, 0, MARGIN), Notes { md, page: app.page, r: Rect::new(0, 0, 0, 0) }.el()).el());
+    let mut col = column(vec![header("System update").back(AppMsg::Back).el()]);
+    for p in parts {
+        col = col.push(p);
     }
-    parts.push(notes_pager(app.page, pages));
+    match md {
+        Some(md) => {
+            let notes = Notes { md, page: app.page, sink: app.paged.clone(), pager: None, shown: 0, r: Rect::new(0, 0, 0, 0) };
+            col = col.flex(1, notes.el());
+        }
+        None => col = col.flex(1, spacer_el()),
+    }
     if let Some(n) = &app.settings.upd.notice {
-        parts.push(pad(label(n.clone(), CAPTION).lines(2).el()));
+        col = col.push(pad(label(n.clone(), CAPTION).lines(2).el()));
     }
-    parts.push(btn_row(vec![secondary("Later", m(Msg::Later)).el(), primary("Install", m(Msg::Install)).el()]));
-    screen(app, "System update", parts)
-}
-
-/// Previous, "2/5", next: the page keys do the same.
-fn notes_pager(page: usize, pages: usize) -> E {
-    let prev = icon_button(Icon::Back, AppMsg::PagePrev).enabled(page > 0).grey(if page > 0 { INK } else { INK_3 });
-    let next = icon_button(Icon::Forward, AppMsg::PageNext).enabled(page + 1 < pages).grey(if page + 1 < pages { INK } else { INK_3 });
-    let mid = center(label(format!("{}/{}", page + 1, pages), LABEL.color(INK_2)).el());
-    padding(
-        (0, MARGIN, 0, MARGIN),
-        sized(None, Some(TARGET), row(vec![]).fixed(TARGET, prev.el()).flex(1, mid.el()).fixed(TARGET, next.el()).el()).el(),
-    )
-    .el()
+    col = col.push(btn_row(vec![secondary("Later", m(Msg::Later)).el(), primary("Install", m(Msg::Install)).el()]));
+    crate::screens::frame(app, col.el(), None, false)
 }
 
 fn boot_view(app: &mut App) -> E {

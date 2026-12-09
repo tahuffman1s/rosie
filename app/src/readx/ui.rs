@@ -2,7 +2,7 @@
 use super::view::Side;
 use super::zones::{Action, Diagram, Zone};
 use super::*;
-use crate::screens::{frame, gap, pager_row};
+use crate::screens::{frame, gap};
 use crate::widgets::panel;
 use rosie_reader::Fit;
 use rosie_ui::canvas::Canvas;
@@ -11,7 +11,6 @@ use rosie_ui::theme::*;
 use rosie_ui::Rect;
 
 const ZERO: Rect = Rect::new(0, 0, 0, 0);
-const PER_PAGE: usize = 6;
 /// The grey of a highlight, and of a selection that is still open (multiples of 17).
 const HIGHLIGHT: u8 = 187;
 const PENDING: u8 = 136;
@@ -588,12 +587,9 @@ fn annots_view(app: &mut App) -> E {
         (i, m, p)
     }).collect();
     sorted.sort_by_key(|(_, m, p)| (p.unwrap_or(usize::MAX), m.at));
-    let (range, pages) = page_range(sorted.len(), PER_PAGE, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let mut list = column(vec![]);
-    let n = range.len();
-    for (k, (i, m, p)) in sorted[range].iter().enumerate() {
+    let mut list: Vec<E> = vec![];
+    let n = sorted.len();
+    for (k, (i, m, p)) in sorted.iter().enumerate() {
         let at = p.map(|p| format!("page {}", p + 1)).unwrap_or_default();
         let place = [m.chapter.clone(), at].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
         let (title, sub) = match tab {
@@ -605,21 +601,21 @@ fn annots_view(app: &mut App) -> E {
         if k + 1 == n {
             r = r.no_divider();
         }
-        list = list.push(r.el());
+        list.push(r.el());
     }
     let empty = match tab {
         Tab::Bookmarks => "No bookmarks yet. Bookmark a page from the reader menu.",
         Tab::Highlights => "No highlights yet. Hold a word and choose Highlight.",
         Tab::Notes => "No notes yet. Hold a word and choose Note.",
     };
-    let content: E = if n == 0 { center(padding((0, XXL, 0, XXL), label(empty, BODY.color(INK_2)).center().lines(3).el()).el()).el() } else { list.el() };
+    let content: E = if n == 0 { center(padding((0, XXL, 0, XXL), label(empty, BODY.color(INK_2)).center().lines(3).el()).el()).el() } else { crate::screens::paged_list(app).items(list).el() };
     let seg = segmented(Tab::ALL.iter().map(|t| t.name().to_string()).collect(), Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0), |i| msg(Msg::Tab(Tab::ALL[i.min(2)])));
     let mut foot = column(vec![]).gap(S).padding((S, MARGIN, M, MARGIN));
     if let Some(e) = &app.readx.ui.exported {
         foot = foot.push(label(e, CAPTION).lines(2).el());
     }
     foot = foot.push(primary("Export to Markdown", msg(Msg::Export)).el());
-    let body = column(vec![header("Notes").back(AppMsg::Back).el(), padding((0, MARGIN, S, MARGIN), seg.el()).el()]).flex(1, content).push(pager_row(app, pages)).push(foot.el());
+    let body = column(vec![header("Notes").back(AppMsg::Back).el(), padding((0, MARGIN, S, MARGIN), seg.el()).el()]).flex(1, content).push(foot.el());
     frame(app, body.el(), None, false)
 }
 

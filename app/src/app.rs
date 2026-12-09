@@ -183,6 +183,8 @@ pub struct App {
     pub page: usize,
     /// Page count of the paged view built last.
     pub pages: usize,
+    /// Written by a `Paged` widget at layout: its page count wins over `pages`.
+    pub paged: rosie_ui::widget::PageSink,
     pub view: View,
     pub filter: Filter,
     pub sort: Sort,
@@ -250,6 +252,7 @@ impl App {
             stack: Vec::new(),
             page: 0,
             pages: 1,
+            paged: Default::default(),
             view: View::Grid,
             filter: Filter::All,
             sort: Sort::Recent,
@@ -382,6 +385,7 @@ impl App {
     // ---------------------------------------------------------------- view
 
     pub fn view(&mut self) -> El<Msg> {
+        self.paged.set(None);
         let mut root = match self.screen.clone() {
             Screen::Root(Tab::Home) => screens::home::view(self),
             Screen::Root(Tab::Library) => screens::library::view(self),
@@ -645,6 +649,14 @@ impl App {
 
     // ---------------------------------------------------------------- drawing
 
+    /// Take the page count a `Paged` widget found while laying out the last tree.
+    pub fn sync_pages(&mut self) {
+        if let Some(i) = self.paged.get() {
+            self.pages = i.pages;
+            self.page = i.page;
+        }
+    }
+
     /// Build the tree, draw it, and present what changed.
     pub fn redraw(&mut self, p: &mut Platform, change: Change) -> io::Result<()> {
         if let Some(b) = p.battery.as_ref().and_then(|b| b.state()) {
@@ -656,6 +668,7 @@ impl App {
         let (w, h) = (self.canvas.width, self.canvas.height);
         let mut c = Canvas::new(w, h);
         widget::render(&mut tree, &mut self.text, &mut c);
+        self.sync_pages();
         let plan = self.planner.plan(&self.shown, &c.pixels, change);
         if !plan.is_empty() {
             crate::rotate::present(p, self.quick.rotated, &c, &plan)?;
@@ -844,7 +857,9 @@ impl App {
         loop {
             // Wake every second only while something is busy; otherwise wake rarely (the Wi-Fi
             // status poll) or not at all, so an idle reader keeps the CPU asleep.
-            let timeout = if self.wants_tick() {
+            let timeout = if crate::settings::wifi_busy(self) {
+                Some(crate::settings::WIFI_FAST)
+            } else if self.wants_tick() {
                 Some(TICK)
             } else if self.settings.wifi.available {
                 Some(crate::settings::WIFI_POLL)

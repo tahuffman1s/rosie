@@ -180,3 +180,22 @@ fn all_pages_build() {
         let _ = view(&mut t.app, pg);
     }
 }
+
+#[test]
+fn server_book_list_fills_its_pages_and_covers_follow_the_shown_page() {
+    let mut t = rig();
+    t.app.prefs.set("calibre.server", "127.0.0.1:1");
+    let src = Src { title: "Newest".into(), query: String::new(), order: Order::Newest };
+    update(&mut t.app, &mut t.p, Msg::Browse(src.clone())).unwrap();
+    let token = t.app.cal.srv.token;
+    let items: Vec<RemoteBook> = (0..40).map(|i| rb(i, &format!("Book {i}"))).collect();
+    let page = rosie_calibre::Paged { items, total: 40, offset: 0 };
+    t.app.cal.srv.reply.send(SMsg::Books { token, lib: "main".into(), libs: vec![], res: Ok(page) }).unwrap();
+    poll_server(&mut t.app);
+    t.app.show(Screen::Cal(Page::Books(src)));
+    t.app.redraw(&mut t.p, rosie_ui::refresh::Change::Screen).unwrap();
+    let pages = crate::screens::check_fill(&mut t.app, &mut t.p);
+    assert!(pages >= 2, "40 books need several pages");
+    let i = t.app.paged.get().unwrap();
+    assert!(i.shown > 0 && i.first + i.shown <= 40);
+}

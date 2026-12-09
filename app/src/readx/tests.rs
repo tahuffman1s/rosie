@@ -281,3 +281,24 @@ fn locate_finds_whole_partial_and_repeated_passages() {
     assert_eq!(ui::locate(&w, "x y a b", 0), Some(0..2), "began on the previous page");
     assert_eq!(ui::locate(&w, "zzz", 0), None);
 }
+
+#[test]
+fn annotation_list_fills_its_pages() {
+    let mut r = Rig::new();
+    demo_book(&mut r);
+    let b = r.app.readx.book.as_mut().unwrap();
+    for i in 0..20 {
+        b.ann.marks.push(super::store::Mark {
+            kind: super::store::Kind::Bookmark,
+            at: i,
+            loc: String::new(),
+            chapter: "Chapter".into(),
+            text: format!("Bookmark number {i}"),
+            note: String::new(),
+            hint: 0,
+        });
+    }
+    r.msg(Msg::Open(Page::Annots));
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 2, "{pages} pages");
+}

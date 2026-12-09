@@ -25,6 +25,11 @@ pub fn section(title: &str) -> E {
     padding((XL + 12, MARGIN, S, MARGIN), label(title, TITLE).el()).el()
 }
 
+/// The header that leads a page continuing a section: "Reading (continued)".
+pub fn section_cont(title: &str) -> E {
+    padding((M, MARGIN, S, MARGIN), label(format!("{title} (continued)"), TITLE.color(INK_2)).el()).el()
+}
+
 /// A drill-down row: title, optional value text and a chevron.
 pub fn nav_row(title: &str, value: Option<String>, on_tap: AppMsg, last: bool) -> E {
     let mut items: Vec<E> = vec![];

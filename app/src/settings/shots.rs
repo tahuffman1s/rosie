@@ -1,6 +1,6 @@
 //! `rosie --sim`: one PNG per settings page.
 use super::images::{Kind, Msg as IMsg};
-use super::{dev, wifi, Msg, Page};
+use super::{dev, search, wifi, Msg, Page};
 use crate::app::{App, Screen, Tab};
 use rosie_platform::sim::SimHandle;
 use rosie_platform::{BootTarget, Platform};
@@ -70,6 +70,17 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
     app.screen = Screen::Root(Tab::Settings);
     super::refresh(app, p);
     shot(app, p, state, out, "root")?;
+    app.page = 1;
+    shot(app, p, state, out, "root-2")?;
+    app.page = 0;
+
+    go(app, p, Page::Search)?;
+    shot(app, p, state, out, "search")?;
+    for c in "time".chars() {
+        super::update(app, p, Msg::Search(search::Msg::Key(KeyPress::Char(c))))?;
+    }
+    shot(app, p, state, out, "search-time")?;
+    app.show(Screen::Root(Tab::Settings));
 
     go(app, p, Page::Frontlight)?;
     shot(app, p, state, out, "frontlight")?;

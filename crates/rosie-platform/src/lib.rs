@@ -316,8 +316,10 @@ pub enum WifiState {
     Off,
     Disconnected,
     Scanning,
-    /// Associating, authenticating or waiting for an address.
+    /// Associating or authenticating (the 4-way handshake included).
     Connecting,
+    /// Joined (the supplicant is COMPLETED) but no IP address yet.
+    GettingAddress,
     Connected,
     /// The last connect failed (wrong password, no answer, ...).
     Failed(String),

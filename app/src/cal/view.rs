@@ -1,12 +1,10 @@
 //! The Calibre pages.
 use super::*;
-use crate::screens::{frame, gap, pager_row};
+use crate::screens::{frame, gap};
 use crate::settings::parts::{note, nav_row, section};
 use rosie_ui::icons::Icon;
 use rosie_ui::theme::*;
 
-pub const BOOKS_PER_PAGE: usize = 6;
-const GROUPS_PER_PAGE: usize = 7;
 
 fn c(m: Msg) -> AppMsg {
     AppMsg::Cal(m)
@@ -192,15 +190,11 @@ fn books(app: &mut App, src: &Src) -> E {
         Load::Done(b) => b.total,
         _ => 0,
     };
-    let (range, pages) = page_range(items.len(), BOOKS_PER_PAGE, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let slice = &items[range];
-    let mut list = column(vec![]);
-    if slice.is_empty() {
-        list = list.push(center(label("Nothing found.", BODY.color(INK_2)).el()).el());
+    let mut list = crate::screens::paged_list(app);
+    if items.is_empty() {
+        list = list.item(sized(None, Some(TARGET * 2), center(label("Nothing found.", BODY.color(INK_2)).el()).el()).el());
     }
-    for (k, b) in slice.iter().enumerate() {
+    for (k, b) in items.iter().enumerate() {
         let img = cover(app, b.id, &b.title, 64, 96);
         let mut r = list_row(&b.title)
             .title_style(BOOK_TITLE)
@@ -208,16 +202,15 @@ fn books(app: &mut App, src: &Src) -> E {
             .leading(sized(Some(64), Some(96), image(img).el()).el())
             .trailing(Trailing::Text(rosie_calibre::best_format(&b.formats).unwrap_or_default()))
             .on_tap(c(Msg::Open(Page::Detail(b.id))));
-        if k + 1 == slice.len() {
+        if k + 1 == items.len() {
             r = r.no_divider();
         }
-        list = list.push(r.el());
+        list = list.item(r.el());
     }
     let mut body = column(vec![hdr, gap(S as u32)]).flex(1, list.el());
     if total > items.len() {
         body = body.push(note(format!("Showing the first {} of {total}. Search to narrow it down.", items.len()), CAPTION));
     }
-    body = body.push(pager_row(app, pages)).push(gap(S as u32));
     frame(app, body.el(), None, false)
 }
 
@@ -239,22 +232,18 @@ fn groups(app: &mut App, cat: Category) -> E {
         Load::Done(g) => g.clone(),
         _ => vec![],
     };
-    let (range, pages) = page_range(all.len(), GROUPS_PER_PAGE, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let slice = &all[range];
-    let mut list = column(vec![]);
-    for (k, g) in slice.iter().enumerate() {
+    let mut list = crate::screens::paged_list(app);
+    for (k, g) in all.iter().enumerate() {
         let mut r = list_row(&g.name)
             .subtitle(format!("{} {}", g.count, if g.count == 1 { "book" } else { "books" }))
             .trailing(Trailing::Chevron)
             .on_tap(c(Msg::Group(cat, g.name.clone())));
-        if k + 1 == slice.len() {
+        if k + 1 == all.len() {
             r = r.no_divider();
         }
-        list = list.push(r.el());
+        list = list.item(r.el());
     }
-    let body = column(vec![hdr, gap(S as u32)]).flex(1, list.el()).push(pager_row(app, pages)).push(gap(S as u32));
+    let body = column(vec![hdr, gap(S as u32)]).flex(1, list.el());
     frame(app, body.el(), None, false)
 }
 

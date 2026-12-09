@@ -561,13 +561,19 @@ fn poll_server(app: &mut App) -> bool {
     changed
 }
 
+/// The books the last layout of the list showed (before the first layout: the first few).
+fn shown_books<'a>(app: &App, items: &'a [RemoteBook]) -> &'a [RemoteBook] {
+    let (first, n) = app.paged.get().map_or((0, 8), |i| (i.first, i.shown));
+    let first = first.min(items.len());
+    &items[first..(first + n).min(items.len())]
+}
+
 /// Cover requests for what the current screen shows, and listings that went stale.
 fn feed_server(app: &mut App) {
     let page = match &app.screen {
         Screen::Cal(p) => p.clone(),
         _ => return,
     };
-    let per = view::BOOKS_PER_PAGE;
     let ids: Vec<u64> = match &page {
         Page::Books(src) => {
             if app.cal.srv.books_src.as_ref() != Some(src) && !matches!(app.cal.srv.books, Load::Loading) {
@@ -575,7 +581,7 @@ fn feed_server(app: &mut App) {
                 return;
             }
             match &app.cal.srv.books {
-                Load::Done(b) => b.items.iter().skip(app.page * per).take(per).map(|b| b.id).collect(),
+                Load::Done(b) => shown_books(app, &b.items).iter().map(|b| b.id).collect(),
                 _ => vec![],
             }
         }
@@ -749,7 +755,7 @@ fn pending_server(app: &App) -> bool {
         Screen::Cal(Page::Books(src)) => {
             s.books_src.as_ref() != Some(src)
                 || match &s.books {
-                    Load::Done(b) => b.items.iter().skip(app.page * view::BOOKS_PER_PAGE).take(view::BOOKS_PER_PAGE).any(|b| !s.asked.contains(&b.id)),
+                    Load::Done(b) => shown_books(app, &b.items).iter().any(|b| !s.asked.contains(&b.id)),
                     _ => false,
                 }
         }

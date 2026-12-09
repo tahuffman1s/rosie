@@ -375,7 +375,9 @@ fn logs_and_device_info_show_the_system_facts() {
     r.key(Key::Back);
     r.open(Page::DeviceInfo);
     assert_eq!(r.app.settings.dev.info.soc, "Allwinner B288");
-    assert!(r.app.pages >= 2);
+    assert!(r.app.pages >= 1);
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 1);
     let _ = r.dir.path();
 }
 
@@ -519,4 +521,144 @@ fn wifi_probe_window_ends_but_opening_the_page_or_quick_settings_looks_again() {
     q.app.dispatch(&mut q.p, AppMsg::Quick(crate::quick::Msg::Toggle)).unwrap();
     assert!(q.app.settings.wifi.available);
     assert!(q.p.wifi.is_some());
+}
+
+#[test]
+fn settings_root_fills_its_pages() {
+    let mut r = Rig::new();
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 2, "the Settings list needs several pages, got {pages}");
+}
+
+#[test]
+fn wifi_connect_shows_connected_within_a_poll_after_the_address_arrives() {
+    use crate::settings::wifi::Busy;
+    let mut r = Rig::new();
+    wifi::reload(&mut r.app, &mut r.p);
+    // Joined but no address yet, right after switching on.
+    r.st.borrow_mut().wifi.state = WifiState::GettingAddress;
+    r.app.settings.wifi.busy = Some((Busy::TurningOn, Instant::now() + Duration::from_secs(20)));
+    assert!(r.app.settings.wifi.enabled);
+    assert!(wifi::busy(&r.app));
+    r.app.tick(&mut r.p).unwrap();
+    // Still waiting: keeps the fast re-poll, and says so.
+    assert!(wifi::busy(&r.app));
+    assert_eq!(r.app.settings.wifi.status.as_ref().unwrap().state, WifiState::GettingAddress);
+    assert!(r.app.settings.wifi.status_line().starts_with("Connected, getting address"));
+    // The address arrives: the next fast poll (no input) shows Connected and stops ticking.
+    r.st.borrow_mut().wifi.state = WifiState::Connected;
+    r.app.tick(&mut r.p).unwrap();
+    assert_eq!(r.app.settings.wifi.status.as_ref().unwrap().state, WifiState::Connected);
+    assert!(!wifi::busy(&r.app));
+}
+
+#[test]
+fn image_list_and_wifi_list_fill_their_pages() {
+    let mut r = Rig::new();
+    r.open(Page::Wifi);
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 1);
+    r.key(Key::Back);
+    r.open(Page::Images(Kind::Logo));
+    // Plenty of pictures: the list needs more than one page.
+    let dir = r.paths().logos;
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..30 {
+        image::GrayImage::from_pixel(8, 8, image::Luma([i as u8 * 8])).save(dir.join(format!("pic{i:02}.png"))).unwrap();
+    }
+    r.app.settings.img.open(Kind::Logo);
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 2, "30 pictures on {pages} page(s)");
+}
+
+#[test]
+fn search_finds_settings_by_name_section_and_keyword() {
+    use super::search::{search, TABLE};
+    let first = |q: &str| TABLE[*search(q).first().unwrap_or_else(|| panic!("no hit for {q:?}"))].name;
+    assert_eq!(first("wifi"), "Wi-Fi");
+    assert_eq!(first("Wi-Fi"), "Wi-Fi");
+    assert_eq!(first("time"), "Date & time");
+    assert_eq!(first("clock"), "Date & time");
+    assert_eq!(first("zone"), "Time zone");
+    assert!(search("zone").iter().any(|&i| TABLE[i].name == "Date & time"));
+    assert_eq!(first("font"), "Font and layout");
+    assert_eq!(first("light"), "Frontlight");
+    assert_eq!(first("update"), "System update");
+    assert_eq!(first("logo"), "Boot logo");
+    assert_eq!(first("sleep"), "Sleep image");
+    assert_eq!(first("refresh"), "Full refresh every");
+    assert_eq!(first("dictionary"), "Dictionary");
+    assert_eq!(first("developer"), "Developer");
+    assert_eq!(first("WIFI"), "Wi-Fi");
+    assert!(search("display").iter().any(|&i| TABLE[i].name == "Boot logo"));
+    assert!(search("").is_empty());
+    assert!(search("qqqq").is_empty());
+}
+
+#[test]
+fn every_row_of_the_settings_root_is_searchable() {
+    use super::search::TABLE;
+    let mut r = Rig::new();
+    let targets: Vec<AppMsg> = TABLE.iter().map(|it| (it.target)()).collect();
+    let mut seen: Vec<AppMsg> = vec![];
+    for pg in 0..4 {
+        r.app.page = pg;
+        r.app.redraw(&mut r.p, Change::Content).unwrap();
+        for y in (0..1200).step_by(3) {
+            for x in (0..825).step_by(3) {
+                if let Some((m, _)) = r.app.hit(x, y) {
+                    if !seen.contains(&m) {
+                        seen.push(m);
+                    }
+                }
+            }
+        }
+    }
+    r.app.page = 0;
+    for m in &seen {
+        let known = matches!(m, AppMsg::Tab(_) | AppMsg::Quick(crate::quick::Msg::Toggle) | AppMsg::PagePrev | AppMsg::PageNext | AppMsg::Swallow | AppMsg::Dismiss)
+            || *m == AppMsg::Set(Msg::Open(Page::Search))
+            || targets.contains(m);
+        assert!(known, "a Settings root row is missing from the search table: {m:?}");
+    }
+    for it in TABLE.iter().filter(|i| i.root) {
+        assert!(seen.contains(&(it.target)()), "{} is in the table as a root row but not on the root", it.name);
+    }
+}
+
+#[test]
+fn search_opens_the_page_of_a_result() {
+    use super::search::{self, TABLE};
+    let mut r = Rig::new();
+    r.tap_set(Msg::Open(Page::Search));
+    assert_eq!(r.app.screen, Screen::Setting(Page::Search));
+    for c in "wifi".chars() {
+        r.tap_set(Msg::Search(search::Msg::Key(KeyPress::Char(c))));
+    }
+    assert_eq!(r.app.settings.search.query, "wifi");
+    let i = TABLE.iter().position(|t| t.name == "Wi-Fi").unwrap();
+    r.tap_set(Msg::Search(search::Msg::Go(i)));
+    assert_eq!(r.app.screen, Screen::Setting(Page::Wifi));
+    r.key(Key::Back);
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    // A deeper target and a time one.
+    r.tap_set(Msg::Open(Page::Search));
+    for c in "time".chars() {
+        r.tap_set(Msg::Search(search::Msg::Key(KeyPress::Char(c))));
+    }
+    let i = TABLE.iter().position(|t| t.name == "Time zone").unwrap();
+    r.tap_set(Msg::Search(search::Msg::Go(i)));
+    assert_eq!(r.app.screen, Screen::Timeset(crate::timeset::Page::Zones));
+}
+
+#[test]
+fn search_results_fill_their_pages() {
+    use super::search;
+    let mut r = Rig::new();
+    r.tap_set(Msg::Open(Page::Search));
+    r.app.settings.search.typing = false;
+    r.app.settings.search.query = "e".into();
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 1);
+    let _ = search::TABLE.len();
 }

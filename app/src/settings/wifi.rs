@@ -10,7 +10,6 @@ use rosie_ui::widget::*;
 use std::io;
 use std::time::{Duration, Instant};
 
-const PER_PAGE: usize = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
@@ -141,8 +140,11 @@ impl Model {
         }
     }
 
-    fn status_line(&self) -> String {
+    pub fn status_line(&self) -> String {
         if let Some((b, _)) = self.busy {
+            if self.status.as_ref().is_some_and(|s| s.state == WifiState::GettingAddress) {
+                return "Connected, getting address\u{2026}".into();
+            }
             return b.text().into();
         }
         if let Some(e) = &self.err {
@@ -156,6 +158,7 @@ impl Model {
             WifiState::Disconnected => "Not connected".into(),
             WifiState::Scanning => "Scanning\u{2026}".into(),
             WifiState::Connecting => "Connecting\u{2026}".into(),
+            WifiState::GettingAddress => "Connected, getting address\u{2026}".into(),
             WifiState::Connected => format!(
                 "Connected to {} \u{b7} {}",
                 s.ssid.as_deref().unwrap_or("?"),
@@ -323,6 +326,14 @@ pub fn probe_tick(app: &mut App, p: &mut Platform) -> bool {
     wants_probe(app) && detect(app, p, false)
 }
 
+/// The supplicant is joining a network (not yet Connected or Failed).
+fn joining(s: &Option<WifiState>) -> bool {
+    matches!(s, Some(WifiState::Connecting) | Some(WifiState::GettingAddress))
+}
+
+/// Wake-up interval while a switch-on or join is in progress.
+pub const FAST: Duration = Duration::from_millis(700);
+
 /// Something is in progress (`tick` wanted).
 pub fn busy(app: &App) -> bool {
     app.settings.wifi.busy.is_some()
@@ -342,12 +353,16 @@ pub fn tick(app: &mut App, p: &mut Platform) -> bool {
     let m = &app.settings.wifi;
     let state = m.status.as_ref().map(|s| s.state.clone());
     let done = match b {
-        Busy::TurningOn => m.enabled && !m.nets.is_empty() && state != Some(WifiState::Scanning),
+        Busy::TurningOn => m.enabled && !m.nets.is_empty() && !joining(&state) && state != Some(WifiState::Scanning),
         Busy::Scanning => !m.nets.is_empty() && state != Some(WifiState::Scanning),
         Busy::Connecting => matches!(state, Some(WifiState::Connected) | Some(WifiState::Failed(_))),
     };
     if done || Instant::now() >= until {
         app.settings.wifi.busy = None;
+        // A join still in progress (after switch-on or a scan): keep re-polling it, bounded.
+        if done && b != Busy::Connecting && joining(&state) {
+            start(app, Busy::Connecting);
+        }
         if !done && b == Busy::TurningOn && !app.settings.wifi.enabled {
             app.settings.wifi.err = Some("The Wi-Fi did not come up".into());
         }
@@ -510,7 +525,7 @@ pub fn view(app: &mut App) -> E {
         let body = col.el();
         return crate::screens::frame(app, body, None, false);
     }
-    let mut pages = 1;
+    let mut list = crate::screens::paged_list(app);
     if m.enabled {
         col = col.push(note(m.status_line(), BODY.color(INK_2)));
         let btns = row(vec![])
@@ -518,31 +533,16 @@ pub fn view(app: &mut App) -> E {
             .flex(1, secondary("Scan", w(Msg::Scan)).icon(Icon::Search).el())
             .flex(1, secondary("Refresh", w(Msg::Refresh)).el());
         col = col.push(padding((S, MARGIN, 0, MARGIN), btns.el()).el());
-        col = col.push(section("Networks"));
-        let (range, n_pages) = page_range(m.nets.len(), PER_PAGE, app.page);
-        pages = n_pages;
-        let nets = &m.nets[range.clone()];
-        if nets.is_empty() {
-            col = col.push(note("No networks found. Tap Scan.", BODY.color(INK_2)));
+        list = list.section(section("Networks"), Some(section_cont("Networks")));
+        if m.nets.is_empty() {
+            list = list.item(note("No networks found. Tap Scan.", BODY.color(INK_2)));
         }
-        for (i, n) in nets.iter().enumerate() {
-            col = col.push(net_row(m, n, i + 1 == nets.len()));
-        }
+        let n = m.nets.len();
+        list = list.items(m.nets.iter().enumerate().map(|(i, net)| net_row(m, net, i + 1 == n)));
     } else if app.quick.airplane {
         col = col.push(note("Airplane mode is on. Turn it off in the quick settings to use Wi-Fi.", BODY.color(INK_2)));
     }
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let mut body = column(vec![]).flex(1, col.el());
-    if pages > 1 {
-        body = body.push(
-            padding(
-                (0, MARGIN, S, MARGIN),
-                pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el(),
-            )
-            .el(),
-        );
-    }
+    let body = col.flex(1, list.el());
     crate::screens::frame(app, body.el(), None, false)
 }
 

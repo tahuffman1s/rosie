@@ -8,10 +8,12 @@
 
 mod controls;
 mod layout;
+mod paged;
 pub mod keyboard;
 
 pub use controls::*;
 pub use layout::*;
+pub use paged::*;
 pub use keyboard::*;
 
 use crate::canvas::Canvas;

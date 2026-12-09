@@ -5,8 +5,6 @@ use rosie_library::Book;
 use rosie_ui::icons::Icon;
 use rosie_ui::refresh::Change;
 
-const PER_PAGE_KB: usize = 5;
-const PER_PAGE_FULL: usize = 8;
 
 pub struct State {
     pub query: String,
@@ -27,7 +25,7 @@ pub fn open(app: &mut App) {
     app.search = State::default();
 }
 
-fn refresh(app: &mut App) {
+pub(crate) fn refresh(app: &mut App) {
     let q = app.search.query.trim().to_string();
     app.search.results = if q.is_empty() { Vec::new() } else { app.lib.search(&q).unwrap_or_default() };
     app.page = 0;
@@ -59,20 +57,16 @@ pub fn view(app: &mut App) -> E {
         .cross(Cross::Center)
         .padding((S, MARGIN - S, S, MARGIN));
 
-    let per = if st.kb_open { PER_PAGE_KB } else { PER_PAGE_FULL };
     let results = st.results.clone();
     let query = st.query.trim().to_string();
-    let (range, pages) = page_range(results.len(), per, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
 
     let content: E = if query.is_empty() {
         center(label("Type a title, an author or a series.", BODY.color(INK_2)).el()).el()
     } else if results.is_empty() {
         center(label(format!("No books match \u{201c}{query}\u{201d}."), BODY.color(INK_2)).el()).el()
     } else {
-        let slice = &results[range];
-        let mut list = column(vec![]);
+        let slice = &results[..];
+        let mut list: Vec<E> = vec![];
         for (k, b) in slice.iter().enumerate() {
             let img = app.cover(b, 64, 96);
             let mut r = list_row(&b.title)
@@ -83,15 +77,12 @@ pub fn view(app: &mut App) -> E {
             if k + 1 == slice.len() {
                 r = r.no_divider();
             }
-            list = list.push(r.el());
+            list.push(r.el());
         }
-        list.el()
+        paged_list(app).items(list).el()
     };
 
     let mut body = column(vec![top.el()]).flex(1, content);
-    if pages > 1 {
-        body = body.push(pager_row(app, pages));
-    }
     if app.search.kb_open {
         body = body.push(keyboard(app.search.kb, Msg::Key).el());
     } else {

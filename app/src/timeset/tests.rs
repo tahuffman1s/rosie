@@ -250,11 +250,9 @@ fn zone_picker_region_then_city_with_paging() {
     r.send(Msg::Open(Page::Zones));
     assert_eq!(r.app.screen, Screen::Timeset(Page::Zones));
     r.send(Msg::Open(Page::Region("America".into())));
-    // America has far more than one page of cities.
-    let n = tz::in_region("America").len();
-    assert!(n > PER_PAGE);
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
-    assert_eq!(r.app.pages, n.div_ceil(PER_PAGE));
+    // America has far more than one page of cities.
+    assert!(r.app.pages > 1);
     assert_eq!(r.app.page, 0);
     r.app.dispatch(&mut r.p, AppMsg::PageNext).unwrap();
     assert_eq!(r.app.page, 1);
@@ -266,46 +264,159 @@ fn zone_picker_region_then_city_with_paging() {
     assert_eq!(r.p.clock.utc_offset(), -21_600);
 }
 
+fn first(q: &str) -> &'static str {
+    search_zones(q).first().copied().unwrap_or_else(|| panic!("no hit for {q:?}"))
+}
+
+fn top3(q: &str) -> Vec<&'static str> {
+    search_zones(q).into_iter().take(3).collect()
+}
+
 #[test]
-fn search_filters_case_insensitively_and_picks() {
+fn search_finds_names_abbreviations_and_countries() {
     assert!(search_zones("").is_empty());
-    assert_eq!(search_zones("NEW YORK"), vec!["America/New_York"]);
-    assert_eq!(search_zones("new_york"), vec!["America/New_York"]);
-    assert!(search_zones("tokyo").contains(&"Asia/Tokyo"));
     assert!(search_zones("zzzq").is_empty());
-    // Region words match too.
-    assert!(search_zones("europe ber").contains(&"Europe/Berlin"));
+    for (q, want) in [
+        ("chicago", "America/Chicago"),
+        ("Chicago", "America/Chicago"),
+        ("central", "America/Chicago"),
+        ("CST", "America/Chicago"),
+        ("cdt", "America/Chicago"),
+        ("new york", "America/New_York"),
+        ("NEW_YORK", "America/New_York"),
+        ("eastern", "America/New_York"),
+        ("EST", "America/New_York"),
+        ("EDT", "America/New_York"),
+        ("pacific", "America/Los_Angeles"),
+        ("PST", "America/Los_Angeles"),
+        ("london", "Europe/London"),
+        ("GMT", "Europe/London"),
+        ("BST", "Europe/London"),
+        ("uk", "Europe/London"),
+        ("britain", "Europe/London"),
+        ("united kingdom", "Europe/London"),
+        ("india", "Asia/Kolkata"),
+        ("IST", "Asia/Kolkata"),
+        ("kolkata", "Asia/Kolkata"),
+        ("calcutta", "Asia/Kolkata"),
+        ("germany", "Europe/Berlin"),
+        ("CET", "Europe/Berlin"),
+        ("japan", "Asia/Tokyo"),
+        ("JST", "Asia/Tokyo"),
+        ("buenos", "America/Argentina/Buenos_Aires"),
+        ("sao paulo", "America/Sao_Paulo"),
+        ("tokyo", "Asia/Tokyo"),
+        ("europe ber", "Europe/Berlin"),
+    ] {
+        assert_eq!(first(q), want, "{q}");
+    }
+    assert!(top3("mountain").contains(&"America/Denver") && top3("mountain").contains(&"America/Phoenix"));
+    assert!(top3("MST").contains(&"America/Denver") && top3("MST").contains(&"America/Phoenix"));
+    let ar = search_zones("argentina");
+    assert!(ar.len() > 5 && ar.iter().take(5).all(|z| z.contains("Argentina/")), "{ar:?}");
+    // Accents do not matter.
+    assert_eq!(first("S\u{e3}o Paulo"), "America/Sao_Paulo");
+    assert_eq!(first("cura\u{e7}ao"), "America/Curacao");
+}
+
+#[test]
+fn search_ranks_exact_before_prefix_before_substring() {
+    // "paris": the city, then nothing weaker ahead of it.
+    assert_eq!(first("paris"), "Europe/Paris");
+    let hits = search_zones("ber");
+    let berlin = hits.iter().position(|z| *z == "Europe/Berlin").unwrap();
+    // A name that only contains "ber" comes after the ones that start with it.
+    let contain = hits.iter().position(|z| z.to_lowercase().contains("cambridge_bay") || z.contains("Gibraltar")).unwrap_or(usize::MAX);
+    assert!(berlin < contain);
+}
+
+#[test]
+fn display_names_drop_the_path() {
+    assert_eq!(zones::city_title("America/Argentina/Buenos_Aires"), "Buenos Aires");
+    assert_eq!(zones::place("America/Argentina/Buenos_Aires"), "Argentina \u{b7} America");
+    assert_eq!(zones::city_title("America/Indiana/Knox"), "Knox, Indiana");
+    assert_eq!(zones::city_title("America/Kentucky/Louisville"), "Louisville, Kentucky");
+    assert_eq!(zones::city_title("America/Chicago"), "Chicago");
+    assert_eq!(zones::place("America/Chicago"), "United States \u{b7} America");
+    assert_eq!(zones::city_title("UTC"), "UTC");
+    assert_eq!(zones::fmt_offset(-21_600), "UTC\u{2212}06:00");
+    assert_eq!(zones::fmt_offset(19_800), "UTC+05:30");
+}
+
+#[test]
+fn dst_text_follows_the_zone_rules() {
+    // Winter in Chicago: the summer offset is announced.
+    assert_eq!(zones::dst_note("America/Chicago", -21_600).as_deref(), Some("CDT \u{2212}05:00 in summer"));
+    assert_eq!(zones::dst_note("America/Chicago", -18_000).as_deref(), Some("CST \u{2212}06:00 in winter"));
+    assert_eq!(zones::dst_note("Asia/Kolkata", 19_800), None);
+    assert_eq!(zones::dst_note("America/Phoenix", -25_200), None);
+}
+
+#[test]
+fn picker_opens_with_search_common_and_regions() {
     let mut r = Rig::new();
     r.send(Msg::Open(Page::Zones));
-    r.send(Msg::Open(Page::Search));
-    keys(&mut r, "Ber");
-    assert_eq!(r.app.timeset.query, "Ber");
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
-    let hits = search_zones(&r.app.timeset.query);
-    assert!(hits.contains(&"Europe/Berlin"));
-    assert_eq!(r.app.pages, hits.len().div_ceil(SEARCH_PER_PAGE));
-    // Backspace widens the search and returns to page 0.
+    // A tap on the search field brings up the keyboard.
+    assert!(!r.app.timeset.typing);
+    let rows = |r: &mut Rig| -> Vec<AppMsg> {
+        let mut found: Vec<AppMsg> = vec![];
+        for y in (0..1200).step_by(6) {
+            if let Some((m, _)) = r.app.hit(100, y) {
+                if !found.contains(&m) {
+                    found.push(m);
+                }
+            }
+        }
+        found
+    };
+    let hits = rows(&mut r);
+    assert!(hits.contains(&AppMsg::Timeset(Msg::FocusSearch)));
+    assert!(hits.contains(&AppMsg::Timeset(Msg::Pick("America/Chicago".into()))));
+    // The regions follow the common zones (on this or a later page).
+    let mut regions = false;
+    for _ in 0..r.app.pages {
+        regions |= rows(&mut r).contains(&AppMsg::Timeset(Msg::Open(Page::Region("Europe".into()))));
+        r.app.dispatch(&mut r.p, AppMsg::PageNext).unwrap();
+    }
+    assert!(regions);
+    r.app.page = 0;
+    r.send(Msg::FocusSearch);
+    assert!(r.app.timeset.typing);
+    keys(&mut r, "central");
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    let h = rows(&mut r);
+    assert_eq!(h.iter().find(|m| matches!(m, AppMsg::Timeset(Msg::Pick(_)))), Some(&AppMsg::Timeset(Msg::Pick("America/Chicago".into()))));
+    // Live filtering; Done closes the keyboard and keeps the query.
     r.send(Msg::Key(KeyPress::Backspace));
-    assert_eq!(r.app.timeset.query, "Be");
+    assert_eq!(r.app.timeset.query, "centra");
+    r.send(Msg::Key(KeyPress::Enter));
+    assert!(!r.app.timeset.typing);
+    assert_eq!(r.app.timeset.query, "centra");
+    r.send(Msg::ClearSearch);
+    assert_eq!(r.app.timeset.query, "");
+    // Picking from the results.
+    keys(&mut r, "Ber");
     r.send(Msg::Pick("Europe/Berlin".into()));
     assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
     assert_eq!(r.p.clock.utc_offset(), 3600);
     // Reopening starts with an empty field.
-    r.send(Msg::Open(Page::Search));
+    r.send(Msg::Open(Page::Zones));
     assert_eq!(r.app.timeset.query, "");
 }
 
 #[test]
-fn search_results_page_with_the_keys() {
+fn zone_lists_fill_their_pages() {
     let mut r = Rig::new();
-    r.send(Msg::Open(Page::Search));
-    keys(&mut r, "a");
-    r.app.redraw(&mut r.p, Change::Screen).unwrap();
-    assert!(r.app.pages > 3 && search_zones("a").len() > SEARCH_PER_PAGE);
-    r.app.dispatch(&mut r.p, AppMsg::PageNext).unwrap();
-    assert_eq!(r.app.page, 1);
-    keys(&mut r, "m");
-    assert_eq!(r.app.page, 0);
+    r.send(Msg::Open(Page::Zones));
+    assert!(crate::screens::check_fill(&mut r.app, &mut r.p) >= 2);
+    r.send(Msg::Open(Page::Region("America".into())));
+    assert!(crate::screens::check_fill(&mut r.app, &mut r.p) >= 2);
+    r.app.timeset.query = "a".into();
+    r.app.screen = Screen::Timeset(Page::Zones);
+    assert!(crate::screens::check_fill(&mut r.app, &mut r.p) >= 2);
+    r.app.timeset.typing = true;
+    assert!(crate::screens::check_fill(&mut r.app, &mut r.p) >= 2);
 }
 
 #[test]

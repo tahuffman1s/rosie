@@ -11,7 +11,7 @@
 //! `settings_rows`, `sim_shots`.
 use crate::app::{App, Msg as AppMsg, Screen};
 use crate::prefs::Prefs;
-use crate::settings::parts::{gap, nav_row, note, section};
+use crate::settings::parts::{gap, nav_row, note, section, section_cont};
 use rosie_platform::ntp;
 use rosie_platform::sim::SimHandle;
 use rosie_platform::tz;
@@ -25,16 +25,15 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+mod zone_names;
+mod zones;
+pub use zones::search_zones;
+
 #[cfg(test)]
 mod tests;
 
 type E = El<AppMsg>;
 
-const PER_PAGE: usize = 10;
-/// Regions per page (the Search row takes one slot).
-const REGIONS_PER_PAGE: usize = 8;
-/// Results per page beside the keyboard.
-const SEARCH_PER_PAGE: usize = 6;
 /// Between automatic syncs after a good one.
 const SYNC_EVERY: Duration = Duration::from_secs(12 * 3600);
 /// Look for Wi-Fi again after finding it down.
@@ -90,6 +89,8 @@ pub struct State {
     /// The zone search: text and keyboard.
     pub query: String,
     pub kb: KeyboardState,
+    /// The search keyboard is up.
+    pub typing: bool,
     /// Servers as "host:port"; empty: no automatic sync (the sim).
     pub servers: Vec<String>,
     /// Where the zone rules come from (`None`: the bundled table only).
@@ -114,6 +115,7 @@ impl State {
             draft: Draft::from_local(p.clock.local()),
             query: String::new(),
             kb: KeyboardState::default(),
+            typing: false,
             servers,
             zoneinfo: tz::system_dir().map(Path::to_path_buf),
             rx: None,
@@ -131,12 +133,10 @@ impl State {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Page {
     Main,
-    /// The regions.
+    /// Search field, common zones and the regions.
     Zones,
     /// The zones of one region.
     Region(String),
-    /// Search all zones by name, with the keyboard.
-    Search,
     Manual,
 }
 
@@ -159,6 +159,10 @@ pub enum Msg {
     Pick(String),
     /// A key of the search keyboard.
     Key(KeyPress),
+    /// Tap on the search field: the keyboard comes up.
+    FocusSearch,
+    /// The clear button of the search field.
+    ClearSearch,
     Step(Field, i32),
     /// Set the clock to the draft.
     SetManual,
@@ -217,7 +221,6 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::Main => main_view(app),
         Page::Zones => zones_view(app),
         Page::Region(r) => region_view(app, &r),
-        Page::Search => search_view(app),
         Page::Manual => manual_view(app),
     }
 }
@@ -271,109 +274,74 @@ fn main_view(app: &mut App) -> E {
     crate::screens::frame(app, col.el(), None, false)
 }
 
-/// A paged list body with a pager row at the foot.
-fn paged(app: &mut App, title: &str, intro: Option<String>, rows: Vec<E>, pages: usize) -> E {
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let mut col = column(vec![header(title).back(AppMsg::Back).el()]);
-    if let Some(i) = intro {
-        col = col.push(note(i, BODY.color(INK_2)));
+/// One zone row. `title`/`sub` default to the city and "country \u{b7} region".
+fn zone_row(app: &App, zone: &str, common: bool) -> E {
+    let chosen = app.timeset.zone.as_deref() == Some(zone);
+    let off = app.timeset.offset_for(zone, app.now);
+    let mut lines: Vec<E> = vec![label(off.map(zones::fmt_offset).unwrap_or_default(), BODY.color(INK_2)).lines(1).el()];
+    if let Some(n) = off.and_then(|o| zones::dst_note(zone, o)) {
+        lines.push(label(n, CAPTION.color(INK_2)).lines(1).el());
     }
-    for r in rows {
-        col = col.push(r);
+    let mut trail: Vec<E> = vec![column(lines).cross(Cross::End).el()];
+    if chosen {
+        trail.push(icon(Icon::Check).size(32).grey(INK).el());
     }
-    let mut body = column(vec![]).flex(1, col.el());
-    if pages > 1 {
-        body = body.push(padding((0, MARGIN, S, MARGIN), pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el()).el());
+    let city = zones::city_title(zone);
+    let named = zones::common_of(zone).map(|c| c.name);
+    let (title, sub) = match (common, named) {
+        (true, Some(n)) if n != city => (n.to_string(), format!("{city} \u{b7} {}", zones::place(zone))),
+        (false, Some(n)) if n != city => (city, format!("{n} \u{b7} {}", zones::place(zone))),
+        _ => (city, zones::place(zone)),
+    };
+    list_row(title).subtitle(sub).trailing(Trailing::El(row(trail).gap(S).cross(Cross::Center).el())).on_tap(m(Msg::Pick(zone.to_string()))).el()
+}
+
+/// The search field; tapping it opens the keyboard.
+fn search_field(app: &App) -> E {
+    let s = &app.timeset;
+    let mut f = text_field(&s.query, "Search city, country or zone").focused(s.typing).on_tap(m(Msg::FocusSearch));
+    if !s.query.is_empty() {
+        f = f.trailing_icon(Icon::Close, m(Msg::ClearSearch));
+    }
+    padding((S, MARGIN, S, MARGIN), f.el()).el()
+}
+
+fn zones_view(app: &mut App) -> E {
+    let typing = app.timeset.typing;
+    let query = app.timeset.query.trim().to_string();
+    let mut list = crate::screens::paged_list(app);
+    if query.is_empty() {
+        list = list.section(section("Common"), Some(section_cont("Common")));
+        list = list.items(zones::COMMON.iter().map(|c| zone_row(app, c.zone, true)));
+        list = list.section(section("Browse by region"), Some(section_cont("Browse by region")));
+        let regions = tz::regions();
+        list = list.items(regions.iter().map(|r| {
+            let name = if *r == "Other" { "UTC" } else { r };
+            nav_row(name, None, m(Msg::Open(Page::Region(r.to_string()))), false)
+        }));
+    } else {
+        let hits = search_zones(&query);
+        if hits.is_empty() {
+            list = list.item(note("No zone matches.", BODY.color(INK_2)));
+        }
+        list = list.items(hits.iter().map(|z| zone_row(app, z, false)));
+    }
+    let mut col = column(vec![header("Time zone").back(AppMsg::Back).el(), search_field(app)]);
+    if !typing && query.is_empty() {
+        col = col.push(note(format!("Now: {}.", zone_label(&app.timeset)), BODY.color(INK_2)));
+    }
+    let mut body = column(vec![col.el()]).flex(1, list.el());
+    if typing {
+        body = body.push(keyboard(app.timeset.kb, |k| m(Msg::Key(k))).enter_label("Done").el());
     }
     crate::screens::frame(app, body.el(), None, false)
 }
 
-/// Zone rows of a list: city, offset now, a check on the chosen one.
-fn zone_rows(app: &App, zones: &[&'static str], start: usize, with_region: bool) -> Vec<E> {
-    let now = app.now;
-    let chosen = app.timeset.zone.as_deref();
-    zones
-        .iter()
-        .enumerate()
-        .map(|(i, z)| {
-            let off = app.timeset.offset_for(z, now).map(tz::offset_text).unwrap_or_default();
-            let mut trail: Vec<E> = vec![label(off, BODY.color(INK_2)).lines(1).el()];
-            if chosen == Some(*z) {
-                trail.push(icon(Icon::Check).size(32).grey(INK).el());
-            }
-            let mut r = list_row(tz::city_name(z)).trailing(Trailing::El(row(trail).gap(S).el())).on_tap(m(Msg::Pick(z.to_string())));
-            if with_region {
-                r = r.subtitle(tz::region_of(z).replace("Other", "UTC"));
-            }
-            if start + i + 1 == start + zones.len() {
-                r = r.no_divider();
-            }
-            r.el()
-        })
-        .collect()
-}
-
-fn zones_view(app: &mut App) -> E {
-    let regions = tz::regions();
-    let (range, pages) = page_range(regions.len(), REGIONS_PER_PAGE, app.page);
-    let mut rows: Vec<E> = vec![nav_row("Search cities", Some("by name".into()), m(Msg::Open(Page::Search)), false)];
-    rows.extend(regions[range.clone()].iter().enumerate().map(|(i, r)| {
-        let name = if *r == "Other" { "UTC" } else { r };
-        nav_row(name, None, m(Msg::Open(Page::Region(r.to_string()))), range.start + i + 1 == regions.len())
-    }));
-    let intro = format!("Now: {}. Choose a region, then a city.", zone_label(&app.timeset));
-    paged(app, "Time zone", Some(intro), rows, pages)
-}
-
 fn region_view(app: &mut App, region: &str) -> E {
-    let zones = tz::in_region(region);
-    let (range, pages) = page_range(zones.len(), PER_PAGE, app.page);
-    let rows = zone_rows(app, &zones[range.clone()], range.start, false);
+    let list = crate::screens::paged_list(app).items(tz::in_region(region).iter().map(|z| zone_row(app, z, false)));
     let title = if region == "Other" { "UTC".to_string() } else { region.to_string() };
     let intro = format!("Now: {}.", zone_label(&app.timeset));
-    paged(app, &title, Some(intro), rows, pages)
-}
-
-/// The zones whose name contains every word of `query` (case-insensitive; "_" and "/" count as
-/// spaces, so "new york" and "america ny" both work).
-pub fn search_zones(query: &str) -> Vec<&'static str> {
-    let words: Vec<String> = query.to_lowercase().replace(['_', '/'], " ").split_whitespace().map(str::to_string).collect();
-    if words.is_empty() {
-        return vec![];
-    }
-    tz::zones()
-        .iter()
-        .map(|(n, _)| *n)
-        .filter(|n| {
-            let hay = n.to_lowercase().replace(['_', '/'], " ");
-            words.iter().all(|w| hay.contains(w.as_str()))
-        })
-        .collect()
-}
-
-fn search_view(app: &mut App) -> E {
-    let hits = search_zones(&app.timeset.query);
-    let (range, pages) = page_range(hits.len(), SEARCH_PER_PAGE, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let mut col = column(vec![
-        header("Search cities").back(AppMsg::Back).el(),
-        padding((S, MARGIN, S, MARGIN), text_field(&app.timeset.query, "City, region or zone").focused(true).el()).el(),
-    ]);
-    if app.timeset.query.trim().is_empty() {
-        col = col.push(note("Type part of a name, for example \"new y\" or \"tokyo\".", BODY.color(INK_2)));
-    } else if hits.is_empty() {
-        col = col.push(note("No zone matches.", BODY.color(INK_2)));
-    }
-    for r in zone_rows(app, &hits[range.clone()], range.start, true) {
-        col = col.push(r);
-    }
-    let mut body = column(vec![]).flex(1, col.el());
-    if pages > 1 {
-        body = body.push(padding((0, MARGIN, S, MARGIN), pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el()).el());
-    }
-    body = body.push(keyboard(app.timeset.kb, |k| m(Msg::Key(k))).enter_label("Done").el());
+    let body = column(vec![header(&title).back(AppMsg::Back).el(), note(intro, BODY.color(INK_2))]).flex(1, list.el());
     crate::screens::frame(app, body.el(), None, false)
 }
 
@@ -428,9 +396,10 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             if pg == Page::Manual {
                 app.timeset.draft = Draft::from_local(p.clock.local());
             }
-            if pg == Page::Search {
+            if pg == Page::Zones {
                 app.timeset.query.clear();
                 app.timeset.kb = KeyboardState::default();
+                app.timeset.typing = false;
             }
             app.push(Screen::Timeset(pg));
             Ok(Change::Screen)
@@ -464,7 +433,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             apply_zone(app, p);
             save_system_zone(app);
             // Back out of the region / city / search lists to where the picker was opened.
-            while matches!(app.screen, Screen::Timeset(Page::Zones | Page::Region(_) | Page::Search)) {
+            while matches!(app.screen, Screen::Timeset(Page::Zones | Page::Region(_))) {
                 app.update(AppMsg::Back);
             }
             Ok(Change::Screen)
@@ -472,12 +441,23 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Key(k) => {
             let s = &mut app.timeset;
             let before = s.query.clone();
-            // Enter ("Done") and Hide keep the results as they are.
-            let _ = s.kb.apply(k, &mut s.query);
+            // Enter ("Done") and Hide close the keyboard and keep the results.
+            if s.kb.apply(k, &mut s.query).is_some() {
+                s.typing = false;
+            }
             if s.query != before {
                 app.page = 0;
             }
-            Ok(Change::Content)
+            Ok(Change::Screen)
+        }
+        Msg::FocusSearch => {
+            app.timeset.typing = true;
+            Ok(Change::Screen)
+        }
+        Msg::ClearSearch => {
+            app.timeset.query.clear();
+            app.page = 0;
+            Ok(Change::Screen)
         }
         Msg::Step(f, d) => {
             let dr = &mut app.timeset.draft;
@@ -706,14 +686,20 @@ pub fn sim_shots(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path)
         Ok(())
     };
     shot(app, Page::Main, "main")?;
-    shot(app, Page::Zones, "regions")?;
+    app.timeset.query.clear();
+    app.timeset.typing = false;
+    shot(app, Page::Zones, "zone-picker")?;
+    app.timeset.typing = true;
+    app.timeset.query = "central".into();
+    shot(app, Page::Zones, "zone-search-central")?;
+    app.timeset.query = "chicago".into();
+    shot(app, Page::Zones, "zone-search-chicago")?;
+    app.timeset.query.clear();
+    app.timeset.typing = false;
     shot(app, Page::Region("America".into()), "cities")?;
     app.page = 1;
     shot(app, Page::Region("America".into()), "cities-2")?;
     app.page = 0;
-    app.timeset.query = "ber".into();
-    shot(app, Page::Search, "search")?;
-    app.timeset.query.clear();
     app.timeset.h24 = false;
     shot(app, Page::Main, "main-12h")?;
     app.timeset.h24 = true;

@@ -170,3 +170,12 @@ fn ui_text_size_scales_and_pages_draw() {
     r.app.show(Screen::Root(crate::app::Tab::Settings));
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
 }
+
+#[test]
+fn font_list_fills_its_pages() {
+    let mut r = Rig::new();
+    r.send(Msg::Open(Page::Fonts));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+    assert!(pages >= 1);
+}

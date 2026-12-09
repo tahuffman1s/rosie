@@ -29,9 +29,11 @@ pub fn status(app: &App) -> E {
     tappable(sb.el(), Msg::Quick(crate::quick::Msg::Toggle)).el()
 }
 
-/// The pager row (previous, "Page 2 of 7", next) at the foot of a paged view.
-pub fn pager_row(app: &App, pages: usize) -> E {
-    padding((0, MARGIN, 0, MARGIN), pager(app.page, pages, Msg::PagePrev, Msg::PageNext).el()).el()
+/// A [`Paged`] list for the current page that reports its page count to the app and
+/// turns with `Msg::PagePrev` / `Msg::PageNext`. Put it where it can take the rest of the
+/// screen (`column(..).flex(1, list.el())`); it draws its own pager at the bottom.
+pub fn paged_list(app: &App) -> Paged<Msg> {
+    paged(app.page, Msg::PagePrev, Msg::PageNext).report(app.paged.clone())
 }
 
 /// Status bar, `body` (takes the rest), and the tab bar when `tab` is given.
@@ -96,4 +98,29 @@ pub fn status_text(st: Status, progress: f32) -> String {
         Status::Reading => percent(progress),
         Status::Finished => "Finished".to_string(),
     }
+}
+
+/// Test helper: redraw every page of the current screen and check that the `Paged` list
+/// fills it (every page but the last ends with less blank than the unit that did not fit,
+/// so no page could hold more). Returns the page count. Panics if the screen has no
+/// `Paged`.
+#[cfg(test)]
+pub fn check_fill(app: &mut App, p: &mut rosie_platform::Platform) -> usize {
+    use rosie_ui::refresh::Change;
+    app.page = 0;
+    app.redraw(p, Change::Screen).unwrap();
+    let first = app.paged.get().expect("this screen has no Paged list");
+    for pg in 0..first.pages {
+        app.page = pg;
+        app.redraw(p, Change::Content).unwrap();
+        let i = app.paged.get().unwrap();
+        assert_eq!(i.page, pg);
+        assert!(i.used <= i.avail || i.pages == 1 || i.used <= i.unit, "page {pg} overflows: {i:?}");
+        if pg + 1 < i.pages {
+            assert!(i.next > 0 && i.used + i.next > i.avail.saturating_sub(16), "page {pg} of {} leaves room: {i:?}", i.pages);
+            assert!(i.avail - i.used.min(i.avail) <= i.unit, "page {pg} blank more than one unit: {i:?}");
+        }
+    }
+    app.page = 0;
+    first.pages
 }

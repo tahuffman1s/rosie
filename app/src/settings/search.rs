@@ -1,0 +1,199 @@
+//! Settings search: a field and keyboard over a paged list of the settings that match.
+//! `TABLE` is the one list of searchable settings; the Settings root test checks that
+//! every row of the root is in it.
+use super::parts::*;
+use super::{Msg as SMsg, Page, E};
+use crate::app::{App, Msg as AppMsg};
+use crate::settings::images::Kind;
+use rosie_platform::Platform;
+use rosie_ui::icons::Icon;
+use rosie_ui::refresh::Change;
+use rosie_ui::theme::*;
+use rosie_ui::widget::*;
+use std::io;
+
+#[derive(Default)]
+pub struct Model {
+    pub query: String,
+    pub kb: KeyboardState,
+    pub typing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    Key(KeyPress),
+    Focus,
+    Clear,
+    /// Open result number `n` of the current query (index into `TABLE`).
+    Go(usize),
+}
+
+fn s(m: Msg) -> AppMsg {
+    AppMsg::Set(SMsg::Search(m))
+}
+
+/// One searchable setting. `root`: it is a row of the Settings root.
+pub struct Item {
+    pub name: &'static str,
+    pub section: &'static str,
+    /// Extra words (space separated) that find it.
+    pub keywords: &'static str,
+    pub root: bool,
+    /// What the root row does.
+    pub target: fn() -> AppMsg,
+}
+
+fn open(p: Page) -> AppMsg {
+    AppMsg::Set(SMsg::Open(p))
+}
+
+/// Every setting that can be searched for, in the order of the Settings root.
+pub const TABLE: &[Item] = &[
+    Item { name: "Date & time", section: "Clock", keywords: "clock time date hour 24 12 automatic manual ntp sync zone timezone", root: true, target: || AppMsg::Timeset(crate::timeset::Msg::Open(crate::timeset::Page::Main)) },
+    Item { name: "Time zone", section: "Clock", keywords: "zone timezone region city country clock", root: false, target: || AppMsg::Timeset(crate::timeset::Msg::Open(crate::timeset::Page::Zones)) },
+    Item { name: "Font and layout", section: "Reading", keywords: "typeface typography text size margins justify hyphenation serif", root: true, target: || AppMsg::Typo(crate::typo::Msg::Open(crate::typo::Page::Main)) },
+    Item { name: "Tap zones", section: "Reading", keywords: "touch page turn gestures keys", root: true, target: || crate::readx::msg(crate::readx::Msg::Open(crate::readx::Page::Zones)) },
+    Item { name: "Dictionary", section: "Reading", keywords: "lookup words definitions stardict", root: true, target: || crate::readx::msg(crate::readx::Msg::Open(crate::readx::Page::Dict)) },
+    Item { name: "Reading statistics", section: "Reading", keywords: "stats time pages speed goals", root: true, target: || crate::readx::msg(crate::readx::Msg::Open(crate::readx::Page::Stats)) },
+    Item { name: "Frontlight", section: "Light", keywords: "light brightness warmth backlight lamp", root: true, target: || open(Page::Frontlight) },
+    Item { name: "Wi-Fi", section: "Connections", keywords: "wifi wireless network internet", root: true, target: || open(Page::Wifi) },
+    Item { name: "Airplane mode", section: "Connections", keywords: "flight offline radio", root: true, target: || AppMsg::Quick(crate::quick::Msg::Airplane) },
+    Item { name: "Calibre", section: "Connections", keywords: "wireless device library sync books", root: true, target: || AppMsg::Cal(crate::cal::Msg::Open(crate::cal::Page::Main)) },
+    Item { name: "Full refresh every", section: "Display", keywords: "refresh ghosting flash pages screen", root: true, target: || AppMsg::CycleFull },
+    Item { name: "Boot logo", section: "Display", keywords: "startup image splash picture", root: true, target: || open(Page::Images(Kind::Logo)) },
+    Item { name: "Sleep image", section: "Display", keywords: "standby screensaver picture cover", root: true, target: || open(Page::Images(Kind::Sleep)) },
+    Item { name: "Device info", section: "Device", keywords: "about model serial memory storage battery version kernel", root: true, target: || open(Page::DeviceInfo) },
+    Item { name: "System update", section: "Device", keywords: "upgrade eros release install firmware", root: true, target: || open(Page::Update) },
+    Item { name: "Developer", section: "Device", keywords: "dev tools logs screen test reboot recovery fel", root: true, target: || open(Page::Developer) },
+];
+
+/// Lowercase letters and digits only: "Wi-Fi" and "wifi" compare equal.
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect()
+}
+
+/// How well `term` (normalised) matches one setting; lower is better, `None` no match.
+fn score_term(it: &Item, term: &str) -> Option<u32> {
+    let name = norm(it.name);
+    if name == term {
+        return Some(0);
+    }
+    if words(it.name).iter().any(|w| w.starts_with(term)) {
+        return Some(1);
+    }
+    if name.contains(term) {
+        return Some(2);
+    }
+    if words(it.keywords).iter().any(|w| w.starts_with(term)) || (term.len() > 3 && norm(it.keywords).contains(term)) {
+        return Some(3);
+    }
+    if norm(it.section).starts_with(term) {
+        return Some(4);
+    }
+    None
+}
+
+/// Indexes into `TABLE` of the settings matching every word of `query`, best first.
+pub fn search(query: &str) -> Vec<usize> {
+    let terms: Vec<String> = query.split_whitespace().map(norm).filter(|t| !t.is_empty()).collect();
+    if terms.is_empty() {
+        return vec![];
+    }
+    let mut hits: Vec<(u32, usize)> = vec![];
+    for (i, it) in TABLE.iter().enumerate() {
+        let mut total = 0;
+        let mut ok = true;
+        for t in &terms {
+            match score_term(it, t) {
+                Some(sc) => total += sc,
+                None => ok = false,
+            }
+        }
+        if ok {
+            hits.push((total, i));
+        }
+    }
+    hits.sort();
+    hits.into_iter().map(|(_, i)| i).collect()
+}
+
+/// The field on the Settings root: tapping it opens the search.
+pub fn root_field() -> E {
+    let f = text_field::<AppMsg>("", "Search settings").on_tap(open(Page::Search));
+    padding((S, MARGIN, S, MARGIN), f.el()).el()
+}
+
+pub fn view(app: &mut App) -> E {
+    let m = &app.settings.search;
+    let (typing, query, kb) = (m.typing, m.query.clone(), m.kb);
+    let mut field = text_field(&query, "Search settings").focused(typing).on_tap(s(Msg::Focus));
+    if !query.is_empty() {
+        field = field.trailing_icon(Icon::Close, s(Msg::Clear));
+    }
+    let mut list = crate::screens::paged_list(app);
+    let hits = search(&query);
+    if query.trim().is_empty() {
+        list = list.item(note("Type a setting's name, for example wifi, time zone, font or update.", BODY.color(INK_2)));
+    } else if hits.is_empty() {
+        list = list.item(note("No setting matches.", BODY.color(INK_2)));
+    }
+    let n = hits.len();
+    list = list.items(hits.into_iter().enumerate().map(|(k, i)| {
+        let it = &TABLE[i];
+        let mut r = list_row(it.name)
+            .subtitle(it.section)
+            .trailing(Trailing::El(icon(Icon::ChevronRight).size(32).grey(INK_2).el()))
+            .on_tap(s(Msg::Go(i)));
+        if k + 1 == n {
+            r = r.no_divider();
+        }
+        r.el()
+    }));
+    let head = column(vec![header("Search").back(AppMsg::Back).el(), padding((S, MARGIN, S, MARGIN), field.el()).el()]);
+    let mut body = column(vec![head.el()]).flex(1, list.el());
+    if typing {
+        body = body.push(keyboard(kb, |k| s(Msg::Key(k))).enter_label("Done").el());
+    }
+    crate::screens::frame(app, body.el(), None, false)
+}
+
+/// Fresh search: empty field, keyboard up.
+pub fn on_open(app: &mut App) {
+    app.settings.search = Model { query: String::new(), kb: KeyboardState::default(), typing: true };
+}
+
+pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
+    match msg {
+        Msg::Key(k) => {
+            let m = &mut app.settings.search;
+            let before = m.query.clone();
+            if m.kb.apply(k, &mut m.query).is_some() {
+                m.typing = false;
+            }
+            if m.query != before {
+                app.page = 0;
+            }
+            Ok(Change::Screen)
+        }
+        Msg::Focus => {
+            app.settings.search.typing = true;
+            Ok(Change::Screen)
+        }
+        Msg::Clear => {
+            app.settings.search.query.clear();
+            app.page = 0;
+            Ok(Change::Screen)
+        }
+        Msg::Go(i) => {
+            let Some(it) = TABLE.get(i) else { return Ok(Change::Content) };
+            // Leave the search, then do what the row on the Settings root does.
+            app.update(AppMsg::Back);
+            app.dispatch(p, (it.target)())?;
+            Ok(Change::Screen)
+        }
+    }
+}

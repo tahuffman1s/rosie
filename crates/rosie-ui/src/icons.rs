@@ -1,5 +1,5 @@
-//! Icons: Heroicons v2 (MIT, Tailwind Labs; vendored in assets/icons/heroicons) plus a few
-//! of Rosie's own in the same style (assets/icons/eros). build.rs converts the SVGs into
+//! Icons: Heroicons v2 (MIT, Tailwind Labs; vendored in assets/icons/heroicons), every icon in
+//! the interface. build.rs converts the SVGs into
 //! constants (`Shape`: path segments and paint on the 24-unit viewBox); `draw` scales them
 //! into an integer-sized square at a whole-pixel origin and strokes or fills them with the
 //! canvas's anti-aliasing, so they are sharp at every size. No SVG is parsed at run time.
@@ -42,8 +42,7 @@ pub struct IconData {
     pub solid: &'static [Shape],
 }
 
-/// Look up any vendored icon by its Heroicons name (`"cog-6-tooth"`, `"command-line"`) or
-/// the name of one of Rosie's own (`"wifi-off"`, `"airplane-mode"`).
+/// Look up any vendored icon by its Heroicons name (`"cog-6-tooth"`, `"command-line"`).
 pub fn by_name(name: &str) -> Option<IconData> {
     let i = ICONS.binary_search_by(|e| e.0.cmp(name)).ok()?;
     let (name, outline, solid) = &ICONS[i];
@@ -98,7 +97,7 @@ impl Icon {
             Sun => "sun",
             Warmth => "fire",
             Wifi => "wifi",
-            WifiOff => "wifi-off",
+            WifiOff => "signal-slash",
             Battery(_) => "battery-0",
             Charging => "bolt",
             Check => "check",
@@ -107,19 +106,19 @@ impl Icon {
             Plus => "plus",
             Minus => "minus",
             Backspace => "backspace",
-            Shift => "shift",
-            ShiftLock => "shift-lock",
+            Shift => "arrow-up",
+            ShiftLock => "chevron-double-up",
             Enter => "arrow-turn-down-left",
             Eye => "eye",
             EyeOff => "eye-slash",
             ChevronDown => "chevron-down",
-            Airplane => "airplane-mode",
+            Airplane => "paper-airplane",
             Rotate => "arrow-path-rounded-square",
             Refresh => "arrow-path",
             Moon => "moon",
-            Font => "font",
-            TextSmaller => "text-smaller",
-            TextLarger => "text-larger",
+            Font => "h1",
+            TextSmaller => "minus-circle",
+            TextLarger => "plus-circle",
             Apps => "squares-plus",
             Store => "building-storefront",
             Download => "arrow-down-tray",
@@ -128,13 +127,13 @@ impl Icon {
             Clock => "clock",
             Globe => "globe-alt",
             Note => "pencil-square",
-            Highlight => "highlight",
+            Highlight => "paint-brush",
             Dictionary => "language",
             ZoomIn => "magnifying-glass-plus",
             ZoomOut => "magnifying-glass-minus",
-            Crop => "crop",
+            Crop => "scissors",
             Columns => "view-columns",
-            Contrast => "contrast",
+            Contrast => "adjustments-vertical",
             Export => "arrow-up-on-square",
             Stats => "chart-bar",
             Star => "star",
@@ -357,7 +356,7 @@ mod tests {
     fn lookup_covers_every_vendored_file() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
         let mut n = 0;
-        for set in ["heroicons", "eros"] {
+        for set in ["heroicons"] {
             for style in ["outline", "solid"] {
                 let Ok(rd) = std::fs::read_dir(root.join(set).join(style)) else { continue };
                 for e in rd {

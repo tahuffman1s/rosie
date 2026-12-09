@@ -3,6 +3,7 @@
 mod dev;
 mod images;
 pub mod parts;
+mod search;
 mod shots;
 #[cfg(test)]
 mod tests;
@@ -46,6 +47,8 @@ pub enum Page {
     Update,
     /// What the panel shows while the device sleeps (drawn by the power key only).
     Sleeping,
+    /// Search the settings by name.
+    Search,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +58,7 @@ pub enum Msg {
     Img(images::Msg),
     Dev(dev::Msg),
     Update(update::Msg),
+    Search(search::Msg),
 }
 
 pub struct State {
@@ -62,6 +66,7 @@ pub struct State {
     pub img: images::Model,
     pub dev: dev::Model,
     pub upd: update::Model,
+    pub search: search::Model,
 }
 
 /// The power key is ignored this long after `suspend` returns (`App::last_wake`):
@@ -75,12 +80,13 @@ impl State {
             img: images::Model::new(p),
             dev: dev::Model::new(p),
             upd: update::Model::new(p),
+            search: search::Model::default(),
         }
     }
 }
 
 /// Background work of the settings pages (Wi-Fi waiting for the radio).
-pub use wifi::{POLL as WIFI_POLL, PROBE as WIFI_PROBE};
+pub use wifi::{busy as wifi_busy, FAST as WIFI_FAST, POLL as WIFI_POLL, PROBE as WIFI_PROBE};
 
 /// Wi-Fi is missing and still being looked for (see `wifi::detect`).
 pub fn wants_probe(app: &App) -> bool {
@@ -155,63 +161,34 @@ pub fn root_view(app: &mut App) -> E {
     let mut conn = vec![section("Connections"), nav_row("Wi-Fi", Some(m.wifi.summary()), open(Page::Wifi), false)];
     conn.extend(crate::quick::settings_rows(app));
     conn.extend(tail(crate::cal::settings_rows(app)));
-    // Groups are never split across pages.
-    let groups: Vec<Vec<E>> = vec![
-        crate::timeset::settings_rows(app),
-        reading,
-        vec![section("Light"), nav_row("Frontlight", Some(light), open(Page::Frontlight), true)],
-        conn,
-        vec![
+    let groups: Vec<(&str, Vec<E>)> = vec![
+        ("Clock", crate::timeset::settings_rows(app)),
+        ("Reading", reading),
+        ("Light", vec![section("Light"), nav_row("Frontlight", Some(light), open(Page::Frontlight), true)]),
+        ("Connections", conn),
+        ("Display", vec![
             section("Display"),
             list_row("Full refresh every").trailing(Trailing::Text(refresh)).on_tap(AppMsg::CycleFull).el(),
             nav_row("Boot logo", Some(custom(m.img.has(Kind::Logo))), open(Page::Images(Kind::Logo)), false),
             nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), true),
-        ],
-        crate::apps::settings_rows(app),
-        vec![
+        ]),
+        ("Apps", crate::apps::settings_rows(app)),
+        ("Device", vec![
             section("Device"),
             nav_row("Device info", None, open(Page::DeviceInfo), false),
             nav_row("System update", update::row_value(app), open(Page::Update), false),
             nav_row("Developer", None, open(Page::Developer), true),
-        ],
+        ]),
     ];
-    let pages_of = pack(groups.iter().map(Vec::len).collect(), ROOT_ROWS_PER_PAGE);
-    let n_pages = pages_of.iter().max().map_or(1, |p| p + 1);
-    app.pages = n_pages;
-    app.page = app.page.min(n_pages - 1);
-    let mut rows = vec![header("Settings").el()];
-    for (g, pg) in groups.into_iter().zip(pages_of) {
-        if pg == app.page {
-            rows.extend(g);
-        }
+    // One paged list: as many rows as fit, sections continue on the next page.
+    let mut list = crate::screens::paged_list(app);
+    for (title, g) in groups {
+        let mut it = g.into_iter();
+        let Some(head) = it.next() else { continue };
+        list = list.section(head, Some(section_cont(title))).items(it);
     }
-    let mut body = column(vec![]).flex(1, column(rows).el());
-    if n_pages > 1 {
-        body = body.push(crate::screens::pager_row(app, n_pages));
-    }
+    let body = column(vec![header("Settings").el(), search::root_field()]).flex(1, list.el());
     crate::screens::frame(app, body.el(), Some(crate::app::Tab::Settings), false)
-}
-
-/// Rows (and section titles) that fit one page of the Settings tab.
-const ROOT_ROWS_PER_PAGE: usize = 11;
-
-/// The page of each group (sizes in rows), filling pages in order, never splitting a group.
-fn pack(sizes: Vec<usize>, per_page: usize) -> Vec<usize> {
-    let (mut page, mut used) = (0, 0);
-    sizes
-        .into_iter()
-        .map(|n| {
-            if n == 0 {
-                return page;
-            }
-            if used > 0 && used + n > per_page {
-                page += 1;
-                used = 0;
-            }
-            used += n;
-            page
-        })
-        .collect()
 }
 
 fn custom(has: bool) -> String {
@@ -257,6 +234,7 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::DeviceInfo => dev::info_view(app),
         Page::Update => update::view(app),
         Page::Sleeping => sleeping_view(app),
+        Page::Search => search::view(app),
     }
 }
 
@@ -288,6 +266,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Img(m) => images::update(app, p, m),
         Msg::Dev(m) => dev::update(app, p, m),
         Msg::Update(m) => update::update(app, p, m),
+        Msg::Search(m) => search::update(app, p, m),
     }
 }
 
@@ -309,6 +288,7 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
             wifi::refresh_status(app, p);
         }
         Page::Update => app.settings.upd.on_open(),
+        Page::Search => search::on_open(app),
         Page::Logs => app.settings.dev.load_logs(p),
         Page::Version | Page::DeviceInfo => app.settings.dev.load_info(p),
         Page::ScreenTest => change = Change::LeaveBook,

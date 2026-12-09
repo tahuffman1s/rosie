@@ -498,3 +498,41 @@ fn covers_come_from_the_library_or_a_placeholder() {
     assert!(ph.pixels.iter().filter(|&&v| v == rosie_ui::theme::FILL).count() > 196 * 294 / 2);
     assert!(ph.pixels.iter().any(|&v| v < 60), "the title is drawn");
 }
+
+#[test]
+fn library_lists_fill_their_pages() {
+    let mut r = Rig::new();
+    r.app.show(Screen::Root(Tab::Library));
+    for v in [View::Grid, View::List, View::Authors, View::Series, View::Collections] {
+        r.app.view = v;
+        r.app.page = 0;
+        r.app.redraw(&mut r.p, Change::Screen).unwrap();
+        if r.app.paged.get().is_none() {
+            continue;
+        }
+        let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
+        if v == View::Grid || v == View::List {
+            assert!(pages >= 2, "{v:?}: {pages} pages");
+        }
+    }
+}
+
+#[test]
+fn search_results_and_contents_fill_their_pages() {
+    let mut r = Rig::new();
+    r.tap(309, 1150);
+    r.tap_msg(&Msg::OpenSearch);
+    r.app.search.kb_open = false;
+    r.app.search.query = "a".into();
+    crate::screens::search::refresh(&mut r.app);
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    assert!(!r.app.search.results.is_empty());
+    crate::screens::check_fill(&mut r.app, &mut r.p);
+
+    let id = r.app.current().unwrap().id;
+    r.app.show(Screen::Reader(id));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    r.app.push(Screen::Contents(id));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    crate::screens::check_fill(&mut r.app, &mut r.p);
+}

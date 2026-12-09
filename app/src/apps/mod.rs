@@ -15,7 +15,7 @@ mod tests;
 
 use crate::app::{App, Msg as AppMsg, Screen, Tab};
 use crate::prefs::Prefs;
-use crate::screens::{frame, gap, pager_row};
+use crate::screens::{frame, gap};
 use crate::settings::parts::{kv, note};
 use crate::widgets::{panel, placeholder};
 use net::FetchError;
@@ -45,11 +45,9 @@ pub const STORE_BASE: &str = "https://github.com/tahuffman1s/rosie-apps/releases
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const COLS: usize = 3;
-const TILE_ROWS: usize = 3;
 const TILE_GAP: i32 = 24;
 const ICON_PX: u32 = 144;
 const TILE_H: u32 = 232;
-const STORE_PER_PAGE: usize = 6;
 
 /// What the store screen shows.
 pub enum Load {
@@ -563,34 +561,16 @@ fn main_view(app: &mut App) -> E {
         let body = column(vec![hdr]).flex(1, empty);
         return frame(app, body.el(), Some(Tab::Apps), false);
     }
-    let per = COLS * TILE_ROWS;
-    let (range, pages) = page_range(n, per, app.page);
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
     let cw = ((825 - 2 * MARGIN - (COLS as i32 - 1) * TILE_GAP) / COLS as i32) as u32;
-    let mut rows: Vec<E> = Vec::new();
-    let idx: Vec<usize> = range.collect();
-    for chunk in idx.chunks(COLS) {
-        let mut cells: Vec<E> = chunk
-            .iter()
-            .map(|&i| {
-                let g = app.apps.app_icon(i, ICON_PX);
-                let (id, name) = (app.apps.list[i].manifest.id.clone(), app.apps.list[i].manifest.name.clone());
-                let col = column(vec![icon_el(g, ICON_PX), gap(S as u32), label(name, LABEL).lines(2).center().el()]).cross(Cross::Center);
-                sized(Some(cw), None, tappable(col.el(), AppMsg::Apps(Msg::Launch(id.clone()))).on_long(AppMsg::Apps(Msg::Sheet(id))).el()).el()
-            })
-            .collect();
-        while cells.len() < COLS {
-            cells.push(sized(Some(cw), Some(1), spacer_el()).el());
-        }
-        rows.push(row(cells).justify(Justify::SpaceBetween).cross(Cross::Start).el());
+    let mut cells: Vec<E> = Vec::new();
+    for i in 0..n {
+        let g = app.apps.app_icon(i, ICON_PX);
+        let (id, name) = (app.apps.list[i].manifest.id.clone(), app.apps.list[i].manifest.name.clone());
+        let col = column(vec![icon_el(g, ICON_PX), gap(S as u32), label(name, LABEL).lines(2).center().el()]).cross(Cross::Center);
+        cells.push(sized(Some(cw), Some(TILE_H), tappable(col.el(), AppMsg::Apps(Msg::Launch(id.clone()))).on_long(AppMsg::Apps(Msg::Sheet(id))).el()).el());
     }
-    let mut grid = column(vec![]).gap(M);
-    for r in rows {
-        grid = grid.fixed(TILE_H, r);
-    }
-    let grid = padding((M, MARGIN, 0, MARGIN), grid.el()).el();
-    let body = column(vec![hdr]).flex(1, grid).push(pager_row(app, pages)).push(gap(S as u32));
+    let grid = crate::screens::paged_list(app).items(cells).grid(COLS, TILE_GAP, M).padding((M, MARGIN, 0, MARGIN));
+    let body = column(vec![hdr]).flex(1, grid.el());
     frame(app, body.el(), Some(Tab::Apps), false)
 }
 
@@ -722,7 +702,6 @@ fn store_view(app: &mut App) -> E {
     if let Some(e) = error_strip(app) {
         top = top.push(e);
     }
-    let mut pages = 1;
     let content: E = match &app.apps.store {
         Load::Idle | Load::Loading => centered_message("Loading the store\u{2026}", "", None),
         Load::NoWifi => centered_message("Connect to Wi-Fi first", "The store needs a network connection.", Some(primary("Wi-Fi settings", AppMsg::Apps(Msg::OpenWifi)).icon(Icon::Wifi).el())),
@@ -730,10 +709,8 @@ fn store_view(app: &mut App) -> E {
         Load::Failed(e) => centered_message("The store is not available", e, Some(secondary("Try again", AppMsg::Apps(Msg::StoreRefresh)).el())),
         Load::Ready(ix) if ix.apps.is_empty() => centered_message("The store is empty for now", "No apps have been published yet. Check back later.", None),
         Load::Ready(ix) => {
-            let (range, n) = page_range(ix.apps.len(), STORE_PER_PAGE, app.page);
-            pages = n;
-            let entries: Vec<IndexEntry> = ix.apps[range].to_vec();
-            let mut col = column(vec![]);
+            let entries: Vec<IndexEntry> = ix.apps.clone();
+            let mut list = crate::screens::paged_list(app);
             let last = entries.len();
             for (k, e) in entries.iter().enumerate() {
                 let g = app.apps.entry_icon(e, 72);
@@ -747,17 +724,12 @@ fn store_view(app: &mut App) -> E {
                 if k + 1 == last {
                     r = r.no_divider();
                 }
-                col = col.push(r.el());
+                list = list.item(r.el());
             }
-            col.el()
+            list.el()
         }
     };
-    app.pages = pages;
-    app.page = app.page.min(pages - 1);
-    let mut body = column(vec![top.el()]).flex(1, content);
-    if pages > 1 {
-        body = body.push(pager_row(app, pages)).push(gap(S as u32));
-    }
+    let body = column(vec![top.el()]).flex(1, content);
     frame(app, body.el(), None, false)
 }
 

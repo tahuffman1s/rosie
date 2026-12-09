@@ -18,7 +18,6 @@ use std::rc::Rc;
 pub const W: u32 = 825;
 pub const H: u32 = 1200;
 
-const PER_PAGE: usize = 7;
 const EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,10 +380,9 @@ fn im(m: Msg) -> AppMsg {
 }
 
 pub fn list_view(app: &mut App, kind: Kind) -> E {
-    let page = app.page;
+    let mut list = crate::screens::paged_list(app);
     let m = &mut app.settings.img;
-    let (range, pages) = page_range(m.entries.len(), PER_PAGE, page);
-    let mut col = column(vec![
+    let col = column(vec![
         header(kind.title()).back(AppMsg::Back).el(),
         gap(S as u32),
     ]);
@@ -399,18 +397,18 @@ pub fn list_view(app: &mut App, kind: Kind) -> E {
     if !m.has(kind) {
         def = def.trailing(Trailing::El(icon(Icon::Check).el()));
     }
-    col = col.push(def.el());
+    list = list.item(def.el());
     if let Some(n) = &m.note {
-        col = col.push(note(n.clone(), BODY));
+        list = list.item(note(n.clone(), BODY));
     }
     if m.entries.is_empty() {
-        col = col.push(note(
+        list = list.item(note(
             format!("No images found. Put png, jpg, gif, webp or bmp files in {} or in your books folder.", m.paths.logos.display()),
             BODY.color(INK_2),
         ));
     }
-    let last = range.end;
-    for i in range {
+    let last = m.entries.len();
+    for i in 0..last {
         let e = m.entries[i].clone();
         let th = m
             .thumbs
@@ -430,24 +428,13 @@ pub fn list_view(app: &mut App, kind: Kind) -> E {
             .subtitle(sub)
             .leading(lead)
             .on_tap(im(Msg::Pick(i)));
-        col = col.push(if i + 1 == last {
+        list = list.item(if i + 1 == last {
             r.no_divider().el()
         } else {
             r.el()
         });
     }
-    app.pages = pages;
-    app.page = page.min(pages - 1);
-    let mut body = column(vec![]).flex(1, col.el());
-    if pages > 1 {
-        body = body.push(
-            padding(
-                (0, MARGIN, S, MARGIN),
-                pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el(),
-            )
-            .el(),
-        );
-    }
+    let body = col.flex(1, list.el());
     crate::screens::frame(app, body.el(), None, false)
 }
 
