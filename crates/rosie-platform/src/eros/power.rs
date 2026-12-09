@@ -29,6 +29,31 @@ pub struct ErosPower {
     devmem: PathBuf,
     state: PathBuf,
     mem_sleep: PathBuf,
+    backlight: PathBuf,
+}
+
+/// The kernel's frontlight driver (lm3630a) has no suspend hook: its strings stay lit while
+/// the system sleeps. Write 0 to every backlight and return the values to put back.
+fn lights_off(dir: &std::path::Path) -> Vec<(PathBuf, String)> {
+    let mut saved = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return saved };
+    for e in rd.filter_map(|e| e.ok()) {
+        let f = e.path().join("brightness");
+        let Ok(v) = std::fs::read_to_string(&f) else { continue };
+        if v.trim().parse::<u32>().map_or(true, |n| n == 0) {
+            continue;
+        }
+        if std::fs::write(&f, "0\n").is_ok() {
+            saved.push((f, v.trim().to_string()));
+        }
+    }
+    saved
+}
+
+fn lights_restore(saved: Vec<(PathBuf, String)>) {
+    for (f, v) in saved {
+        let _ = std::fs::write(f, format!("{v}\n"));
+    }
 }
 
 impl ErosPower {
@@ -45,7 +70,14 @@ impl ErosPower {
             devmem: crate::eros::env_path("EROS_DEVMEM", "/dev/mem"),
             state: crate::eros::env_path("EROS_POWER_STATE", "/sys/power/state"),
             mem_sleep: crate::eros::env_path("EROS_MEM_SLEEP", "/sys/power/mem_sleep"),
+            backlight: crate::eros::env_path("EROS_BACKLIGHT_DIR", "/sys/class/backlight"),
         }
+    }
+
+    /// Where the frontlight's backlight devices are (switched off while asleep).
+    pub fn with_backlight(mut self, dir: PathBuf) -> Self {
+        self.backlight = dir;
+        self
     }
 
     /// Point the physical-memory device, `state` and `mem_sleep` files elsewhere.
@@ -144,13 +176,18 @@ impl crate::Power for ErosPower {
         } else {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         };
+        // The light goes off before the sleep and comes back after the wake, also when
+        // the sleep is refused.
+        let saved = lights_off(&self.backlight);
         // Blocks until the device has woken again. EBUSY: a driver refused; try again.
-        crate::retry_busy(crate::SUSPEND_RETRIES, crate::SUSPEND_RETRY_GAP, || {
+        let r = crate::retry_busy(crate::SUSPEND_RETRIES, crate::SUSPEND_RETRY_GAP, || {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&self.state)?
                 .write_all(word.as_bytes())
-        })
+        });
+        lights_restore(saved);
+        r
     }
 }
 
@@ -239,6 +276,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&state).unwrap(), "mem");
         std::fs::write(&state, "disk").unwrap();
         assert_eq!(p.suspend().unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn suspend_turns_the_light_off_and_back() {
+        let d = tmpdir("light");
+        let state = d.join("state");
+        std::fs::write(&state, "freeze").unwrap();
+        let bl = d.join("bl");
+        for (n, v) in [("frontlight-a", "120"), ("frontlight-b", "0")] {
+            std::fs::create_dir_all(bl.join(n)).unwrap();
+            std::fs::write(bl.join(n).join("brightness"), format!("{v}\n")).unwrap();
+        }
+        let mut p = ErosPower::with_commands(None, None)
+            .with_files(d.join("m"), state, d.join("ms"))
+            .with_backlight(bl.clone());
+        p.suspend().unwrap();
+        let rd = |n: &str| std::fs::read_to_string(bl.join(n).join("brightness")).unwrap();
+        assert_eq!(rd("frontlight-a").trim(), "120");
+        assert_eq!(rd("frontlight-b").trim(), "0");
+        // The file the light was off in: lights_off alone writes 0.
+        let saved = lights_off(&bl);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(rd("frontlight-a").trim(), "0");
+        lights_restore(saved);
+        assert_eq!(rd("frontlight-a").trim(), "120");
     }
 
     #[test]

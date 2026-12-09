@@ -115,7 +115,7 @@ impl WpaCtrl {
     }
 
     pub fn from_env() -> io::Result<Self> {
-        let ctrl = env_or("EROS_WPA_CTRL", "/var/run/wpa_supplicant/wlan0");
+        let ctrl = env_or("EROS_WPA_CTRL", "/run/wpa_supplicant/wlan0");
         let dir = env_or("EROS_WPA_LOCAL_DIR", "/tmp");
         Self::open(Path::new(&ctrl), Path::new(&dir))
     }

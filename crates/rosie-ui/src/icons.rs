@@ -12,6 +12,9 @@ pub enum Icon {
     Battery(u8),
     Charging, Check, Bookmark, Book, Plus, Minus,
     Backspace, Shift, ShiftLock, Enter, Eye, EyeOff, ChevronDown,
+    Airplane, Rotate, Refresh, Moon, Font, Apps, Store, Download, Trash, Link, Clock, Globe,
+    Note, Highlight, Dictionary, ZoomIn, ZoomOut, Crop, Columns, Contrast, Export, Stats, Star,
+    Power, Lock,
 }
 
 /// Path builder in 24-unit icon coordinates.
@@ -316,6 +319,152 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, grey: u8) {
         Icon::ChevronDown => stroke(c, &|b| {
             b.poly(&[(5.0, 9.0), (12.0, 16.0), (19.0, 9.0)], false);
         }),
+        Icon::Airplane => stroke(c, &|b| {
+            b.poly(
+                &[(12.0, 2.5), (14.0, 5.0), (14.0, 9.5), (21.5, 14.0), (21.5, 16.5), (14.0, 14.5), (14.0, 19.0), (16.5, 21.0), (16.5, 22.0), (12.0, 21.0), (7.5, 22.0), (7.5, 21.0), (10.0, 19.0), (10.0, 14.5), (2.5, 16.5), (2.5, 14.0), (10.0, 9.5), (10.0, 5.0)],
+                true,
+            );
+        }),
+        Icon::Rotate => stroke(c, &|b| {
+            b.arc(12.0, 12.0, 8.0, -60.0, 220.0);
+            b.poly(&[(3.0, 5.5), (4.0, 12.0), (10.0, 10.5)], false);
+        }),
+        Icon::Refresh => stroke(c, &|b| {
+            b.arc(12.0, 12.0, 8.0, -30.0, 250.0);
+            b.poly(&[(20.5, 3.5), (19.5, 9.5), (13.5, 8.5)], false);
+        }),
+        Icon::Moon => stroke(c, &|b| {
+            b.m(19.5, 14.5);
+            b.c(12.5, 17.5, 5.5, 12.5, 7.5, 3.5);
+            b.c(2.5, 4.5, 2.5, 15.0, 8.5, 19.5);
+            b.c(13.0, 22.5, 19.0, 20.5, 19.5, 14.5);
+            b.z();
+        }),
+        Icon::Font => stroke(c, &|b| {
+            b.poly(&[(2.5, 19.0), (7.5, 5.0), (12.5, 19.0)], false);
+            b.poly(&[(4.3, 14.0), (10.7, 14.0)], false);
+            b.arc(17.5, 15.5, 3.3, 0.0, 360.0).z();
+            b.poly(&[(20.8, 12.5), (20.8, 19.0)], false);
+        }),
+        Icon::Apps => stroke(c, &|b| {
+            for (x, y) in [(3.5, 3.5), (13.5, 3.5), (3.5, 13.5), (13.5, 13.5)] {
+                b.rrect(x, y, 7.0, 7.0, 2.0);
+            }
+        }),
+        Icon::Store => stroke(c, &|b| {
+            b.poly(&[(4.5, 8.0), (19.5, 8.0), (20.5, 21.0), (3.5, 21.0)], true);
+            b.m(8.5, 11.5);
+            b.c(8.5, 4.0, 15.5, 4.0, 15.5, 11.5);
+        }),
+        Icon::Download => stroke(c, &|b| {
+            b.poly(&[(12.0, 3.0), (12.0, 15.0)], false);
+            b.poly(&[(6.5, 9.5), (12.0, 15.0), (17.5, 9.5)], false);
+            b.poly(&[(3.5, 15.5), (3.5, 21.0), (20.5, 21.0), (20.5, 15.5)], false);
+        }),
+        Icon::Trash => stroke(c, &|b| {
+            b.poly(&[(3.5, 6.0), (20.5, 6.0)], false);
+            b.poly(&[(9.0, 6.0), (9.0, 3.5), (15.0, 3.5), (15.0, 6.0)], false);
+            b.poly(&[(5.5, 6.0), (6.5, 21.0), (17.5, 21.0), (18.5, 6.0)], false);
+            b.poly(&[(10.0, 10.0), (10.0, 17.0)], false);
+            b.poly(&[(14.0, 10.0), (14.0, 17.0)], false);
+        }),
+        Icon::Link => stroke(c, &|b| {
+            b.m(10.0, 14.0);
+            b.c(7.5, 11.5, 7.5, 9.5, 9.5, 7.5).l(13.0, 4.0);
+            b.c(15.0, 2.5, 18.0, 2.8, 19.5, 4.5);
+            b.c(21.0, 6.2, 21.0, 9.0, 19.0, 11.0).l(17.0, 13.0);
+            b.m(14.0, 10.0);
+            b.c(16.5, 12.5, 16.5, 14.5, 14.5, 16.5).l(11.0, 20.0);
+            b.c(9.0, 21.5, 6.0, 21.2, 4.5, 19.5);
+            b.c(3.0, 17.8, 3.0, 15.0, 5.0, 13.0).l(7.0, 11.0);
+        }),
+        Icon::Clock => {
+            c.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 9.0 * s, sw, grey);
+            stroke(c, &|b| {
+                b.poly(&[(12.0, 6.5), (12.0, 12.0), (16.0, 14.5)], false);
+            });
+        }
+        Icon::Globe => {
+            c.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 9.0 * s, sw, grey);
+            stroke(c, &|b| {
+                b.poly(&[(3.0, 12.0), (21.0, 12.0)], false);
+                b.m(12.0, 3.0);
+                b.c(7.0, 8.0, 7.0, 16.0, 12.0, 21.0);
+                b.m(12.0, 3.0);
+                b.c(17.0, 8.0, 17.0, 16.0, 12.0, 21.0);
+            });
+        }
+        Icon::Note => stroke(c, &|b| {
+            b.poly(&[(16.5, 3.5), (20.5, 7.5), (8.5, 19.5), (3.5, 20.5), (4.5, 15.5)], true);
+            b.poly(&[(13.5, 6.5), (17.5, 10.5)], false);
+        }),
+        Icon::Highlight => stroke(c, &|b| {
+            b.poly(&[(14.5, 3.0), (21.0, 9.5), (12.0, 15.0), (9.0, 12.0)], true);
+            b.poly(&[(9.0, 12.0), (5.5, 15.5), (8.5, 18.5), (12.0, 15.0)], false);
+            b.poly(&[(3.0, 21.0), (11.0, 21.0)], false);
+        }),
+        Icon::Dictionary => {
+            stroke(c, &|b| {
+                b.rrect(4.0, 3.0, 16.0, 18.0, 2.0);
+                b.poly(&[(8.5, 3.0), (8.5, 21.0)], false);
+                b.arc(14.3, 12.5, 2.3, 0.0, 360.0).z();
+                b.poly(&[(16.6, 10.5), (16.6, 14.8)], false);
+            });
+        }
+        Icon::ZoomIn | Icon::ZoomOut => {
+            c.stroke_circle(ox + 10.5 * s, oy + 10.5 * s, 7.0 * s, sw, grey);
+            c.line(ox + 15.7 * s, oy + 15.7 * s, ox + 21.0 * s, oy + 21.0 * s, sw, grey);
+            c.line(ox + 7.0 * s, oy + 10.5 * s, ox + 14.0 * s, oy + 10.5 * s, sw, grey);
+            if icon == Icon::ZoomIn {
+                c.line(ox + 10.5 * s, oy + 7.0 * s, ox + 10.5 * s, oy + 14.0 * s, sw, grey);
+            }
+        }
+        Icon::Crop => stroke(c, &|b| {
+            b.poly(&[(7.0, 2.0), (7.0, 17.0), (22.0, 17.0)], false);
+            b.poly(&[(2.0, 7.0), (17.0, 7.0), (17.0, 22.0)], false);
+        }),
+        Icon::Columns => stroke(c, &|b| {
+            b.rrect(3.0, 4.0, 18.0, 16.0, 2.0);
+            b.poly(&[(12.0, 4.0), (12.0, 20.0)], false);
+        }),
+        Icon::Contrast => {
+            c.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 9.0 * s, sw, grey);
+            let mut b = new();
+            b.arc(12.0, 12.0, 9.0, -90.0, 90.0).z();
+            if let Some(p) = b.done() {
+                c.fill_path(&p, grey);
+            }
+        }
+        Icon::Export => stroke(c, &|b| {
+            b.poly(&[(8.0, 10.0), (4.5, 10.0), (4.5, 21.0), (19.5, 21.0), (19.5, 10.0), (16.0, 10.0)], false);
+            b.poly(&[(12.0, 15.0), (12.0, 3.0)], false);
+            b.poly(&[(7.5, 7.0), (12.0, 3.0), (16.5, 7.0)], false);
+        }),
+        Icon::Stats => stroke(c, &|b| {
+            b.poly(&[(3.0, 21.0), (21.0, 21.0)], false);
+            b.rrect(4.5, 12.0, 4.0, 6.0, 0.8);
+            b.rrect(10.0, 6.0, 4.0, 12.0, 0.8);
+            b.rrect(15.5, 9.0, 4.0, 9.0, 0.8);
+        }),
+        Icon::Star => stroke(c, &|b| {
+            let mut pts = Vec::new();
+            for i in 0..10 {
+                let r = if i % 2 == 0 { 9.5 } else { 4.2 };
+                let t = (-90.0 + i as f32 * 36.0).to_radians();
+                pts.push((12.0 + r * t.cos(), 12.5 + r * t.sin()));
+            }
+            b.poly(&pts, true);
+        }),
+        Icon::Power => stroke(c, &|b| {
+            b.poly(&[(12.0, 3.0), (12.0, 11.5)], false);
+            b.arc(12.0, 13.0, 8.0, -50.0, -130.0 + 360.0);
+        }),
+        Icon::Lock => stroke(c, &|b| {
+            b.rrect(4.5, 10.5, 15.0, 10.5, 2.0);
+            b.m(7.5, 10.5);
+            b.l(7.5, 7.5);
+            b.c(7.5, 1.5, 16.5, 1.5, 16.5, 7.5).l(16.5, 10.5);
+        }),
         Icon::Minus => c.line(ox + 5.0 * s, oy + 12.0 * s, ox + 19.0 * s, oy + 12.0 * s, sw, grey),
     }
 }
@@ -330,7 +479,9 @@ mod tests {
             Home, Library, Settings, Search, Back, Forward, ChevronRight, Close, More, Sort, Filter,
             Grid, List, Author, Series, Sun, Warmth, Wifi, WifiOff, Battery(0), Battery(35),
             Battery(100), Charging, Check, Bookmark, Book, Plus, Minus, Backspace, Shift, ShiftLock,
-            Enter, Eye, EyeOff, ChevronDown,
+            Enter, Eye, EyeOff, ChevronDown, Airplane, Rotate, Refresh, Moon, Font, Apps, Store,
+            Download, Trash, Link, Clock, Globe, Note, Highlight, Dictionary, ZoomIn, ZoomOut, Crop,
+            Columns, Contrast, Export, Stats, Star, Power, Lock,
         ]
     }
 

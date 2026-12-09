@@ -129,7 +129,10 @@ fn waveform_id(w: Waveform) -> u32 {
         Waveform::Init => ioctl::WF_INIT,
         Waveform::Du => ioctl::WF_DU,
         Waveform::Gc16 => ioctl::WF_GC16,
-        Waveform::Gl16 => ioctl::WF_GL16,
+        // The stock driver's partial text refresh is GC16 (its id 14: changed pixels only,
+        // docs/re/update-logic.md 1.2). Our non-full GC16 drives only changed pixels too.
+        // GL16 (file mode 3) leaves visible ghosts, so it is not asked for.
+        Waveform::Gl16 => ioctl::WF_GC16,
         Waveform::A2 => ioctl::WF_A2,
         Waveform::Du4 => ioctl::WF_DU4,
     }
@@ -149,6 +152,23 @@ impl Display for ErosDisplay {
         }
         let screen = Rect::new(0, 0, sw, sh);
         if self.first {
+            // The panel still shows whatever the boot left (logo, old page) while the
+            // driver assumes white: flash it white first (INIT, from any state) so the
+            // first picture does not carry a ghost of it.
+            // SAFETY: the mapping is map_len bytes, exclusively ours.
+            unsafe { std::ptr::write_bytes(self.map, 0xff, self.map_len) };
+            let init = UpdateReq {
+                x: 0,
+                y: 0,
+                width: self.panel_w,
+                height: self.panel_h,
+                waveform: ioctl::WF_INIT,
+                flags: ioctl::UPD_FULL,
+                marker: 0,
+                reserved: 0,
+            };
+            self.send(init)?;
+            let _ = self.io.wait(ioctl::WAIT_ALL, 10_000);
             self.copy_rect(frame, screen);
             let req = UpdateReq {
                 x: 0,
@@ -298,10 +318,14 @@ mod tests {
         let p = pattern();
         f.d.present(&frame(&p), &[rf(Rect::new(5, 5, 10, 10), Waveform::A2, false)]).unwrap();
         let u = updates(&f);
-        assert_eq!(u.len(), 1);
+        assert_eq!(u.len(), 2);
         assert_eq!(
             u[0],
-            UpdateReq { x: 0, y: 0, width: 1200, height: 825, waveform: 2, flags: 1, marker: 1, reserved: 0 }
+            UpdateReq { x: 0, y: 0, width: 1200, height: 825, waveform: 0, flags: 1, marker: 1, reserved: 0 }
+        );
+        assert_eq!(
+            u[1],
+            UpdateReq { x: 0, y: 0, width: 1200, height: 825, waveform: 2, flags: 1, marker: 2, reserved: 0 }
         );
         let fb = std::fs::read(&f.path).unwrap();
         for (x, y) in [(0usize, 0usize), (824, 1199), (300, 700), (17, 33)] {
@@ -321,12 +345,13 @@ mod tests {
         )
         .unwrap();
         let u = updates(&f);
-        assert_eq!(u.len(), 5);
+        assert_eq!(u.len(), 6);
+        let u = &u[2..];
         let mk = |x, y, w, h, wf, fl, m| UpdateReq { x, y, width: w, height: h, waveform: wf, flags: fl, marker: m, reserved: 0 };
-        assert_eq!(u[1], mk(20, 715, 50, 100, 1, 1, 2));
-        assert_eq!(u[2], mk(0, 0, 1200, 825, 3, 0, 3));
-        assert_eq!(u[3], mk(0, 815, 10, 10, 7, 0, 4));
-        assert_eq!(u[4], mk(0, 821, 4, 4, 0, 0, 5));
+        assert_eq!(u[0], mk(20, 715, 50, 100, 1, 1, 3));
+        assert_eq!(u[1], mk(0, 0, 1200, 825, 2, 0, 4));
+        assert_eq!(u[2], mk(0, 815, 10, 10, 7, 0, 5));
+        assert_eq!(u[3], mk(0, 821, 4, 4, 0, 0, 6));
     }
 
     #[test]

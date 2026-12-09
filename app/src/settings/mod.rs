@@ -2,7 +2,7 @@
 //! developer tools, device info. Own state and messages; `app.rs` only routes to here.
 mod dev;
 mod images;
-mod parts;
+pub mod parts;
 mod shots;
 #[cfg(test)]
 mod tests;
@@ -59,6 +59,10 @@ pub struct State {
     pub dev: dev::Model,
 }
 
+/// The power key is ignored this long after `suspend` returns (`App::last_wake`):
+/// the press that woke the device arrives right after the thaw.
+pub const WAKE_IGNORE: Duration = Duration::from_secs(2);
+
 impl State {
     pub fn new(p: &Platform) -> State {
         State {
@@ -67,6 +71,20 @@ impl State {
             dev: dev::Model::new(p),
         }
     }
+}
+
+/// Background work of the settings pages (Wi-Fi waiting for the radio).
+pub fn wants_tick(app: &App) -> bool {
+    wifi::busy(app)
+}
+
+pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
+    Ok(wifi::tick(app, p).then_some(Change::Content))
+}
+
+/// Switch Wi-Fi on or off (for quick settings and airplane mode).
+pub fn wifi_set_enabled(app: &mut App, p: &mut Platform, on: bool) {
+    wifi::set_enabled(app, p, on)
 }
 
 /// Re-read what the Settings tab shows from the platform (the Wi-Fi network name).
@@ -89,7 +107,7 @@ pub fn root_view(app: &mut App) -> E {
         n => format!("{n} pages"),
     };
     let open = |p: Page| set(Msg::Open(p));
-    let body = column(vec![
+    let mut rows = vec![
         header("Settings").el(),
         section("Light"),
         nav_row("Frontlight", Some(light), open(Page::Frontlight), true),
@@ -115,7 +133,15 @@ pub fn root_view(app: &mut App) -> E {
         section("Device"),
         nav_row("Device info", None, open(Page::DeviceInfo), false),
         nav_row("Developer", None, open(Page::Developer), true),
-    ]);
+    ];
+    // Feature sections (each module adds its own rows).
+    rows.extend(crate::typo::settings_rows(app));
+    rows.extend(crate::quick::settings_rows(app));
+    rows.extend(crate::timeset::settings_rows(app));
+    rows.extend(crate::cal::settings_rows(app));
+    rows.extend(crate::apps::settings_rows(app));
+    rows.extend(crate::readx::settings_rows(app));
+    let body = column(rows);
     crate::screens::frame(app, body.el(), Some(crate::app::Tab::Settings), false)
 }
 
@@ -220,13 +246,22 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
 
 /// The power key: draw the sleep image, wait for the panel, suspend, redraw on waking.
 pub fn power_key(app: &mut App, p: &mut Platform) -> io::Result<()> {
+    // The key press that woke the device is delivered right after the thaw: without this it
+    // would put the device straight back to sleep.
+    if app.last_wake.is_some_and(|t| t.elapsed() < WAKE_IGNORE) {
+        return Ok(());
+    }
     app.settings.img.sleep = images::load_sleep(&app.settings.img.paths);
     let back = std::mem::replace(&mut app.screen, Screen::Setting(Page::Sleeping));
     let shown = app.redraw(p, Change::LeaveBook);
     let slept = shown
         .and_then(|_| p.display.wait_idle(Duration::from_secs(10)))
         .and_then(|_| match p.power.as_mut() {
-            Some(pw) => pw.suspend(),
+            Some(pw) => {
+                let r = pw.suspend();
+                app.last_wake = Some(std::time::Instant::now());
+                r
+            }
             None => Err(io::Error::from(io::ErrorKind::Unsupported)),
         });
     app.screen = back;

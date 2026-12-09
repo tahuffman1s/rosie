@@ -233,6 +233,8 @@ impl Document {
 
 mod djvu;
 mod imp;
+mod view;
+pub use view::{Crop, Fit, Link, LinkTarget, View, Word};
 mod kf8;
 mod odt;
 mod zipw;

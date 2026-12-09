@@ -41,8 +41,13 @@ pub fn frame(app: &App, body: E, tab: Option<Tab>, rule: bool) -> E {
     }
     col = col.flex(1, body);
     if let Some(t) = tab {
-        let items = vec![(Icon::Home, "Home".to_string()), (Icon::Library, "Library".to_string()), (Icon::Settings, "Settings".to_string())];
-        col = col.push(tab_bar(items, t.index(), |i| Msg::Tab(Tab::ALL[i.min(2)])).el());
+        let items = vec![
+            (Icon::Home, "Home".to_string()),
+            (Icon::Library, "Library".to_string()),
+            (Icon::Grid, "Apps".to_string()),
+            (Icon::Settings, "Settings".to_string()),
+        ];
+        col = col.push(tab_bar(items, t.index(), |i| Msg::Tab(Tab::ALL[i.min(Tab::ALL.len() - 1)])).el());
     }
     col.el()
 }

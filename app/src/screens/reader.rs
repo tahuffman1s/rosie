@@ -7,12 +7,8 @@ use rosie_reader::{Document, Location, Reflow, TocEntry};
 use rosie_ui::canvas::{Canvas, GreyImage};
 use rosie_ui::refresh::Change;
 use rosie_ui::Rect;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// The body font, written to the data folder for the reader (it wants a file).
-const FONT: &[u8] = include_bytes!("../../../assets/fonts/Literata-Regular.ttf");
-const FONT_FILE: &str = "Literata-Regular.ttf";
 pub const MIN_PT: f32 = 8.0;
 pub const MAX_PT: f32 = 20.0;
 const TOC_PER_PAGE: usize = 9;
@@ -34,15 +30,6 @@ pub struct Reader {
     toc: Vec<TocEntry>,
     /// The page changed since opening: only then is the place saved on leaving.
     moved: bool,
-}
-
-fn write_font(dir: &Path) -> Option<PathBuf> {
-    let path = dir.join(FONT_FILE);
-    if std::fs::metadata(&path).map(|m| m.len() as usize).ok() != Some(FONT.len()) {
-        std::fs::create_dir_all(dir).ok()?;
-        std::fs::write(&path, FONT).ok()?;
-    }
-    Some(path)
 }
 
 fn render_page(doc: &Document, page: usize, w: u32, h: u32) -> Result<Rc<GreyImage>, String> {
@@ -81,12 +68,12 @@ impl Reader {
 /// Opens the book and goes to the saved place. Failure is kept in `Reader::error`.
 pub fn open(app: &mut App, id: BookId) {
     let (w, h) = app.size();
-    let font = write_font(&app.data_dir);
+    let reflow = crate::typo::reflow(app, w, h);
     let mut r = Reader {
         id,
         title: String::new(),
         doc: None,
-        reflow: Reflow { width: w, height: h, dpi: 150, font_size: app.font_pt, margin: 18.0, line_spacing: 1.4, font },
+        reflow,
         page: 0,
         pages: 1,
         menu: false,
@@ -179,14 +166,25 @@ pub fn toggle_menu(app: &mut App) -> Change {
 
 /// Bigger or smaller text; the place in the book stays.
 pub fn text_size(app: &mut App, d: i32) -> Change {
-    let (w, h) = app.size();
     let pt = (app.font_pt + d as f32).clamp(MIN_PT, MAX_PT);
-    let Some(r) = &mut app.reader else { return Change::Content };
-    if pt == app.font_pt || r.doc.is_none() {
+    if pt == app.font_pt || app.reader.as_ref().is_none_or(|r| r.doc.is_none()) {
         return Change::Content;
     }
     app.font_pt = pt;
-    r.reflow.font_size = pt;
+    crate::typo::font_pt_changed(app);
+    relayout(app)
+}
+
+/// Lays the open book out again with the current settings (`crate::typo::reflow`);
+/// the place in the book stays.
+pub fn relayout(app: &mut App) -> Change {
+    let (w, h) = app.size();
+    let reflow = crate::typo::reflow(app, w, h);
+    let Some(r) = &mut app.reader else { return Change::Content };
+    if r.doc.is_none() || r.reflow == reflow {
+        return Change::Content;
+    }
+    r.reflow = reflow;
     r.next = None;
     if let Some(doc) = &mut r.doc {
         let loc = doc.location(r.page).ok();

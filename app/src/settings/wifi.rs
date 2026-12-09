@@ -8,6 +8,7 @@ use rosie_ui::refresh::Change;
 use rosie_ui::theme::*;
 use rosie_ui::widget::*;
 use std::io;
+use std::time::{Duration, Instant};
 
 const PER_PAGE: usize = 6;
 
@@ -38,6 +39,33 @@ pub struct Model {
     pub masked: bool,
     pub kb: KeyboardState,
     pub pw_err: Option<String>,
+    /// Waiting for the radio after a switch, scan or connect: what, and until when
+    /// `tick` keeps reading the status and results (once a second).
+    pub busy: Option<(Busy, Instant)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Busy {
+    TurningOn,
+    Scanning,
+    Connecting,
+}
+
+impl Busy {
+    fn text(self) -> &'static str {
+        match self {
+            Busy::TurningOn => "Turning on\u{2026}",
+            Busy::Scanning => "Scanning\u{2026}",
+            Busy::Connecting => "Connecting\u{2026}",
+        }
+    }
+    fn limit(self) -> Duration {
+        Duration::from_secs(match self {
+            Busy::TurningOn => 20,
+            Busy::Scanning => 12,
+            Busy::Connecting => 40,
+        })
+    }
 }
 
 impl Model {
@@ -53,12 +81,18 @@ impl Model {
             masked: true,
             kb: KeyboardState::default(),
             pw_err: None,
+            busy: None,
         }
     }
 
     /// Re-read everything from the platform.
     pub fn reload(&mut self, p: &mut Platform) {
         self.err = None;
+        self.read(p);
+    }
+
+    /// Read status and results without clearing a shown error.
+    fn read(&mut self, p: &mut Platform) {
         let Some(w) = p.wifi.as_mut() else {
             self.available = false;
             self.enabled = false;
@@ -99,6 +133,9 @@ impl Model {
     }
 
     fn status_line(&self) -> String {
+        if let Some((b, _)) = self.busy {
+            return b.text().into();
+        }
         if let Some(e) = &self.err {
             return format!("Failed: {e}");
         }
@@ -153,6 +190,9 @@ fn connect(app: &mut App, p: &mut Platform, ssid: &str, psk: Option<&str>) {
         .map(|w| w.connect(ssid, psk).and_then(|_| w.status()));
     match r {
         Some(Ok(s)) => {
+            if s.state != WifiState::Connected {
+                start(app, Busy::Connecting);
+            }
             app.settings.wifi.status = Some(s);
             app.settings.wifi.err = None;
         }
@@ -167,23 +207,87 @@ fn connect(app: &mut App, p: &mut Platform, ssid: &str, psk: Option<&str>) {
     sync_icon(app);
 }
 
+fn start(app: &mut App, b: Busy) {
+    app.settings.wifi.busy = Some((b, Instant::now() + b.limit()));
+}
+
+/// Switch the radio (Settings, quick settings, airplane mode). On: start a scan as
+/// soon as it is up. Errors (the eros script's message) are shown on the Wi-Fi page.
+pub fn set_enabled(app: &mut App, p: &mut Platform, on: bool) {
+    let r = p.wifi.as_mut().map(|w| w.set_enabled(on));
+    reload(app, p);
+    app.settings.wifi.busy = None;
+    match r {
+        Some(Err(e)) => app.settings.wifi.err = Some(e.to_string()),
+        Some(Ok(())) if on => {
+            // The radio may report itself enabled only a moment later.
+            app.settings.wifi.enabled = true;
+            if let Some(w) = p.wifi.as_mut() {
+                if let Err(e) = w.scan() {
+                    app.settings.wifi.err = Some(e.to_string());
+                }
+            }
+            start(app, Busy::TurningOn);
+        }
+        Some(Ok(())) => {
+            app.settings.wifi.enabled = false;
+            app.settings.wifi.nets.clear();
+            app.settings.wifi.status = None;
+        }
+        None => app.settings.wifi.err = Some("No Wi-Fi on this device".into()),
+    }
+    app.page = 0;
+    sync_icon(app);
+}
+
+/// Something is in progress (`tick` wanted).
+pub fn busy(app: &App) -> bool {
+    app.settings.wifi.busy.is_some()
+}
+
+/// While busy: read status and results again; stop when done or out of time.
+/// `true` when the screen should be redrawn.
+pub fn tick(app: &mut App, p: &mut Platform) -> bool {
+    let Some((b, until)) = app.settings.wifi.busy else { return false };
+    let before = (app.settings.wifi.status.clone(), app.settings.wifi.nets.clone(), app.settings.wifi.enabled, app.wifi_on);
+    let was_enabled = app.settings.wifi.enabled;
+    app.settings.wifi.read(p);
+    if b == Busy::TurningOn && !app.settings.wifi.enabled && was_enabled && Instant::now() < until {
+        // Not up yet: keep showing it as on.
+        app.settings.wifi.enabled = true;
+    }
+    let m = &app.settings.wifi;
+    let state = m.status.as_ref().map(|s| s.state.clone());
+    let done = match b {
+        Busy::TurningOn => m.enabled && !m.nets.is_empty() && state != Some(WifiState::Scanning),
+        Busy::Scanning => !m.nets.is_empty() && state != Some(WifiState::Scanning),
+        Busy::Connecting => matches!(state, Some(WifiState::Connected) | Some(WifiState::Failed(_))),
+    };
+    if done || Instant::now() >= until {
+        app.settings.wifi.busy = None;
+        if !done && b == Busy::TurningOn && !app.settings.wifi.enabled {
+            app.settings.wifi.err = Some("The Wi-Fi did not come up".into());
+        }
+    }
+    sync_icon(app);
+    let after = (app.settings.wifi.status.clone(), app.settings.wifi.nets.clone(), app.settings.wifi.enabled, app.wifi_on);
+    before != after || app.settings.wifi.busy.is_none()
+}
+
 pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
     match msg {
         Msg::Toggle => {
             let on = !app.settings.wifi.enabled;
-            let r = p.wifi.as_mut().map(|w| w.set_enabled(on));
-            reload(app, p);
-            if let Some(Err(e)) = r {
-                app.settings.wifi.err = Some(e.to_string());
-            }
-            app.page = 0;
+            set_enabled(app, p, on);
             Ok(Change::Content)
         }
         Msg::Scan => {
             let r = p.wifi.as_mut().map(|w| w.scan());
             reload(app, p);
-            if let Some(Err(e)) = r {
-                app.settings.wifi.err = Some(e.to_string());
+            match r {
+                Some(Err(e)) => app.settings.wifi.err = Some(e.to_string()),
+                Some(Ok(())) => start(app, Busy::Scanning),
+                None => {}
             }
             app.page = 0;
             Ok(Change::Content)

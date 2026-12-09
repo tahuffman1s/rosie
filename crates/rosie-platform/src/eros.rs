@@ -27,9 +27,9 @@
 //! | `EROS_FL_SWAP` | `1` swaps the warm and cold banks |
 //! | `EROS_POWER_SUPPLY_DIR` | `/sys/class/power_supply` |
 //! | `EROS_POWEROFF_CMD`, `EROS_REBOOT_CMD` | unset: sync and the reboot system call |
-//! | `EROS_WPA_CTRL` | `/var/run/wpa_supplicant/wlan0` (see `wifi`) |
+//! | `EROS_WPA_CTRL` | `/run/wpa_supplicant/wlan0` (see `wifi`) |
 //! | `EROS_WIFI_IFACE`, `EROS_NET_DIR`, `EROS_RFKILL_DIR` | `wlan0`, `/sys/class/net`, `/sys/class/rfkill` (see `wifi_adapter`) |
-//! | `EROS_WIFI_ON_CMD`, `EROS_WIFI_OFF_CMD` | unset: switch the radio by rfkill `soft` |
+//! | `EROS_WIFI_ON_CMD`, `EROS_WIFI_OFF_CMD` | unset: `/usr/sbin/eros-wifi on` / `down` if present, else rfkill `soft` |
 //! | `EROS_DEVMEM` | `/dev/mem`; `reboot_to` writes the RTC flags there (see `power`) |
 //! | `EROS_POWER_STATE`, `EROS_MEM_SLEEP` | `/sys/power/state`, `/sys/power/mem_sleep` |
 //! | `EROS_DATA_ROOT` | `/mnt/ext1` (books; Rosie's data in `eros/rosie`) |

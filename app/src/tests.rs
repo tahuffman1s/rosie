@@ -123,7 +123,7 @@ fn flow() {
     assert!(r.st.borrow().screen.iter().any(|&v| v == 0), "something was drawn");
 
     // Library tab.
-    r.tap(412, 1150);
+    r.tap(309, 1150);
     assert_eq!(r.app.screen, Screen::Root(Tab::Library));
     assert_eq!(r.app.view, View::Grid);
     assert!(is_full_grey(&r.last()));
@@ -149,8 +149,12 @@ fn flow() {
     assert_eq!(r.app.screen, Screen::Root(Tab::Library));
 
     // Home and Menu keys.
+    // Menu opens the quick settings over the screen, and closes them.
     r.key(Key::Menu);
-    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    assert!(r.app.quick.open);
+    assert_eq!(r.app.screen, Screen::Root(Tab::Library));
+    r.key(Key::Menu);
+    assert!(!r.app.quick.open);
     r.key(Key::Home);
     assert_eq!(r.app.screen, Screen::Root(Tab::Home));
 }
@@ -228,7 +232,7 @@ fn settings_slider_and_toggle() {
 #[test]
 fn library_sort_sheet_and_mark_finished() {
     let mut r = Rig::new();
-    r.tap(412, 1150);
+    r.tap(309, 1150);
     r.tap_msg(&Msg::OpenSort);
     assert!(r.app.sort_open);
     r.tap_msg(&Msg::SetSort(Sort::Title));
@@ -273,7 +277,7 @@ fn every_tenth_screen_change_is_gc16() {
 #[test]
 fn long_press_with_virtual_time() {
     let mut r = Rig::new();
-    r.tap(412, 1150);
+    r.tap(309, 1150);
     // Finger stays down; the script ends; the long press fires from the timer.
     r.t += 300;
     let t = r.t;
@@ -425,7 +429,7 @@ fn reader_menu_text_size_and_contents() {
 #[test]
 fn search_narrows_as_you_type_and_opens_details() {
     let mut r = Rig::new();
-    r.tap(412, 1150);
+    r.tap(309, 1150);
     r.tap_msg(&Msg::OpenSearch);
     assert_eq!(r.app.screen, Screen::Search);
     assert!(r.app.search.kb_open);

@@ -1,0 +1,27 @@
+[package]
+name = "rosie-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "App format and SDK for Rosie, the eros e-reader UI"
+
+[features]
+default = []
+# The store side, used by Rosie itself and by the rosie-apps repository.
+store = ["dep:serde_json", "dep:sha2", "dep:flate2", "dep:tar", "dep:base64", "dep:rosie-update"]
+
+[dependencies]
+rosie-platform.workspace = true
+rosie-ui.workspace = true
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+semver = "1"
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+base64 = { version = "0.22", optional = true }
+rosie-update = { path = "../rosie-update", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

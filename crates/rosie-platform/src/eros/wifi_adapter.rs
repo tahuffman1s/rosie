@@ -39,14 +39,20 @@ impl WifiConfig {
     pub fn from_env() -> Self {
         use super::{env_or, env_path};
         let cmd = |n: &str| Some(env_or(n, "")).filter(|s| !s.trim().is_empty());
+        // The eros system has no rfkill; its `eros-wifi` starts the supplicant.
+        let tool = |a: &str| {
+            std::path::Path::new("/usr/sbin/eros-wifi")
+                .exists()
+                .then(|| format!("/usr/sbin/eros-wifi {a}"))
+        };
         WifiConfig {
             iface: env_or("EROS_WIFI_IFACE", "wlan0"),
-            ctrl: env_path("EROS_WPA_CTRL", "/var/run/wpa_supplicant/wlan0"),
+            ctrl: env_path("EROS_WPA_CTRL", "/run/wpa_supplicant/wlan0"),
             local_dir: env_path("EROS_WPA_LOCAL_DIR", "/tmp"),
             rfkill_dir: env_path("EROS_RFKILL_DIR", "/sys/class/rfkill"),
             net_dir: env_path("EROS_NET_DIR", "/sys/class/net"),
-            on_cmd: cmd("EROS_WIFI_ON_CMD"),
-            off_cmd: cmd("EROS_WIFI_OFF_CMD"),
+            on_cmd: cmd("EROS_WIFI_ON_CMD").or_else(|| tool("on")),
+            off_cmd: cmd("EROS_WIFI_OFF_CMD").or_else(|| tool("down")),
             dhcp_cmd: env_or("EROS_DHCP_CMD", "udhcpc -i {iface} -q -n -t 5"),
             reply_timeout: Duration::from_secs(4),
         }
@@ -172,12 +178,14 @@ impl ErosWifi {
     }
 
     fn run(cmd: &str) -> io::Result<()> {
-        let st = Command::new("sh").arg("-c").arg(cmd).status()?;
-        if st.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("`{cmd}` failed: {st}")))
+        let out = Command::new("sh").arg("-c").arg(cmd).output()?;
+        if out.status.success() {
+            return Ok(());
         }
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        let start = err.char_indices().rev().nth(199).map_or(0, |(i, _)| i);
+        Err(io::Error::other(format!("`{cmd}` failed: {}: {}", out.status, &err[start..])))
     }
 }
 

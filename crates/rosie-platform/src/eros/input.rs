@@ -237,17 +237,30 @@ impl Device {
     }
 }
 
+/// evdev code to Rosie key: the one table to adjust. Codes come from
+/// eros `kernel/dts/pb970-input.dtsi`: gpio-keys PB14 page up (104), PB11 page
+/// down (109); owner-confirmed on the device: the PB11 key (109) is the physical
+/// page BACK key, PB14 (104) page FORWARD, lradc 114 the Home/Menu key; lradc ladder volume up (115) / down (114), home (102), enter (28),
+/// back (158), channel up/down (402/403); axp20x-pek power (116).
+// Measured on the PB970 with the eros kernel (2026-12-09, owner pressing each key):
+// page back = 109 (gpio-keys), page forward = 104 (gpio-keys), home = 114 (lradc),
+// power = 116 (axp20x-pek). The DT names are misleading (PAGEDOWN on the back key).
+const KEY_TABLE: &[(u16, Key)] = &[
+    (109, Key::PageBack),
+    (115, Key::PageBack),
+    (402, Key::PageBack),
+    (104, Key::PageForward),
+    (403, Key::PageForward),
+    (114, Key::Home),
+    (102, Key::Home),
+    (139, Key::Menu),
+    (158, Key::Back),
+    (28, Key::Enter),
+    (116, Key::Power),
+];
+
 fn map_key(code: u16) -> Key {
-    match code {
-        104 | 115 | 402 => Key::PageBack,
-        109 | 114 | 403 => Key::PageForward,
-        102 => Key::Home,
-        139 => Key::Menu,
-        158 => Key::Back,
-        28 => Key::Enter,
-        116 => Key::Power,
-        c => Key::Other(c),
-    }
+    KEY_TABLE.iter().find(|(c, _)| *c == code).map(|(_, k)| *k).unwrap_or(Key::Other(code))
 }
 
 pub struct ErosInput {
@@ -532,13 +545,13 @@ mod tests {
         assert_eq!(
             ev,
             vec![
-                k(Key::PageBack, true, 3500),
-                k(Key::PageBack, false, 3500),
                 k(Key::PageForward, true, 3500),
+                k(Key::PageForward, false, 3500),
+                k(Key::PageBack, true, 3500),
                 k(Key::PageBack, true, 3500),
                 k(Key::PageForward, false, 3500),
                 k(Key::PageBack, true, 3500),
-                k(Key::PageForward, true, 3500),
+                k(Key::Home, true, 3500),
                 k(Key::Home, true, 3000),
                 k(Key::Menu, true, 3000),
                 k(Key::Back, true, 3000),

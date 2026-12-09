@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 pub enum Tab {
     Home,
     Library,
+    Apps,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Home, Tab::Library, Tab::Settings];
+    pub const ALL: [Tab; 4] = [Tab::Home, Tab::Library, Tab::Apps, Tab::Settings];
     pub fn index(self) -> usize {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }
@@ -64,6 +65,13 @@ pub enum Screen {
     Search,
     /// A settings page below the Settings tab (`crate::settings`).
     Setting(crate::settings::Page),
+    // Feature screens (each module owns its `Page`).
+    Typo(crate::typo::Page),
+    Quick(crate::quick::Page),
+    Timeset(crate::timeset::Page),
+    Cal(crate::cal::Page),
+    Apps(crate::apps::Page),
+    Readx(crate::readx::Page),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +124,13 @@ pub enum Msg {
     Goto(usize),
     /// Handled by `crate::settings::update`.
     Set(crate::settings::Msg),
+    // Feature messages (routed by `dispatch` to the module's `update`).
+    Typo(crate::typo::Msg),
+    Quick(crate::quick::Msg),
+    Timeset(crate::timeset::Msg),
+    Cal(crate::cal::Msg),
+    Apps(crate::apps::Msg),
+    Readx(crate::readx::Msg),
 }
 
 impl Msg {
@@ -134,6 +149,10 @@ struct Cache {
 }
 
 pub const FULL_CYCLE: [u32; 4] = [4, 8, 16, 0];
+/// A swipe down that starts this close to the top opens the quick settings.
+pub const QUICK_EDGE: i32 = 120;
+/// How often features with background work are looked at.
+pub const TICK: Duration = Duration::from_secs(1);
 
 pub struct App {
     pub lib: Library,
@@ -172,6 +191,16 @@ pub struct App {
     pub wifi_on: bool,
     pub full_cycle: usize,
     pub settings: crate::settings::State,
+    /// When `Power::suspend` last returned (power-key debounce, `settings::WAKE_IGNORE`).
+    pub last_wake: Option<Instant>,
+    /// Saved settings (`<data>/settings.txt`), one key prefix per feature.
+    pub prefs: crate::prefs::Prefs,
+    pub typo: crate::typo::State,
+    pub quick: crate::quick::State,
+    pub timeset: crate::timeset::State,
+    pub cal: crate::cal::State,
+    pub apps: crate::apps::State,
+    pub readx: crate::readx::State,
 
     /// Status bar clock, from `Platform::clock` (set on every redraw).
     time: String,
@@ -192,6 +221,7 @@ impl App {
         let (b, wm) = p.light.as_ref().map(|l| l.get()).unwrap_or((60, 40));
         let paths = p.system.paths();
         let lib = open_library(&paths);
+        let prefs = if sim { crate::prefs::Prefs::load(&std::env::temp_dir().join(format!("rosie-sim-prefs-{}", std::process::id()))) } else { crate::prefs::Prefs::load(&paths.data) };
         App {
             lib,
             data_dir: paths.data.clone(),
@@ -200,7 +230,7 @@ impl App {
             covers: HashMap::new(),
             thumbs: HashMap::new(),
             reader: None,
-            font_pt: 11.0,
+            font_pt: prefs.get_or("reader.font_pt", 11.0f32).clamp(reader::MIN_PT, reader::MAX_PT),
             search: search::State::default(),
             canvas: Canvas::new(w, h),
             shown: vec![255; (w * h) as usize],
@@ -223,6 +253,14 @@ impl App {
             wifi_on: false,
             full_cycle: 1,
             settings: crate::settings::State::new(p),
+            last_wake: None,
+            typo: crate::typo::State::new(p, &prefs),
+            quick: crate::quick::State::new(p, &prefs),
+            timeset: crate::timeset::State::new(p, &prefs),
+            cal: crate::cal::State::new(p, &prefs),
+            apps: crate::apps::State::new(p, &prefs),
+            readx: crate::readx::State::new(p, &prefs),
+            prefs,
             time: clock_text(p),
             now: p.clock.unix(),
             sim,
@@ -321,6 +359,11 @@ impl App {
         FULL_CYCLE[self.full_cycle]
     }
 
+    /// The next redraw is a GC16 full refresh (after an app used the panel).
+    pub fn force_full(&mut self) {
+        self.planner.force_full();
+    }
+
     /// The message and press rect of a tap at (x, y) on the current tree.
     #[cfg(test)]
     pub fn hit(&self, x: i32, y: i32) -> Option<(Msg, Rect)> {
@@ -341,9 +384,19 @@ impl App {
             Screen::Contents(_) => reader::contents_view(self),
             Screen::Search => search::view(self),
             Screen::Setting(pg) => crate::settings::view(self, pg),
+            Screen::Root(Tab::Apps) => crate::apps::view(self, crate::apps::Page::Main),
+            Screen::Typo(pg) => crate::typo::view(self, pg),
+            Screen::Quick(pg) => crate::quick::view(self, pg),
+            Screen::Timeset(pg) => crate::timeset::view(self, pg),
+            Screen::Cal(pg) => crate::cal::view(self, pg),
+            Screen::Apps(pg) => crate::apps::view(self, pg),
+            Screen::Readx(pg) => crate::readx::view(self, pg),
         };
         if self.sort_open && self.screen == Screen::Root(Tab::Library) {
             root = screens::library::with_sort_sheet(self, root);
+        }
+        if self.quick.open {
+            root = crate::quick::overlay(self, root);
         }
         root
     }
@@ -525,7 +578,8 @@ impl App {
                 self.light_dirty = true;
                 Change::Content
             }
-            Msg::Set(_) => Change::Content,
+            // Routed by `dispatch` (they need the platform).
+            Msg::Set(_) | Msg::Typo(_) | Msg::Quick(_) | Msg::Timeset(_) | Msg::Cal(_) | Msg::Apps(_) | Msg::Readx(_) => Change::Content,
             Msg::CycleFull => {
                 self.full_cycle = (self.full_cycle + 1) % FULL_CYCLE.len();
                 self.planner.set_full_every_pages(self.full_every());
@@ -597,12 +651,25 @@ impl App {
         Ok(())
     }
 
-    fn dispatch(&mut self, p: &mut Platform, msg: Msg) -> io::Result<()> {
+    pub(crate) fn dispatch(&mut self, p: &mut Platform, msg: Msg) -> io::Result<()> {
         if matches!(msg, Msg::Swallow) {
             return self.unpress(p);
         }
-        if let Msg::Set(m) = msg {
-            let change = crate::settings::update(self, p, m)?;
+        let mut msg = msg;
+        let routed = match std::mem::replace(&mut msg, Msg::Swallow) {
+            Msg::Set(m) => Some(crate::settings::update(self, p, m)?),
+            Msg::Typo(m) => Some(crate::typo::update(self, p, m)?),
+            Msg::Quick(m) => Some(crate::quick::update(self, p, m)?),
+            Msg::Timeset(m) => Some(crate::timeset::update(self, p, m)?),
+            Msg::Cal(m) => Some(crate::cal::update(self, p, m)?),
+            Msg::Apps(m) => Some(crate::apps::update(self, p, m)?),
+            Msg::Readx(m) => Some(crate::readx::update(self, p, m)?),
+            other => {
+                msg = other;
+                None
+            }
+        };
+        if let Some(change) = routed {
             return self.redraw(p, change);
         }
         if msg == Msg::Tab(Tab::Settings) {
@@ -646,9 +713,12 @@ impl App {
                 Some(m) => self.dispatch(p, m)?,
                 None => self.unpress(p)?,
             },
-            Gesture::Swipe { dir, .. } => match dir {
+            Gesture::Swipe { dir, y, .. } => match dir {
                 Dir::Left => self.dispatch(p, Msg::PageNext)?,
                 Dir::Right => self.dispatch(p, Msg::PagePrev)?,
+                // From the top edge: the quick settings, on any screen.
+                Dir::Down if y < QUICK_EDGE && !self.quick.open => self.dispatch(p, Msg::Quick(crate::quick::Msg::Toggle))?,
+                Dir::Up if self.quick.open => self.dispatch(p, Msg::Quick(crate::quick::Msg::Close))?,
                 _ => {}
             },
         }
@@ -661,7 +731,7 @@ impl App {
             Key::PageBack => Msg::PagePrev,
             Key::Back => Msg::Back,
             Key::Home => Msg::Tab(Tab::Home),
-            Key::Menu => Msg::Tab(Tab::Settings),
+            Key::Menu => Msg::Quick(crate::quick::Msg::Toggle),
             Key::Power => return crate::settings::power_key(self, p),
             _ => return Ok(()),
         };
@@ -724,7 +794,37 @@ impl App {
         crate::settings::refresh(self, p);
         self.redraw(p, Change::Screen)?;
         loop {
-            self.step(p, None)?;
+            let timeout = self.wants_tick().then_some(TICK);
+            self.step(p, timeout)?;
+            self.tick(p)?;
+        }
+    }
+
+    /// Some feature has background work (Calibre session, download, time sync).
+    pub fn wants_tick(&self) -> bool {
+        crate::settings::wants_tick(self)
+            || crate::typo::wants_tick(self)
+            || crate::quick::wants_tick(self)
+            || crate::timeset::wants_tick(self)
+            || crate::cal::wants_tick(self)
+            || crate::apps::wants_tick(self)
+            || crate::readx::wants_tick(self)
+    }
+
+    /// Let every feature look at its background work; redraw once if any asks.
+    pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
+        let mut change: Option<Change> = None;
+        for f in [crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick] {
+            if let Some(c) = f(self, p)? {
+                change = Some(match change {
+                    Some(Change::Screen) | None => c,
+                    Some(prev) => prev,
+                });
+            }
+        }
+        match change {
+            Some(c) => self.redraw(p, c),
+            None => Ok(()),
         }
     }
 }
