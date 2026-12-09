@@ -79,6 +79,9 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Toggle => {
             app.quick.open = !app.quick.open;
             app.quick.note = None;
+            if app.quick.open {
+                crate::settings::detect_wifi(app, p);
+            }
             Ok(Change::Content)
         }
         Msg::Close => {

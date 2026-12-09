@@ -27,6 +27,8 @@ pub struct SimState {
     pub suspend_busy: u32,
     /// The sim's Wi-Fi radio and world; tests may change it between steps.
     pub wifi: SimWifiState,
+    /// Whether the Wi-Fi interface exists (a probe finds it only then).
+    pub wifi_present: bool,
     /// The screen as the panel would show it after every update so far.
     pub screen: Vec<u8>,
     pub width: u32,
@@ -96,10 +98,21 @@ pub fn headless() -> (Platform, SimHandle) {
 
 /// `headless`, with books, data, logos and boot assets under `root` (see `SimSystem`).
 pub fn headless_in(root: &Path) -> (Platform, SimHandle) {
+    headless_with(root, true)
+}
+
+/// `headless_in` whose Wi-Fi interface does not exist yet: it appears when a test sets
+/// `SimState::wifi_present` (what the driver probe race does on the device).
+pub fn headless_late_wifi_in(root: &Path) -> (Platform, SimHandle) {
+    headless_with(root, false)
+}
+
+fn headless_with(root: &Path, wifi_present: bool) -> (Platform, SimHandle) {
     let state = Rc::new(RefCell::new(SimState {
         screen: vec![255; (WIDTH * HEIGHT) as usize],
         width: WIDTH,
         height: HEIGHT,
+        wifi_present,
         ..Default::default()
     }));
     let platform = Platform {
@@ -119,7 +132,11 @@ pub fn headless_in(root: &Path) -> (Platform, SimHandle) {
             offset: 0,
             h12: false,
         }),
-        wifi: Some(Box::new(SimWifi(state.clone()))),
+        wifi: wifi_present.then(|| Box::new(SimWifi(state.clone())) as Box<dyn Wifi>),
+        wifi_probe: Some({
+            let st = state.clone();
+            Box::new(move || st.borrow().wifi_present.then(|| Box::new(SimWifi(st.clone())) as Box<dyn Wifi>))
+        }),
         system: Box::new(SimSystem {
             root: root.to_path_buf(),
             ssh: false,

@@ -44,6 +44,10 @@ pub struct Model {
     pub busy: Option<(Busy, Instant)>,
     /// When the status was last re-read by `poll`.
     pub polled: Option<Instant>,
+    /// Wi-Fi was missing at start: look for the interface every `PROBE` until this time.
+    pub probe_until: Option<Instant>,
+    /// When the interface was last looked for.
+    pub probed: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +89,8 @@ impl Model {
             pw_err: None,
             busy: None,
             polled: None,
+            probe_until: None,
+            probed: None,
         }
     }
 
@@ -273,6 +279,48 @@ pub fn poll(app: &mut App, p: &mut Platform) -> bool {
         return false;
     }
     refresh_status(app, p)
+}
+
+/// How often a missing Wi-Fi interface is looked for, and for how long after start.
+pub const PROBE: Duration = Duration::from_secs(5);
+pub const PROBE_WINDOW: Duration = Duration::from_secs(120);
+
+/// Start the probe window (Wi-Fi missing at start).
+pub fn start_probe(app: &mut App, p: &Platform) {
+    if p.wifi.is_none() && p.wifi_probe.is_some() {
+        app.settings.wifi.probe_until = Some(Instant::now() + PROBE_WINDOW);
+    }
+}
+
+/// The idle loop should wake every `PROBE` to look for the interface.
+pub fn wants_probe(app: &App) -> bool {
+    let m = &app.settings.wifi;
+    !m.available && m.probe_until.is_some_and(|t| Instant::now() < t)
+}
+
+/// Look for the interface now (once per `PROBE` at most when `force` is false).
+/// When it appears, set Wi-Fi up as at start. `true` when the screen should be redrawn.
+pub fn detect(app: &mut App, p: &mut Platform, force: bool) -> bool {
+    if p.wifi.is_some() || app.settings.wifi.available {
+        return false;
+    }
+    if !force && app.settings.wifi.probed.is_some_and(|t| t.elapsed() < PROBE) {
+        return false;
+    }
+    app.settings.wifi.probed = Some(Instant::now());
+    let Some(w) = p.wifi_probe.as_mut().and_then(|f| f()) else { return false };
+    p.wifi = Some(w);
+    app.settings.wifi.available = true;
+    app.settings.wifi.probe_until = None;
+    super::apply_saved(app, p);
+    crate::quick::start(app, p);
+    reload(app, p);
+    true
+}
+
+/// Periodic part of `detect`: only inside the start window.
+pub fn probe_tick(app: &mut App, p: &mut Platform) -> bool {
+    wants_probe(app) && detect(app, p, false)
 }
 
 /// Something is in progress (`tick` wanted).

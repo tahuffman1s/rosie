@@ -8,7 +8,7 @@ use rosie_ui::refresh::Change;
 use rosie_ui::widget::KeyPress;
 use rosie_ui::Rect;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct Rig {
     p: Platform,
@@ -459,4 +459,64 @@ fn wifi_status_and_ssh_address_follow_the_platform() {
     r.open(Page::Developer);
     assert_eq!(r.app.settings.dev.ip.as_deref(), Some("10.0.0.8"));
     assert!(r.app.wifi_on);
+}
+
+fn late_rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, st) = sim::headless_late_wifi_in(dir.path());
+    let mut app = App::new(&p, true);
+    app.screen = Screen::Root(Tab::Settings);
+    let mut r = Rig { p, st, app, t: 1000, dir };
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    r
+}
+
+#[test]
+fn wifi_that_appears_late_is_found_and_set_up_as_at_start() {
+    let mut r = late_rig();
+    r.app.prefs.set("wifi.on", "false");
+    super::start(&mut r.app, &mut r.p);
+    assert!(!r.app.settings.wifi.available);
+    assert!(super::wants_probe(&r.app));
+    // Not there yet: nothing changes, the next look waits for the interval.
+    r.app.settings.wifi.probed = Some(Instant::now() - wifi::PROBE);
+    assert!(!wifi::probe_tick(&mut r.app, &mut r.p));
+    assert!(!r.app.settings.wifi.available);
+    // Not due: no look even though the interface is there now.
+    r.st.borrow_mut().wifi_present = true;
+    assert!(!wifi::probe_tick(&mut r.app, &mut r.p));
+    assert!(r.p.wifi.is_none());
+    // Due: found, the saved "off" is applied, the model is available.
+    r.app.settings.wifi.probed = Some(Instant::now() - wifi::PROBE);
+    assert!(r.app.tick(&mut r.p).is_ok());
+    assert!(r.app.settings.wifi.available);
+    assert!(r.p.wifi.is_some());
+    assert!(!r.p.wifi.as_ref().unwrap().enabled());
+    assert!(!r.app.settings.wifi.enabled);
+    // Found: the loop is idle again (no probe wake-ups).
+    assert!(!super::wants_probe(&r.app));
+}
+
+#[test]
+fn wifi_probe_window_ends_but_opening_the_page_or_quick_settings_looks_again() {
+    let mut r = late_rig();
+    super::start(&mut r.app, &mut r.p);
+    r.app.settings.wifi.probe_until = Some(Instant::now() - Duration::from_secs(1));
+    assert!(!super::wants_probe(&r.app));
+    r.app.settings.wifi.probed = Some(Instant::now() - wifi::PROBE);
+    r.st.borrow_mut().wifi_present = true;
+    // Periodic ticking no longer looks.
+    assert!(!wifi::probe_tick(&mut r.app, &mut r.p));
+    assert!(r.p.wifi.is_none());
+    // The Wi-Fi page does.
+    r.open(Page::Wifi);
+    assert!(r.app.settings.wifi.available);
+    // Quick settings do too.
+    let mut q = late_rig();
+    super::start(&mut q.app, &mut q.p);
+    q.app.settings.wifi.probe_until = None;
+    q.st.borrow_mut().wifi_present = true;
+    q.app.dispatch(&mut q.p, AppMsg::Quick(crate::quick::Msg::Toggle)).unwrap();
+    assert!(q.app.settings.wifi.available);
+    assert!(q.p.wifi.is_some());
 }

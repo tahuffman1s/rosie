@@ -87,6 +87,7 @@ pub fn open() -> io::Result<Platform> {
         power,
         clock: Box::new(system::ErosClock::from_env()),
         wifi: wifi_adapter::ErosWifi::open().map(|w| Box::new(w) as Box<dyn crate::Wifi>),
+        wifi_probe: Some(Box::new(|| wifi_adapter::ErosWifi::open().map(|w| Box::new(w) as Box<dyn crate::Wifi>))),
         system: Box::new(system),
     })
 }

@@ -398,6 +398,8 @@ pub trait System {
 }
 
 /// Everything Rosie talks to, for one run.
+pub type WifiProbe = Box<dyn FnMut() -> Option<Box<dyn Wifi>>>;
+
 pub struct Platform {
     pub name: &'static str,
     pub display: Box<dyn Display>,
@@ -407,6 +409,9 @@ pub struct Platform {
     pub power: Option<Box<dyn Power>>,
     pub clock: Box<dyn Clock>,
     pub wifi: Option<Box<dyn Wifi>>,
+    /// Looks for the Wi-Fi interface again (it may appear late at boot: driver probe race).
+    /// `Some(wifi)` once it exists.
+    pub wifi_probe: Option<WifiProbe>,
     pub system: Box<dyn System>,
 }
 

@@ -848,6 +848,8 @@ impl App {
                 Some(TICK)
             } else if self.settings.wifi.available {
                 Some(crate::settings::WIFI_POLL)
+            } else if crate::settings::wants_probe(self) {
+                Some(crate::settings::WIFI_PROBE)
             } else {
                 None
             };

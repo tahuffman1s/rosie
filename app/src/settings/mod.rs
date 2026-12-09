@@ -80,7 +80,18 @@ impl State {
 }
 
 /// Background work of the settings pages (Wi-Fi waiting for the radio).
-pub use wifi::POLL as WIFI_POLL;
+pub use wifi::{POLL as WIFI_POLL, PROBE as WIFI_PROBE};
+
+/// Wi-Fi is missing and still being looked for (see `wifi::detect`).
+pub fn wants_probe(app: &App) -> bool {
+    wifi::wants_probe(app)
+}
+
+/// Look for a missing Wi-Fi interface now (settings page or quick settings opened).
+/// `true` when the screen should be redrawn.
+pub fn detect_wifi(app: &mut App, p: &mut Platform) -> bool {
+    wifi::detect(app, p, true)
+}
 
 pub fn wants_tick(app: &App) -> bool {
     // Fast ticks only while Wi-Fi is changing; the slow status poll is App::run's idle timeout.
@@ -88,7 +99,7 @@ pub fn wants_tick(app: &App) -> bool {
 }
 
 pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
-    let busy = wifi::tick(app, p);
+    let busy = wifi::tick(app, p) | wifi::probe_tick(app, p);
     let polled = wifi::poll(app, p);
     let upd = update::tick(app, p);
     Ok(if busy || polled { Some(Change::Content) } else { upd })
@@ -97,6 +108,11 @@ pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
 /// Applies the saved Wi-Fi on/off (`wifi.on`; airplane mode wins); once before the first redraw.
 pub fn start(app: &mut App, p: &mut Platform) {
     update::start(app, p);
+    wifi::start_probe(app, p);
+    apply_saved(app, p);
+}
+
+fn apply_saved(app: &mut App, p: &mut Platform) {
     if app.quick.airplane {
         return;
     }
@@ -279,7 +295,10 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
     app.sort_open = false;
     let mut change = Change::Screen;
     match &pg {
-        Page::Wifi => wifi::reload(app, p),
+        Page::Wifi => {
+            wifi::detect(app, p, true);
+            wifi::reload(app, p)
+        }
         Page::WifiPassword(s) => {
             wifi::open_password(app, s.clone());
             return Ok(Change::Screen);
