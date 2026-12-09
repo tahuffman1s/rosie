@@ -75,6 +75,8 @@ pub struct ErosWifi {
     /// BSSID the DHCP client was started for.
     dhcp_for: Option<String>,
     dhcp_failed: bool,
+    /// The on/off command is running (it never blocks the caller): target state and process.
+    switching: Option<(bool, Child)>,
 }
 
 /// dBm to 0..=100: -50 and better is 100, -100 and worse is 0.
@@ -109,7 +111,49 @@ impl ErosWifi {
             dhcp: None,
             dhcp_for: None,
             dhcp_failed: false,
+            switching: None,
         }
+    }
+
+    /// Reap the finished on/off command. A failure lands in `failed`; a finished
+    /// switch-on starts the first scan (the supplicant is only now listening).
+    fn reap_switch(&mut self) {
+        let Some((on, child)) = self.switching.as_mut() else { return };
+        let on = *on;
+        let Ok(Some(status)) = child.try_wait() else { return };
+        let (_, mut child) = self.switching.take().unwrap();
+        if status.success() {
+            if on {
+                let _ = self.with_ctrl(|c| c.scan());
+            }
+            return;
+        }
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            use std::io::Read;
+            let _ = e.read_to_string(&mut err);
+        }
+        let err = err.trim();
+        let start = err.char_indices().rev().nth(199).map_or(0, |(i, _)| i);
+        self.failed = Some(format!("Wi-Fi switch failed: {status}: {}", &err[start..]));
+    }
+
+    /// Start `cmd` without waiting for it.
+    fn spawn_switch(&mut self, on: bool, cmd: &str) -> io::Result<()> {
+        use std::process::Stdio;
+        if let Some((_, mut old)) = self.switching.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        self.switching = Some((on, child));
+        Ok(())
     }
 
     fn with_ctrl<T>(&mut self, f: impl FnOnce(&mut WpaCtrl) -> io::Result<T>) -> io::Result<T> {
@@ -176,21 +220,13 @@ impl ErosWifi {
         }
         self.failed = Some(msg.to_string());
     }
-
-    fn run(cmd: &str) -> io::Result<()> {
-        let out = Command::new("sh").arg("-c").arg(cmd).output()?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let err = String::from_utf8_lossy(&out.stderr);
-        let err = err.trim();
-        let start = err.char_indices().rev().nth(199).map_or(0, |(i, _)| i);
-        Err(io::Error::other(format!("`{cmd}` failed: {}: {}", out.status, &err[start..])))
-    }
 }
 
 impl Wifi for ErosWifi {
     fn enabled(&self) -> bool {
+        if let Some((on, _)) = &self.switching {
+            return *on;
+        }
         match self.rfkill_soft() {
             Some(soft) => std::fs::read_to_string(soft)
                 .map(|s| s.trim() == "0")
@@ -212,7 +248,12 @@ impl Wifi for ErosWifi {
             &self.cfg.off_cmd
         };
         if let Some(c) = cmd.clone() {
-            return Self::run(&c);
+            // Returns at once; `status` reports the progress and any failure.
+            return self.spawn_switch(on, &c);
+        }
+        if let Some((_, mut old)) = self.switching.take() {
+            let _ = old.kill();
+            let _ = old.wait();
         }
         match self.rfkill_soft() {
             Some(soft) => std::fs::write(soft, if on { "0" } else { "1" }),
@@ -221,11 +262,16 @@ impl Wifi for ErosWifi {
     }
 
     fn scan(&mut self) -> io::Result<()> {
+        self.reap_switch();
+        if self.switching.as_ref().is_some_and(|s| s.0) {
+            return Ok(()); // the first scan starts when the switch-on finishes
+        }
         self.with_ctrl(|c| c.scan())
     }
 
     fn results(&mut self) -> io::Result<Vec<WifiNetwork>> {
-        if !self.enabled() {
+        self.reap_switch();
+        if self.switching.is_some() || !self.enabled() {
             return Ok(Vec::new());
         }
         let found = self.with_ctrl(|c| c.scan_results())?;
@@ -250,6 +296,11 @@ impl Wifi for ErosWifi {
             mac,
             signal: None,
         };
+        self.reap_switch();
+        if let Some((on, _)) = &self.switching {
+            out.state = if *on { WifiState::Connecting } else { WifiState::Off };
+            return Ok(out);
+        }
         if !self.enabled() {
             return Ok(out);
         }
@@ -586,8 +637,43 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         w.cfg.on_cmd = Some(format!("touch {}/on", f.dir.display()));
+        let t = Instant::now();
         w.set_enabled(true).unwrap();
+        assert!(t.elapsed() < Duration::from_millis(500));
+        for _ in 0..100 {
+            let _ = w.status();
+            if f.dir.join("on").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(f.dir.join("on").exists());
+    }
+
+    #[test]
+    fn switching_does_not_block_and_reports_target_state() {
+        let f = Fake::new(|_| "FAIL\n".into());
+        let mut w = f.wifi();
+        w.cfg.off_cmd = Some("sleep 1".into());
+        let t = Instant::now();
+        w.set_enabled(false).unwrap();
+        assert!(t.elapsed() < Duration::from_millis(500));
+        assert!(!w.enabled());
+        assert_eq!(w.status().unwrap().state, WifiState::Off);
+        w.cfg.on_cmd = Some("echo boom >&2; exit 3".into());
+        w.set_enabled(true).unwrap();
+        assert!(w.enabled());
+        w.scan().unwrap(); // deferred while switching on
+        assert!(w.results().unwrap().is_empty());
+        for _ in 0..100 {
+            if w.switching.is_none() {
+                break;
+            }
+            let _ = w.status();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(w.switching.is_none());
+        assert!(w.failed.as_deref().unwrap().contains("boom"));
     }
 
     #[test]
