@@ -225,7 +225,11 @@ pub fn view(app: &mut App) -> E {
         }
     };
 
-    let body = column(vec![hdr, top.el(), gap(XS as u32)]).flex(1, content).push(gap(S as u32));
+    let mut head = column(vec![hdr, top.el(), gap(XS as u32)]);
+    if let Some(t) = crate::index::status_text(app) {
+        head = head.push(padding((0, MARGIN, XS, MARGIN), label(t, CAPTION.color(INK_2)).lines(1).el()).el());
+    }
+    let body = head.flex(1, content).push(gap(S as u32));
     frame(app, body.el(), Some(Tab::Library), false)
 }
 

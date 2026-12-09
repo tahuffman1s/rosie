@@ -165,7 +165,7 @@ pub fn poll(app: &mut App, p: &mut Platform, force: bool) -> bool {
     }
     apply_sources(app);
     if is && !was {
-        match app.lib.scan() {
+        match crate::index::scan(&mut app.lib) {
             Ok(r) => eprintln!("rosie: sd: {} new, {} changed, {} gone", r.added, r.updated, r.removed),
             Err(e) => eprintln!("rosie: sd scan: {e}"),
         }

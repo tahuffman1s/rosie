@@ -234,7 +234,7 @@ fn rescan(app: &mut App, p: &mut Platform) {
         let lib = crate::app::open_library(&paths, crate::sd::initial_sources(p));
         drop(app.swap_library(lib));
         app.usb.released = false;
-    } else if let Err(e) = app.lib.scan() {
+    } else if let Err(e) = crate::index::scan(&mut app.lib) {
         eprintln!("rosie: usb: scan: {e}");
     }
     app.usb.pending = false;

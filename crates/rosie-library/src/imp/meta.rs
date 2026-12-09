@@ -16,8 +16,6 @@ pub struct Meta {
     pub series_index: Option<f64>,
     pub tags: Vec<String>,
     pub language: Option<String>,
-    /// JPEG/PNG bytes of the `thumbnail` entry of `metadata.calibre`, if it has one.
-    pub thumbnail: Option<Vec<u8>>,
 }
 
 impl Meta {
@@ -41,9 +39,6 @@ impl Meta {
         }
         if self.language.is_none() {
             self.language = lower.language;
-        }
-        if self.thumbnail.is_none() {
-            self.thumbnail = lower.thumbnail;
         }
     }
 }
@@ -93,76 +88,111 @@ pub(super) fn text(n: Node) -> Option<String> {
 
 // ---- Calibre ----
 
-/// `metadata.calibre` of a library root (the books folder, an SD card) and of each folder
-/// directly below it (a Calibre wireless folder); keys are the absolute book paths.
-/// Calibre's USB drivers and the wireless connection both write this file, with each
-/// book's `lpath` relative to the folder holding the file.
-pub fn load_calibre(root: &Path) -> HashMap<PathBuf, Meta> {
-    let mut map = HashMap::new();
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for e in rd.flatten() {
-            let dir = e.path();
-            if e.file_name().to_string_lossy().starts_with('.') || !dir.join("metadata.calibre").is_file() {
-                continue;
-            }
-            map.extend(load_calibre_file(&dir));
-        }
-    }
-    map.extend(load_calibre_file(root));
-    map
+/// One book of a `metadata.calibre` file.
+#[derive(Default, Clone, Debug)]
+pub struct CalEntry {
+    pub meta: Meta,
+    /// Base64 JPEG/PNG of the `thumbnail` entry, if it has one (decoded only when used).
+    pub thumb_b64: Option<String>,
 }
+
+impl CalEntry {
+    /// Title and authors are known: the book file need not be read for metadata.
+    pub fn complete(&self) -> bool {
+        self.meta.title.is_some() && !self.meta.authors.is_empty()
+    }
+
+    pub fn thumbnail(&self) -> Option<Vec<u8>> {
+        use base64::Engine;
+        let b = self.thumb_b64.as_deref()?;
+        base64::engine::general_purpose::STANDARD.decode(b).ok()
+    }
+}
+
+/// A parsed `metadata.calibre`; keys are the absolute book paths.
+pub type CalMap = HashMap<PathBuf, CalEntry>;
 
 /// Largest `thumbnail` kept per book (base64 length); bigger ones are skipped.
 const MAX_THUMB_B64: usize = 400_000;
 
-fn load_calibre_file(dir: &Path) -> HashMap<PathBuf, Meta> {
-    let mut map = HashMap::new();
-    let Ok(data) = std::fs::read(dir.join("metadata.calibre")) else { return map };
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(&data) else {
-        return map;
+/// The fields Rosie uses of one `metadata.calibre` item; everything else (the large
+/// `user_metadata`, ...) is skipped by the parser without being built.
+#[derive(serde::Deserialize)]
+struct RawItem {
+    lpath: Option<serde_json::Value>,
+    title: Option<serde_json::Value>,
+    title_sort: Option<serde_json::Value>,
+    authors: Option<serde_json::Value>,
+    series: Option<serde_json::Value>,
+    series_index: Option<serde_json::Value>,
+    tags: Option<serde_json::Value>,
+    device_collections: Option<serde_json::Value>,
+    languages: Option<serde_json::Value>,
+    thumbnail: Option<serde_json::Value>,
+}
+
+/// Parses `dir/metadata.calibre` (`lpath`s are relative to `dir`). Empty when it is
+/// missing or not a JSON list.
+pub fn load_calibre_file(dir: &Path) -> CalMap {
+    match std::fs::read(dir.join("metadata.calibre")) {
+        Ok(data) => parse_calibre(dir, &data),
+        Err(_) => CalMap::new(),
+    }
+}
+
+pub fn parse_calibre(dir: &Path, data: &[u8]) -> CalMap {
+    let mut map = CalMap::new();
+    // The fast path builds only the fields above; a file with odd items (not objects,
+    // wrong types) is parsed again in full and its odd items are skipped.
+    let items: Vec<RawItem> = match serde_json::from_slice::<Vec<RawItem>>(data) {
+        Ok(v) => v,
+        Err(_) => match serde_json::from_slice::<Vec<serde_json::Value>>(data) {
+            Ok(v) => v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect(),
+            Err(_) => return map,
+        },
     };
-    let strs = |v: &serde_json::Value| -> Vec<String> {
-        v.as_array()
+    let none = serde_json::Value::Null;
+    let strs = |v: &Option<serde_json::Value>| -> Vec<String> {
+        v.as_ref()
+            .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str()).filter_map(clean).collect())
             .unwrap_or_default()
     };
+    let s = |v: &Option<serde_json::Value>| v.as_ref().unwrap_or(&none).as_str().and_then(clean);
     for it in items {
-        let Some(lpath) = it.get("lpath").and_then(|v| v.as_str()) else { continue };
-        let s = |k: &str| it.get(k).and_then(|v| v.as_str()).and_then(clean);
+        let Some(lpath) = it.lpath.as_ref().and_then(|v| v.as_str()) else { continue };
         // Tags, then the device collections Calibre keeps for the book (no duplicates).
-        let mut tags = strs(&it["tags"]);
-        for c in strs(&it["device_collections"]) {
+        let mut tags = strs(&it.tags);
+        for c in strs(&it.device_collections) {
             if !tags.contains(&c) {
                 tags.push(c);
             }
         }
         // `thumbnail` is [width, height, base64 image].
-        let thumbnail = it
-            .get("thumbnail")
+        let thumb_b64 = it
+            .thumbnail
+            .as_ref()
             .and_then(|t| t.as_array())
             .and_then(|t| t.get(2))
             .and_then(|v| v.as_str())
             .filter(|b| !b.is_empty() && b.len() <= MAX_THUMB_B64)
-            .and_then(|b| {
-                use base64::Engine;
-                base64::engine::general_purpose::STANDARD.decode(b).ok()
-            });
+            .map(str::to_string);
+        let series = s(&it.series);
         let m = Meta {
-            title: s("title"),
-            sort_title: s("title_sort"),
-            authors: strs(&it["authors"]),
-            series: s("series"),
-            series_index: if s("series").is_some() { it.get("series_index").and_then(|v| v.as_f64()) } else { None },
+            title: s(&it.title),
+            sort_title: s(&it.title_sort),
+            authors: strs(&it.authors),
+            series_index: if series.is_some() { it.series_index.as_ref().and_then(|v| v.as_f64()) } else { None },
+            series,
             tags,
-            language: strs(&it["languages"]).into_iter().next(),
-            thumbnail,
+            language: strs(&it.languages).into_iter().next(),
         };
         let rel = lpath.replace('\\', "/");
         let rel = rel.trim_start_matches('/');
         if rel.split('/').any(|c| c == "..") {
             continue;
         }
-        map.insert(dir.join(rel), m);
+        map.insert(dir.join(rel), CalEntry { meta: m, thumb_b64 });
     }
     map
 }
@@ -344,6 +374,9 @@ fn is_image_name(n: &str) -> bool {
     [".jpg", ".jpeg", ".png", ".gif", ".webp"].iter().any(|e| l.ends_with(e))
 }
 
+/// Largest cover image entry read from a comic (uncompressed bytes).
+const MAX_COVER_BYTES: u64 = 24 << 20;
+
 fn read_cbz(path: &Path) -> Option<Extracted> {
     let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
     let mut names: Vec<String> = z
@@ -353,7 +386,11 @@ fn read_cbz(path: &Path) -> Option<Extracted> {
         .map(|s| s.to_string())
         .collect();
     names.sort_by_key(|n| n.to_ascii_lowercase());
-    let cover = names.first().and_then(|n| read_entry(&mut z, n));
+    // The first page only, and not one too big to decode on the device.
+    let cover = names
+        .first()
+        .filter(|n| z.by_name(n).map(|e| e.size() <= MAX_COVER_BYTES).unwrap_or(false))
+        .and_then(|n| read_entry(&mut z, n));
     let info = z.file_names().filter_map(|n| n.ok()).find(|n| n.eq_ignore_ascii_case("ComicInfo.xml")).map(|n| n.to_string());
     let meta = info
         .and_then(|n| read_entry(&mut z, &n))

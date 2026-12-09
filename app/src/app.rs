@@ -169,6 +169,7 @@ pub struct App {
     pub text: Text,
     covers: HashMap<(i64, u32, u32), Rc<GreyImage>>,
     thumbs: HashMap<(i64, bool), Option<Rc<GreyImage>>>,
+    pub(crate) idx: crate::index::State,
     pub reader: Option<reader::Reader>,
     /// Body text size of the reader, in points.
     pub font_pt: f32,
@@ -249,6 +250,7 @@ impl App {
             text,
             covers: HashMap::new(),
             thumbs: HashMap::new(),
+            idx: Default::default(),
             reader: None,
             font_pt: prefs.get_or("reader.font_pt", 11.0f32).clamp(reader::MIN_PT, reader::MAX_PT),
             search: search::State::default(),
@@ -309,6 +311,12 @@ impl App {
         std::mem::replace(&mut self.lib, lib)
     }
 
+    /// Drop the cached covers of books whose cover or metadata changed.
+    pub(crate) fn evict_covers(&mut self, ids: &[BookId]) {
+        self.covers.retain(|k, _| !ids.iter().any(|i| i.0 == k.0));
+        self.thumbs.retain(|k, _| !ids.iter().any(|i| i.0 == k.0));
+    }
+
     /// Forget cached query results (after a change to the library).
     pub fn changed(&mut self) {
         *self.cache.borrow_mut() = Cache::default();
@@ -360,6 +368,9 @@ impl App {
         let key = (b.id.0, w, h);
         if let Some(c) = self.covers.get(&key) {
             return c.clone();
+        }
+        if b.cover_thumb.is_none() {
+            self.lib.want_cover(b.id);
         }
         let img = self.thumb(b, w > 220).unwrap_or_else(|| Rc::new(crate::widgets::placeholder(&mut self.text, &b.title, w, h)));
         self.covers.insert(key, img.clone());
@@ -874,6 +885,7 @@ impl App {
         }
         // Any input restarts the auto-sleep countdown.
         self.idle_from = self.now_ms();
+        self.lib.hold_background(crate::index::HOLD);
         for ev in events {
             let ev = crate::rotate::event(self.quick.rotated, self.canvas.width, self.canvas.height, ev);
             match ev {
@@ -951,12 +963,13 @@ impl App {
             || crate::cal::wants_tick(self)
             || crate::apps::wants_tick(self)
             || crate::readx::wants_tick(self)
+            || crate::index::wants_tick(self)
     }
 
     /// Let every feature look at its background work; redraw once if any asks.
     pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
         let mut change: Option<Change> = None;
-        for f in [crate::usb::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick] {
+        for f in [crate::usb::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick] {
             if let Some(c) = f(self, p)? {
                 change = Some(match change {
                     Some(Change::Screen) | None => c,
@@ -991,7 +1004,7 @@ pub(crate) fn open_library(paths: &rosie_platform::Paths, sources: (Vec<PathBuf>
         };
         let mut lib = Library::open(cfg).map_err(|e| eprintln!("rosie: library: {e}")).ok()?;
         lib.set_sources(sources.0.clone(), sources.1.clone());
-        match lib.scan() {
+        match crate::index::scan(&mut lib) {
             Ok(r) => eprintln!("rosie: library: {} new, {} changed, {} gone, {} unchanged", r.added, r.updated, r.removed, r.unchanged),
             Err(e) => eprintln!("rosie: scan: {e}"),
         }

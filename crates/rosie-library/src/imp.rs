@@ -1,13 +1,16 @@
 //! Implementation of `Library`: SQLite storage, scanning, queries.
 
 mod cover;
+mod index;
 mod meta;
 mod more;
 mod render;
 
 use crate::*;
-use meta::Meta;
+use index::{Job, Shared, COVER, META};
+use meta::{CalEntry, CalMap};
 use rusqlite::{params, Connection, Row};
+use std::sync::Arc;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,6 +29,20 @@ pub(crate) struct Inner {
     /// Folders whose books are not available now (an ejected SD card): not listed, not
     /// opened, and not forgotten by a scan.
     hidden: Vec<PathBuf>,
+    /// The background queue, shared with the thread that works it.
+    shared: Arc<Shared>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The thread closes its database connection before the library is gone (USB drive
+        // mode exports the storage right after).
+        self.shared.stop();
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
 }
 
 const COLS: &str = "id, path, title, sort_title, authors, series, series_index, tags, language, format, \
@@ -173,7 +190,9 @@ struct Found {
     size: i64,
 }
 
-fn walk(dir: &Path, skip: &[&Path], out: &mut Vec<Found>) -> std::io::Result<()> {
+/// Lists book files below `dir`; `sidecars` gets the folders (the root and those directly
+/// below it) holding a `metadata.calibre`.
+fn walk(dir: &Path, depth: usize, skip: &[&Path], out: &mut Vec<Found>, sidecars: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let Ok(e) = e else { continue };
         let name = e.file_name();
@@ -184,7 +203,7 @@ fn walk(dir: &Path, skip: &[&Path], out: &mut Vec<Found>) -> std::io::Result<()>
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
             if !skip.iter().any(|s| path == *s) {
-                let _ = walk(&path, skip, out);
+                let _ = walk(&path, depth + 1, skip, out, sidecars);
             }
         } else if let Some(format) = Format::from_path(&path) {
             let Ok(md) = std::fs::metadata(&path) else { continue };
@@ -198,9 +217,31 @@ fn walk(dir: &Path, skip: &[&Path], out: &mut Vec<Found>) -> std::io::Result<()>
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             out.push(Found { path, format, mtime, size: md.len() as i64 });
+        } else if depth <= 1 && name == "metadata.calibre" {
+            sidecars.push(dir.to_path_buf());
         }
     }
     Ok(())
+}
+
+/// Calibre's entry for a path: the root's file first, then a sub-folder's.
+fn lookup<'a>(maps: &'a [(PathBuf, Arc<CalMap>)], path: &Path) -> Option<&'a CalEntry> {
+    maps.iter().find_map(|(_, m)| m.get(path))
+}
+
+/// Title, authors, ... before the book file is read: Calibre's, else the file name's.
+fn provisional(path: &Path, format: Format, cal: Option<&CalEntry>) -> meta::Meta {
+    let mut m = cal.map(|c| c.meta.clone()).unwrap_or_default();
+    if matches!(format, Format::Txt | Format::Cbr | Format::Djvu) {
+        m.fill_from(more::from_file_name(path));
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = m.title.take().unwrap_or(stem);
+    if m.sort_title.is_none() {
+        m.sort_title = Some(meta::derive_sort_title(&title));
+    }
+    m.title = Some(title);
+    m
 }
 
 impl Inner {
@@ -208,69 +249,32 @@ impl Inner {
         if let Some(p) = config.db_path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let conn = Connection::open(&config.db_path)?;
+        let conn = index::open_conn(&config.db_path)?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if ver < 1 {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch("PRAGMA user_version = 1;")?;
         }
-        Ok(Inner { config, conn, extra: Vec::new(), hidden: Vec::new() })
-    }
-
-    /// Merges all metadata sources for one file; returns metadata, failed flag and cover bytes.
-    fn gather(
-        &self,
-        f: &Found,
-        calibre: &HashMap<PathBuf, Meta>,
-        sole_in_dir: bool,
-    ) -> (Meta, bool, Option<Vec<u8>>) {
-        let ex = meta::read_book(&f.path, f.format);
-        let failed = ex.meta.is_none();
-        let dir = f.path.parent().unwrap_or(&self.config.books_dir);
-        let mut m = calibre.get(&f.path).cloned().unwrap_or_default();
-        let thumbnail = m.thumbnail.take();
-        if sole_in_dir {
-            if let Some(o) = std::fs::read_to_string(dir.join("metadata.opf")).ok().and_then(|x| meta::parse_opf(&x)) {
-                m.fill_from(o.meta);
-            }
+        if ver < 2 {
+            // Background indexing: what is still to be read per book (index::META, COVER),
+            // and the metadata.calibre files the last scan saw.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE IF NOT EXISTS sidecars (dir TEXT PRIMARY KEY, stamp TEXT NOT NULL);
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
         }
-        m.fill_from(ex.meta.unwrap_or_default());
-        let stem = f.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let title = m.title.take().unwrap_or(stem);
-        if m.sort_title.is_none() {
-            m.sort_title = Some(meta::derive_sort_title(&title));
-        }
-        m.title = Some(title);
-        // Covers, best first: next to the book under its name (Calibre USB plugin), the
-        // book folder's cover.jpg, Calibre's stored cover (wireless, then the metadata
-        // file's thumbnail), the one inside the book.
-        let root = self.root_of(&f.path);
-        let cover = cover::sidecar_cover(&f.path)
-            .or_else(|| if sole_in_dir { cover::dir_cover(dir) } else { None })
-            .or_else(|| cover::wireless_cover(root, &f.path))
-            .or(thumbnail)
-            .or(ex.cover);
-        (m, failed, cover)
+        Ok(Inner { config, conn, extra: Vec::new(), hidden: Vec::new(), shared: Arc::new(Shared::new()), worker: None })
     }
 
-    /// The library root (books folder or an extra root) that holds `path`.
-    fn root_of(&self, path: &Path) -> &Path {
-        self.extra
-            .iter()
-            .chain(std::iter::once(&self.config.books_dir))
-            .find(|r| path.starts_with(r))
-            .map(|r| r.as_path())
-            .unwrap_or(&self.config.books_dir)
-    }
-
-    /// Applies the sidecar's fields to an unchanged book; true when anything differed.
-    fn apply_calibre_update(&mut self, id: i64, path: &Path, calibre: &HashMap<PathBuf, Meta>) -> Result<bool> {
-        let Some(m) = calibre.get(path) else { return Ok(false) };
+    /// Applies Calibre's fields to an unchanged book; true when anything differed.
+    fn apply_calibre_update(tx: &Connection, id: i64, m: &meta::Meta) -> Result<bool> {
         let authors = (!m.authors.is_empty()).then(|| serde_json::to_string(&m.authors).unwrap_or_default());
         let tags = (!m.tags.is_empty()).then(|| serde_json::to_string(&m.tags).unwrap_or_default());
-        let n = self.conn.execute(
+        let n = tx.execute(
             "UPDATE books SET title=COALESCE(?1,title), sort_title=COALESCE(?2,sort_title), authors=COALESCE(?3,authors), \
              series=COALESCE(?4,series), series_index=CASE WHEN ?4 IS NULL THEN series_index ELSE ?5 END, tags=COALESCE(?6,tags) \
              WHERE id=?7 AND (title IS NOT COALESCE(?1,title) OR sort_title IS NOT COALESCE(?2,sort_title) \
@@ -282,6 +286,7 @@ impl Inner {
     }
 
     pub fn set_sources(&mut self, extra: Vec<PathBuf>, hidden: Vec<PathBuf>) {
+        self.shared.forget_below(&hidden);
         self.extra = extra;
         self.hidden = hidden;
     }
@@ -290,25 +295,74 @@ impl Inner {
         self.hidden.iter().any(|h| p.starts_with(h))
     }
 
+    fn ctx(&self) -> index::Ctx {
+        index::Ctx { thumbs_dir: self.config.thumbs_dir.clone(), sizes: self.config.thumbs }
+    }
+
     pub fn scan(&mut self) -> Result<ScanReport> {
+        let mut rep = self.phase1()?;
+        let ctx = self.ctx();
+        rep.failed = index::run_here(&self.shared, &mut self.conn, &ctx)?;
+        Ok(rep)
+    }
+
+    pub fn scan_background(&mut self) -> Result<ScanReport> {
+        let rep = self.phase1()?;
+        if self.worker.is_none() && self.shared.queue.lock().unwrap().progress().is_some() {
+            let (shared, db, ctx) = (self.shared.clone(), self.config.db_path.clone(), self.ctx());
+            self.worker = Some(
+                std::thread::Builder::new()
+                    .name("rosie-index".into())
+                    .spawn(move || index::run(shared, db, ctx))?,
+            );
+        }
+        self.shared.notify();
+        Ok(rep)
+    }
+
+    pub fn indexing(&self) -> Option<Indexing> {
+        self.shared.queue.lock().unwrap().progress().map(|(done, total)| Indexing { done, total })
+    }
+
+    pub fn take_updated(&mut self) -> Vec<BookId> {
+        let mut v = std::mem::take(&mut *self.shared.updated.lock().unwrap());
+        v.sort_unstable();
+        v.dedup();
+        v.into_iter().map(BookId).collect()
+    }
+
+    pub fn want_cover(&self, id: BookId) {
+        self.shared.front(id.0)
+    }
+
+    pub fn hold_background(&self, d: std::time::Duration) {
+        self.shared.hold(d)
+    }
+
+    /// Phase 1: lists the files and brings the database in line in one transaction (no
+    /// book file is opened), then queues the books with work left.
+    fn phase1(&mut self) -> Result<ScanReport> {
         let mut found = Vec::new();
+        let mut sidecars: Vec<(PathBuf, PathBuf)> = Vec::new(); // (root, dir)
         let mut skip: Vec<&Path> = self.config.exclude.iter().map(|p| p.as_path()).collect();
         skip.push(&self.config.thumbs_dir);
-        walk(&self.config.books_dir, &skip, &mut found)?;
+        let mut roots: Vec<PathBuf> = vec![self.config.books_dir.clone()];
+        let mut sc = Vec::new();
+        walk(&self.config.books_dir, 0, &skip, &mut found, &mut sc)?;
+        sidecars.extend(sc.drain(..).map(|d| (self.config.books_dir.clone(), d)));
         // Extra roots: one that cannot be read (a card being removed) keeps its books known.
         let mut unreadable: Vec<PathBuf> = Vec::new();
         for root in &self.extra {
-            if walk(root, &skip, &mut found).is_err() {
+            if walk(root, 0, &skip, &mut found, &mut sc).is_err() {
                 unreadable.push(root.clone());
+            } else {
+                roots.push(root.clone());
             }
+            sidecars.extend(sc.drain(..).map(|d| (root.clone(), d)));
         }
         let mut per_dir: HashMap<PathBuf, usize> = HashMap::new();
         for f in &found {
             *per_dir.entry(f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()).or_default() += 1;
-        }
-        let mut calibre = meta::load_calibre(&self.config.books_dir);
-        for root in &self.extra {
-            calibre.extend(meta::load_calibre(root));
         }
         let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
         {
@@ -318,77 +372,123 @@ impl Inner {
                 existing.insert(p, v);
             }
         }
+        let root_of = |p: &Path| -> PathBuf {
+            roots.iter().rev().find(|r| p.starts_with(r)).cloned().unwrap_or_else(|| self.config.books_dir.clone())
+        };
+        // metadata.calibre: parsed (or taken from the cache) only for a root where it
+        // changed since the last scan or that has new or changed books.
+        let recorded: HashMap<String, String> = {
+            let mut st = self.conn.prepare("SELECT dir, stamp FROM sidecars")?;
+            let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            v
+        };
+        let stamps: Vec<(PathBuf, PathBuf, Option<String>)> = sidecars
+            .iter()
+            .map(|(r, d)| (r.clone(), d.clone(), index::stamp(&d.join("metadata.calibre")).map(index::stamp_str)))
+            .collect();
+        let fresh = |f: &Found| !matches!(existing.get(&*f.path.to_string_lossy()), Some(&(_, mt, sz)) if mt == f.mtime && sz == f.size);
+        let mut changed_roots: Vec<PathBuf> = Vec::new();
+        for (r, d, st) in &stamps {
+            if st.is_none() || recorded.get(&*d.to_string_lossy()) != st.as_ref() {
+                changed_roots.push(r.clone());
+            }
+        }
+        for f in found.iter().filter(|f| fresh(f)) {
+            changed_roots.push(root_of(&f.path));
+        }
+        changed_roots.sort();
+        changed_roots.dedup();
+        let mut maps: HashMap<PathBuf, Vec<(PathBuf, Arc<CalMap>)>> = HashMap::new();
+        {
+            let mut cache = self.shared.calibre.lock().unwrap();
+            for r in &changed_roots {
+                // The root's own file first: it wins over a sub-folder's.
+                let mut dirs: Vec<&PathBuf> = sidecars.iter().filter(|(rr, _)| rr == r).map(|(_, d)| d).collect();
+                dirs.sort_by_key(|d| *d != r);
+                let v = dirs.into_iter().filter_map(|d| cache.get(d).map(|m| (d.clone(), m))).collect();
+                maps.insert(r.clone(), v);
+            }
+        }
         let mut rep = ScanReport::default();
         let mut seen = HashSet::new();
+        let mut queued: HashMap<i64, (usize, bool)> = HashMap::new(); // id -> (found index, sole)
         let t = now();
-        for f in &found {
+        let tx = self.conn.transaction()?;
+        for (i, f) in found.iter().enumerate() {
             let key = f.path.to_string_lossy().into_owned();
             seen.insert(key.clone());
-            let prev = existing.get(&key).copied();
-            if let Some((id, mt, sz)) = prev {
-                if mt == f.mtime && sz == f.size {
+            let root = root_of(&f.path);
+            let cal = maps.get(&root).and_then(|m| lookup(m, &f.path));
+            let sole = per_dir.get(f.path.parent().unwrap_or(Path::new(""))).copied() == Some(1);
+            let need = COVER | if cal.is_some_and(|c| c.complete()) { 0 } else { META };
+            match existing.get(&key).copied() {
+                Some((id, mt, sz)) if mt == f.mtime && sz == f.size => {
                     // The file is as before, but Calibre may have changed its metadata
                     // (SEND_BOOK_METADATA rewrites `metadata.calibre`, not the book).
-                    if self.apply_calibre_update(id, &f.path, &calibre)? {
-                        rep.updated += 1;
-                    } else {
-                        rep.unchanged += 1;
-                    }
-                    continue;
+                    let upd = match cal {
+                        Some(c) => Self::apply_calibre_update(&tx, id, &c.meta)?,
+                        None => false,
+                    };
+                    if upd { rep.updated += 1 } else { rep.unchanged += 1 }
+                    queued.insert(id, (i, sole));
                 }
-            }
-            let sole = per_dir.get(f.path.parent().unwrap_or(Path::new(""))).copied() == Some(1);
-            let (m, failed, cover_bytes) = self.gather(f, &calibre, sole);
-            if failed {
-                rep.failed += 1;
-            }
-            let authors = serde_json::to_string(&m.authors).unwrap_or_else(|_| "[]".into());
-            let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".into());
-            let id = match prev {
                 Some((id, _, _)) => {
-                    self.conn.execute(
-                        "UPDATE books SET mtime=?, size=?, title=?, sort_title=?, authors=?, series=?, \
-                         series_index=?, tags=?, language=?, format=? WHERE id=?",
-                        params![f.mtime, f.size, m.title, m.sort_title, authors, m.series, m.series_index, tags,
-                                m.language, format_str(f.format), id],
-                    )?;
+                    // Changed file: the old title and cover stay until phase 2 has read it.
+                    tx.execute("UPDATE books SET mtime=?, size=?, format=?, pending=? WHERE id=?", params![f.mtime, f.size, format_str(f.format), need, id])?;
+                    if let Some(c) = cal {
+                        Self::apply_calibre_update(&tx, id, &c.meta)?;
+                    }
                     rep.updated += 1;
-                    id
+                    queued.insert(id, (i, sole));
                 }
                 None => {
-                    self.conn.execute(
+                    let m = provisional(&f.path, f.format, cal);
+                    let authors = serde_json::to_string(&m.authors).unwrap_or_else(|_| "[]".into());
+                    let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".into());
+                    tx.execute(
                         "INSERT INTO books (path, mtime, size, title, sort_title, authors, series, series_index, \
-                         tags, language, format, added) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         tags, language, format, added, pending) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         params![key, f.mtime, f.size, m.title, m.sort_title, authors, m.series, m.series_index,
-                                tags, m.language, format_str(f.format), t],
+                                tags, m.language, format_str(f.format), t, need],
                     )?;
                     rep.added += 1;
-                    self.conn.last_insert_rowid()
+                    queued.insert(tx.last_insert_rowid(), (i, sole));
                 }
-            };
-            cover::remove_thumbs(&self.config.thumbs_dir, id);
-            let c = &self.config;
-            let thumbs = cover_bytes
-                .and_then(|b| cover::make_thumbs(&b, &c.thumbs_dir, id, c.thumbs))
-                .or_else(|| {
-                    // No usable embedded cover: render the first page.
-                    let b = render::first_page(&f.path, f.format)?;
-                    cover::make_thumbs(&b, &c.thumbs_dir, id, c.thumbs)
-                });
-            let (g, h) = match thumbs {
-                Some((g, h)) => (Some(g.to_string_lossy().into_owned()), Some(h.to_string_lossy().into_owned())),
-                None => (None, None),
-            };
-            self.conn.execute("UPDATE books SET cover_thumb=?, cover_hero=? WHERE id=?", params![g, h, id])?;
+            }
         }
+        let mut gone = Vec::new();
         for (p, (id, _, _)) in &existing {
             let path = Path::new(p);
-            if !seen.contains(p) && !self.is_hidden(path) && !unreadable.iter().any(|u| path.starts_with(u)) {
-                self.conn.execute("DELETE FROM books WHERE id=?", [id])?;
-                cover::remove_thumbs(&self.config.thumbs_dir, *id);
+            if !seen.contains(p) && !self.hidden.iter().any(|h| path.starts_with(h)) && !unreadable.iter().any(|u| path.starts_with(u)) {
+                tx.execute("DELETE FROM books WHERE id=?", [id])?;
+                gone.push(*id);
                 rep.removed += 1;
             }
         }
+        for (_, d, st) in &stamps {
+            if let Some(st) = st {
+                tx.execute("INSERT OR REPLACE INTO sidecars (dir, stamp) VALUES (?, ?)", params![d.to_string_lossy(), st])?;
+            }
+        }
+        // The books with work left, in the order they were found.
+        let mut jobs = Vec::new();
+        {
+            let mut st = tx.prepare("SELECT id, pending FROM books WHERE pending != 0")?;
+            for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+                let (id, need) = r?;
+                if let Some(&(i, sole)) = queued.get(&id) {
+                    let f = &found[i];
+                    jobs.push((i, Job { id, path: f.path.clone(), format: f.format, mtime: f.mtime, size: f.size, need, root: root_of(&f.path), sole }));
+                }
+            }
+        }
+        tx.commit()?;
+        for id in gone {
+            cover::remove_thumbs(&self.config.thumbs_dir, id);
+        }
+        let _ = self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        jobs.sort_by_key(|(i, _)| *i);
+        self.shared.refill(jobs.into_iter().map(|(_, j)| j).collect());
         Ok(rep)
     }
 

@@ -1078,13 +1078,17 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "image",
+ "libc",
  "rosie-djvu",
  "rosie-reader",
  "roxmltree",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "zip 9.9.0",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

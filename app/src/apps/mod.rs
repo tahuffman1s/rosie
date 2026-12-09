@@ -447,7 +447,7 @@ fn open_request(app: &mut App, request: &Path) {
     let find = |app: &App| app.all(rosie_library::Sort::Recent).iter().find(|b| b.path == path).map(|b| b.id);
     let mut id = find(app);
     if id.is_none() && path.is_file() {
-        let _ = app.lib.scan();
+        let _ = crate::index::scan(&mut app.lib);
         app.changed();
         id = find(app);
     }

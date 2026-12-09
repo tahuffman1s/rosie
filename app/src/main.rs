@@ -3,6 +3,7 @@ mod app;
 mod apps;
 mod cal;
 mod idle;
+mod index;
 mod keymap;
 mod prefs;
 mod quick;

@@ -75,6 +75,12 @@ dithers to the panel's 16 levels.
   reads each one's metadata (OPF in EPUB; Calibre's own `metadata.calibre` and OPF
   sidecars when the books came from Calibre) and cover, into a SQLite database
   (`rusqlite`, bundled) with thumbnails cached at the sizes the layouts use.
+  Scanning has two phases: a fast one lists the files and creates the entries (titles from
+  `metadata.calibre`, parsed once per change, else file names), then a low-priority
+  background thread reads metadata and makes covers,
+  newest requests first (`want_cover`) and paused while the user touches the device
+  (`hold_background`). The Library shows "Indexing SD card: N of M" meanwhile; finished
+  books are redrawn at most every 5 seconds, never while reading, never as a full refresh.
 - **Layouts:** a home screen with the book being read (large cover, progress, one tap
   to continue) and recently added; the library as a cover grid, a list, or grouped by
   author, series (in series order) or Calibre collection/tag; search; sort by recent,

@@ -150,6 +150,13 @@ pub struct ScanReport {
     pub failed: usize,
 }
 
+/// Background indexing progress: `done` of `total` queued books processed so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Indexing {
+    pub done: usize,
+    pub total: usize,
+}
+
 /// A group in the by-author, by-series and by-tag views.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -195,9 +202,44 @@ impl Library {
         Ok(Library { inner: imp::Inner::open(config)? })
     }
 
-    /// Incremental scan: new, changed (mtime or size) and removed files.
+    /// Incremental scan: new, changed (mtime or size) and removed files, with all their
+    /// metadata and covers read before it returns (phase 1 and phase 2 of
+    /// `scan_background`, the second one on this thread).
     pub fn scan(&mut self) -> Result<ScanReport> {
         self.inner.scan()
+    }
+
+    /// Fast incremental scan (phase 1): lists new, changed and removed files and creates
+    /// their entries at once (title, authors, ... from `metadata.calibre` when it lists the
+    /// file, else from the file name), then leaves the rest (metadata read from the book
+    /// files, cover thumbnails) to a low-priority background thread. Books keep their
+    /// entries keyed by (path, size, mtime): files seen before are not read again, and
+    /// work left unfinished (an eject, a restart) continues where it stopped.
+    /// `failed` is always 0 (files are only read in the background).
+    pub fn scan_background(&mut self) -> Result<ScanReport> {
+        self.inner.scan_background()
+    }
+
+    /// Background indexing progress, while there is work left; `None` when idle.
+    pub fn indexing(&self) -> Option<Indexing> {
+        self.inner.indexing()
+    }
+
+    /// Books the background thread changed (metadata or cover) since the last call.
+    pub fn take_updated(&mut self) -> Vec<BookId> {
+        self.inner.take_updated()
+    }
+
+    /// The UI shows this book's cover now: make it next in the background queue (no-op
+    /// when it has its cover or is not queued).
+    pub fn want_cover(&self, id: BookId) {
+        self.inner.want_cover(id)
+    }
+
+    /// Keep the background thread paused for `d` from now (call on input and while
+    /// turning pages so indexing never competes with them).
+    pub fn hold_background(&self, d: std::time::Duration) {
+        self.inner.hold_background(d)
     }
 
     /// Where else books live, and where they are unavailable now. `extra` folders (a

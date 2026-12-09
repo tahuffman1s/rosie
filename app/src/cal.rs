@@ -470,7 +470,7 @@ fn finish_session(app: &mut App, changes: Vec<(String, ReadState)>) {
 }
 
 fn rescan(app: &mut App) {
-    match app.lib.scan() {
+    match crate::index::scan(&mut app.lib) {
         Ok(r) if r.added + r.updated + r.removed > 0 => app.changed(),
         Ok(_) => {}
         Err(e) => app.cal.wl.error = Some(format!("library scan: {e}")),

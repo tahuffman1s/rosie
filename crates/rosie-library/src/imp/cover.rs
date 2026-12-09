@@ -2,6 +2,7 @@
 
 use crate::ThumbSizes;
 use image::imageops::FilterType;
+use image::GrayImage;
 use std::path::{Path, PathBuf};
 
 /// `cover.jpg` / `cover.png` in a book's directory (Calibre layout).
@@ -38,16 +39,79 @@ pub fn thumb_paths(thumbs_dir: &Path, id: i64) -> (PathBuf, PathBuf) {
     (thumbs_dir.join(format!("{id}-grid.png")), thumbs_dir.join(format!("{id}-hero.png")))
 }
 
+/// Covers with more pixels than this are not decoded (the book gets a placeholder):
+/// a 50 MP page would need 50 MB of memory on a 512 MB device.
+const MAX_PIXELS: u64 = 50_000_000;
+
+/// Decodes a cover straight to 8-bit grey. JPEG goes through zune-jpeg asking for luma
+/// only (no colour conversion), the rest through `image`; both refuse huge images
+/// before allocating.
+pub fn decode_grey(bytes: &[u8]) -> Option<GrayImage> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+        let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
+        let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
+        if d.decode_headers().is_ok() {
+            let (w, h) = d.dimensions()?;
+            if (w as u64) * (h as u64) > MAX_PIXELS {
+                return None;
+            }
+            if let Ok(px) = d.decode() {
+                if px.len() == w * h {
+                    return GrayImage::from_raw(w as u32, h as u32, px);
+                }
+            }
+        }
+    }
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok();
+    let (w, h) = reader()?.into_dimensions().ok()?;
+    if (w as u64) * (h as u64) > MAX_PIXELS {
+        return None;
+    }
+    Some(reader()?.decode().ok()?.to_luma8())
+}
+
+/// The size `image`'s `resize` picks to fit (w, h) inside (nw, nh), keeping the aspect.
+fn fit(w: u32, h: u32, nw: u32, nh: u32) -> (u32, u32) {
+    let ratio = f64::min(nw as f64 / w as f64, nh as f64 / h as f64);
+    let d = |x: u32| ((x as f64 * ratio).round() as u32).max(1);
+    (d(w), d(h))
+}
+
+/// Area-averaging when shrinking (fast at any factor), a triangle filter when growing.
+fn scale(img: &GrayImage, nw: u32, nh: u32) -> GrayImage {
+    if (nw, nh) == img.dimensions() {
+        img.clone()
+    } else if nw <= img.width() && nh <= img.height() {
+        image::imageops::thumbnail(img, nw, nh)
+    } else {
+        image::imageops::resize(img, nw, nh, FilterType::Triangle)
+    }
+}
+
+fn save_png(img: &GrayImage, path: &Path) -> Option<()> {
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    use image::ImageEncoder;
+    let f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
+    PngEncoder::new_with_quality(f, CompressionType::Fast, PngFilter::Adaptive)
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::L8)
+        .ok()
+}
+
 /// Writes both thumbnails; `None` when the cover cannot be decoded or saved.
 pub fn make_thumbs(bytes: &[u8], thumbs_dir: &Path, id: i64, sizes: ThumbSizes) -> Option<(PathBuf, PathBuf)> {
-    let grey = image::load_from_memory(bytes).ok()?.to_luma8();
-    let img = image::DynamicImage::ImageLuma8(grey);
+    let grey = decode_grey(bytes)?;
     std::fs::create_dir_all(thumbs_dir).ok()?;
     let (grid, hero) = thumb_paths(thumbs_dir, id);
-    for (p, (w, h)) in [(&grid, sizes.grid), (&hero, sizes.hero)] {
-        let t = img.resize(w.max(1), h.max(1), FilterType::CatmullRom);
-        image::DynamicImage::ImageLuma8(t.to_luma8()).save_with_format(p, image::ImageFormat::Png).ok()?;
-    }
+    let (w, h) = grey.dimensions();
+    let (hw, hh) = fit(w, h, sizes.hero.0.max(1), sizes.hero.1.max(1));
+    let (gw, gh) = fit(w, h, sizes.grid.0.max(1), sizes.grid.1.max(1));
+    let big = scale(&grey, hw, hh);
+    drop(grey);
+    save_png(&big, &hero)?;
+    // The grid one from the hero one when that is at least as big (much less to read).
+    let small = if hw >= gw && hh >= gh { scale(&big, gw, gh) } else { scale(&decode_grey(bytes)?, gw, gh) };
+    save_png(&small, &grid)?;
     Some((grid, hero))
 }
 
