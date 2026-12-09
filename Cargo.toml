@@ -13,8 +13,6 @@ rosie-platform = { path = "crates/rosie-platform" }
 rosie-ui = { path = "crates/rosie-ui" }
 rosie-library = { path = "crates/rosie-library" }
 rosie-reader = { path = "crates/rosie-reader" }
-rosie-calibre = { path = "crates/rosie-calibre" }
-rosie-update = { path = "crates/rosie-update" }
 
 [profile.release]
 opt-level = "s"

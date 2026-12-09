@@ -360,3 +360,26 @@ fn logs_and_device_info_show_the_system_facts() {
     assert!(r.app.pages >= 2);
     let _ = r.dir.path();
 }
+
+#[test]
+fn suspend_retries_ebusy_three_times() {
+    // Two refusals: the third attempt sleeps.
+    let mut r = Rig::new();
+    r.st.borrow_mut().suspend_busy = 2;
+    r.key(Key::Power);
+    assert_eq!(r.power_log(), vec!["suspend busy", "suspend busy", "suspend"]);
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    // Four refusals: gives up after three retries, and the screen comes back.
+    let mut r = Rig::new();
+    r.st.borrow_mut().suspend_busy = 4;
+    r.key(Key::Power);
+    assert_eq!(r.power_log(), vec!["suspend busy"; 4]);
+    assert_eq!(r.st.borrow().suspend_busy, 0);
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+}
+
+#[test]
+fn boot_assets_folder_is_created_at_start() {
+    let r = Rig::new();
+    assert!(r.paths().boot_assets.is_dir());
+}

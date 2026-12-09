@@ -1,9 +1,16 @@
 # Boot assets: boot logo and sleep image
 
-Rosie's Settings pages (Boot logo, Sleep image) write two pictures that the boot stage
-and Rosie itself show. This file is the format. The **boot stage (Coordinator A2, eros
-repo) owns reading it**: Rosie only writes it, and reads `sleep.png` back for the
-power key.
+Rosie's Settings pages (Boot logo, Sleep image) write two pictures: the boot logo, shown
+by eros's boot stage, and the sleep image, shown by Rosie. This file is the format.
+Rosie only writes the boot logo; **eros (Coordinator A2) owns getting it to the boot
+stage** (eros `docs/boot-logo.md`).
+
+**The boot stage does not read the FAT.** Stage 2 has no FAT driver. During start-up,
+eros's init (`eros-logo sync`, after it mounted the FAT at `/mnt/ext1`) copies
+`logo.gray` into a raw logo record in the misc partition (p4), or clears that record when
+the file is gone; stage 2 reads the record. So a logo saved in Rosie shows **from the
+second start-up after it was saved**: the next start-up copies it, the one after shows
+it. Only `logo.gray` is used; `logo.png` is for people and other tools.
 
 ## Location
 
@@ -11,27 +18,28 @@ A directory on the SD card's FAT partition, `Paths::boot_assets`:
 
 | Platform | Directory |
 |---|---|
-| eros | `/mnt/ext1/boot-assets/` (FAT partition 1, so the boot stage can read it without ext4) |
+| eros | `/mnt/ext1/boot-assets/` (the SD card's FAT partition) |
 | sim | `<root>/boot-assets/` |
 
-The directory is created on the first save. Names are lower case, 8.3-safe.
+Rosie creates the directory itself at start-up (eros's FAT tools only make 8.3 names,
+and `boot-assets` is not one). File names are lower case and 8.3-safe.
 
 ## Files
 
 | File | Used for | Written by |
 |---|---|---|
-| `logo.png`, `logo.gray` | shown by the boot stage while eros starts | Settings, Boot logo |
+| `logo.png`, `logo.gray` | boot logo: `logo.gray` is copied into the misc partition by eros's init, stage 2 shows it | Settings, Boot logo |
 | `sleep.png`, `sleep.gray` | shown while the device sleeps (power key) | Settings, Sleep image |
 
 Each picture is stored twice, with the same pixels:
 
 - **`*.png`**: 8-bit greyscale (colour type 0, bit depth 8), non-interlaced, **825 x 1200**.
 - **`*.gray`**: the same pixels raw, **990000 bytes** (825 * 1200), one byte per pixel,
-  row-major, no header, for a bootloader without a PNG decoder.
+  row-major, no header. eros's boot path uses only this one.
 
 A missing file means "use the built-in image". Settings, "Default" deletes both files of
-that kind. A reader should prefer the `.gray` file when it exists and fall back to the
-PNG, and should ignore a file of the wrong size.
+that kind (for the logo, eros's init then clears the record at the next start-up). A
+reader should prefer the `.gray` file and ignore a file of the wrong size.
 
 Files are written atomically (a `.tmp` file in the same directory, then `rename`), so a
 reader never sees a half-written file; it may see the `.gray` of a new picture and the
@@ -60,8 +68,8 @@ framebuffer[(824 - x) * stride + y] = portrait[y * 825 + x]
 
 So the top edge of the picture lies along the panel's **left** column, and the left edge
 of the picture along the panel's **bottom** row (the portrait image turned 90 degrees
-counter-clockwise onto the landscape panel). A boot stage that draws `logo.gray` straight
-into the framebuffer must do the same rotation:
+counter-clockwise onto the landscape panel). Stage 2 (`boot/stage2/logo.c` in eros) draws the
+logo record with the same rotation:
 
 ```c
 for (y = 0; y < 1200; y++)
@@ -77,7 +85,8 @@ suspending.
 
 ## Who reads what
 
-- Boot stage (A2): `logo.png` / `logo.gray` at start-up. It may read `sleep.*` too (for a
-  shutdown picture); the format is the same.
+- eros init (A2): `eros-logo sync /mnt/ext1/boot-assets/logo.gray` at every start-up
+  copies the file into the misc partition's logo record (or clears it).
+- Stage 2 (A2): reads the logo record, never the FAT.
 - Rosie: writes both; on the power key it reads `sleep.png` (or `sleep.gray`), draws it,
   and suspends. Without a sleep image it draws the current book's cover and "Sleeping".

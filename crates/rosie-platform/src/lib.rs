@@ -186,6 +186,29 @@ pub trait Power {
     }
 }
 
+/// Run `f` again while it fails with EBUSY: up to `retries` more times, `gap` apart.
+/// (eros: writing `freeze` to `/sys/power/state` is refused while a driver is busy.)
+pub fn retry_busy<T>(retries: u32, gap: Duration, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut left = retries;
+    loop {
+        match f() {
+            Err(e) if e.raw_os_error() == Some(libc_ebusy()) && left > 0 => {
+                left -= 1;
+                std::thread::sleep(gap);
+            }
+            r => return r,
+        }
+    }
+}
+
+/// How often and how far apart `suspend` retries an EBUSY.
+pub const SUSPEND_RETRIES: u32 = 3;
+pub const SUSPEND_RETRY_GAP: Duration = Duration::from_millis(300);
+
+const fn libc_ebusy() -> i32 {
+    16 // EBUSY on Linux, every architecture
+}
+
 /// Local wall-clock time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LocalTime {
@@ -367,6 +390,24 @@ mod tests {
         assert_eq!(a.intersect(&b), Rect::new(5, 5, 5, 5));
         assert!(a.intersect(&Rect::new(20, 20, 1, 1)).is_empty());
         assert_eq!(Rect::default().union(&b), b);
+    }
+
+    #[test]
+    fn retry_busy_gives_up_after_the_retries() {
+        let busy = || Err::<(), _>(io::Error::from_raw_os_error(16));
+        let mut n = 0;
+        assert!(retry_busy(3, Duration::ZERO, || { n += 1; busy() }).is_err());
+        assert_eq!(n, 4);
+        let mut n = 0;
+        let r = retry_busy(3, Duration::ZERO, || {
+            n += 1;
+            if n < 3 { Err(io::Error::from_raw_os_error(16)) } else { Ok(n) }
+        });
+        assert_eq!(r.unwrap(), 3);
+        // Other errors are not retried.
+        let mut n = 0;
+        assert!(retry_busy(3, Duration::ZERO, || { n += 1; Err::<(), _>(io::Error::other("x")) }).is_err());
+        assert_eq!(n, 1);
     }
 
     #[test]

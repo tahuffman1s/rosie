@@ -23,6 +23,8 @@ pub struct SimState {
     /// What the sim's power control was asked to do, in order ("power_off", "reboot",
     /// "reboot_to Fel", "suspend", ...).
     pub power_log: Vec<String>,
+    /// The next this many suspend attempts fail with EBUSY (as eros's driver may).
+    pub suspend_busy: u32,
     /// The sim's Wi-Fi radio and world; tests may change it between steps.
     pub wifi: SimWifiState,
     /// The screen as the panel would show it after every update so far.
@@ -125,6 +127,9 @@ pub fn headless_in(root: &Path) -> (Platform, SimHandle) {
     (platform, state)
 }
 
+/// The sim retries as eros does, without making tests wait 300 ms.
+const SUSPEND_RETRY_GAP: Duration = Duration::from_millis(1);
+
 /// 2026-12-08 09:41 UTC: the sim's clock stands still so pictures are deterministic.
 pub const SIM_UNIX: i64 = 1_796_722_860;
 
@@ -195,8 +200,17 @@ impl Power for SimPower {
         Ok(())
     }
     fn suspend(&mut self) -> io::Result<()> {
-        self.0.borrow_mut().power_log.push("suspend".into());
-        Ok(())
+        let st = self.0.clone();
+        crate::retry_busy(crate::SUSPEND_RETRIES, SUSPEND_RETRY_GAP, move || {
+            let mut s = st.borrow_mut();
+            if s.suspend_busy > 0 {
+                s.suspend_busy -= 1;
+                s.power_log.push("suspend busy".into());
+                return Err(io::Error::from_raw_os_error(16));
+            }
+            s.power_log.push("suspend".into());
+            Ok(())
+        })
     }
 }
 

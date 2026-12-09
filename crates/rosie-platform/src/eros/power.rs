@@ -144,11 +144,13 @@ impl crate::Power for ErosPower {
         } else {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         };
-        // Blocks until the device has woken again.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.state)?
-            .write_all(word.as_bytes())
+        // Blocks until the device has woken again. EBUSY: a driver refused; try again.
+        crate::retry_busy(crate::SUSPEND_RETRIES, crate::SUSPEND_RETRY_GAP, || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.state)?
+                .write_all(word.as_bytes())
+        })
     }
 }
 

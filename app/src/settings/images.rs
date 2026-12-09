@@ -28,6 +28,15 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// When the change shows, said after "Saved" / "reset". eros copies `logo.gray` into
+    /// the misc partition during start-up, so the boot stage sees it one start later.
+    pub fn when(self) -> &'static str {
+        match self {
+            Kind::Logo => " It shows from the second start-up after this one.",
+            Kind::Sleep => "",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Kind::Logo => "Boot logo",
@@ -95,7 +104,12 @@ pub struct Model {
 impl Model {
     pub fn new(p: &Platform) -> Model {
         Model {
-            paths: p.system.paths(),
+            paths: {
+                let paths = p.system.paths();
+                // eros's FAT tools only make 8.3 names: Rosie creates the folder itself.
+                let _ = std::fs::create_dir_all(&paths.boot_assets);
+                paths
+            },
             kind: Kind::Logo,
             entries: vec![],
             thumbs: HashMap::new(),
@@ -327,7 +341,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Default => {
             let kind = m.kind;
             m.note = Some(match remove(&m.paths, kind) {
-                Ok(()) => format!("{} reset to the default.", kind.title()),
+                Ok(()) => format!("{} reset to the default.{}", kind.title(), kind.when()),
                 Err(e) => format!("Could not reset: {e}"),
             });
             Ok(Change::Content)
@@ -352,7 +366,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             let c = app.update(AppMsg::Back);
             let m = &mut app.settings.img;
             m.note = Some(match r {
-                Ok(()) => format!("Saved as the {}.", kind.title().to_lowercase()),
+                Ok(()) => format!("Saved as the {}.{}", kind.title().to_lowercase(), kind.when()),
                 Err(e) => format!("Could not save: {e}"),
             });
             Ok(c)

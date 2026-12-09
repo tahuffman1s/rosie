@@ -232,10 +232,13 @@ pub fn power_key(app: &mut App, p: &mut Platform) -> io::Result<()> {
     app.screen = back;
     app.settings.img.sleep = None;
     app.redraw(p, Change::Screen)?;
-    match slept {
-        Err(e) if e.kind() != io::ErrorKind::Unsupported => Err(e),
-        _ => Ok(()),
+    // A refused sleep (still EBUSY after the retries) must not end Rosie: stay awake.
+    if let Err(e) = slept {
+        if e.kind() != io::ErrorKind::Unsupported {
+            eprintln!("rosie: suspend: {e}");
+        }
     }
+    Ok(())
 }
 
 /// Write one PNG per settings page into `out` (for `rosie --sim`).
