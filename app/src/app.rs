@@ -489,6 +489,15 @@ impl App {
                 if was_open { Change::LeaveBook } else { Change::Screen }
             }
             Msg::Back => {
+                // Back closes whatever is drawn on top first: quick settings, an app sheet.
+                if self.quick.open {
+                    self.quick.open = false;
+                    return Change::Content;
+                }
+                if self.apps.sheet.is_some() {
+                    self.apps.sheet = None;
+                    return Change::Content;
+                }
                 if crate::readx::back(self) {
                     return Change::Content;
                 }
@@ -882,7 +891,11 @@ fn open_library(paths: &rosie_platform::Paths) -> Library {
             db_path: data.join("library.db"),
             thumbs_dir: data.join("thumbs"),
             thumbs: ThumbSizes { grid: (216, 324), hero: (360, 540) },
-            exclude: vec![paths.data.clone(), paths.logos.clone(), paths.boot_assets.clone()],
+            exclude: {
+                // Installed apps and their data live next to Rosie's data folder (apps::State).
+                let base = paths.data.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.data.clone());
+                vec![paths.data.clone(), paths.logos.clone(), paths.boot_assets.clone(), base.join("apps"), base.join("app-data")]
+            },
         };
         let mut lib = Library::open(cfg).map_err(|e| eprintln!("rosie: library: {e}")).ok()?;
         match lib.scan() {
