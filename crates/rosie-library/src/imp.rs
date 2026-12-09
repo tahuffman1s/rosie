@@ -243,6 +243,27 @@ impl Inner {
         (m, failed, cover)
     }
 
+    /// Applies the sidecar's fields to an unchanged book; true when anything differed.
+    fn apply_calibre_update(&mut self, id: i64, path: &Path, calibre: &HashMap<String, Meta>) -> Result<bool> {
+        if calibre.is_empty() {
+            return Ok(false);
+        }
+        let rel = path.strip_prefix(&self.config.books_dir).unwrap_or(path);
+        let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let Some(m) = calibre.get(&rel) else { return Ok(false) };
+        let authors = (!m.authors.is_empty()).then(|| serde_json::to_string(&m.authors).unwrap_or_default());
+        let tags = (!m.tags.is_empty()).then(|| serde_json::to_string(&m.tags).unwrap_or_default());
+        let n = self.conn.execute(
+            "UPDATE books SET title=COALESCE(?1,title), sort_title=COALESCE(?2,sort_title), authors=COALESCE(?3,authors), \
+             series=COALESCE(?4,series), series_index=CASE WHEN ?4 IS NULL THEN series_index ELSE ?5 END, tags=COALESCE(?6,tags) \
+             WHERE id=?7 AND (title IS NOT COALESCE(?1,title) OR sort_title IS NOT COALESCE(?2,sort_title) \
+             OR authors IS NOT COALESCE(?3,authors) OR series IS NOT COALESCE(?4,series) \
+             OR (?4 IS NOT NULL AND series_index IS NOT ?5) OR tags IS NOT COALESCE(?6,tags))",
+            params![m.title, m.sort_title, authors, m.series, m.series_index, tags, id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn scan(&mut self) -> Result<ScanReport> {
         let mut found = Vec::new();
         let mut skip: Vec<&Path> = self.config.exclude.iter().map(|p| p.as_path()).collect();
@@ -268,9 +289,15 @@ impl Inner {
             let key = f.path.to_string_lossy().into_owned();
             seen.insert(key.clone());
             let prev = existing.get(&key).copied();
-            if let Some((_, mt, sz)) = prev {
+            if let Some((id, mt, sz)) = prev {
                 if mt == f.mtime && sz == f.size {
-                    rep.unchanged += 1;
+                    // The file is as before, but Calibre may have changed its metadata
+                    // (SEND_BOOK_METADATA rewrites `metadata.calibre`, not the book).
+                    if self.apply_calibre_update(id, &f.path, &calibre)? {
+                        rep.updated += 1;
+                    } else {
+                        rep.unchanged += 1;
+                    }
                     continue;
                 }
             }

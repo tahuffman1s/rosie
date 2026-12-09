@@ -19,6 +19,8 @@ use crate::{Config, Error};
 pub enum Event {
     /// First request after the handshake; `library` is Calibre's current library name.
     Connected { library: String },
+    /// A book is about to arrive: its title, 1-based position and the number in this batch.
+    Receiving { title: String, index: u64, total: u64 },
     BookReceived { lpath: String },
     BookDeleted { lpath: String },
     MetadataUpdated { lpath: String },
@@ -359,6 +361,12 @@ impl Session<'_> {
         }
         if wants_ok {
             conn.ok(json!({"lpath": lpath}))?;
+        }
+        {
+            let title = args.get("metadata").and_then(|m| m.get("title")).and_then(Value::as_str).unwrap_or(&lpath).to_owned();
+            let n = |k: &str| args.get(k).and_then(Value::as_u64);
+            let (index, total) = (n("thisBook").map_or(1, |i| i + 1), n("totalBooks").unwrap_or(1));
+            self.emit(Event::Receiving { title, index, total });
         }
         let Some(Value::Object(mut meta)) = args.get("metadata").cloned() else { unreachable!() };
         meta.insert("lpath".into(), lpath.clone().into());

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch pinned Inter, Literata, Bitter, Noto Serif and Atkinson Hyperlegible static TTFs plus licenses into this directory.
+# Fetch pinned Inter, Literata, Bitter, Noto Serif, Atkinson Hyperlegible and JetBrains Mono NL static TTFs plus licenses into this directory.
 set -euo pipefail
 
 INTER_VER="4.1"
@@ -9,6 +9,10 @@ INTER_SHA256="9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
 LITERATA_VER="3.103"
 LITERATA_URL="https://github.com/googlefonts/literata/releases/download/${LITERATA_VER}/${LITERATA_VER}.zip"
 LITERATA_SHA256="f7fb973cafb26cf785cbebaeaf51c18f87c15a3bcf4d82a7d4857564db5b056d"
+
+JBMONO_VER="2.304"
+JBMONO_URL="https://github.com/JetBrains/JetBrainsMono/releases/download/v${JBMONO_VER}/JetBrainsMono-${JBMONO_VER}.zip"
+JBMONO_SHA256="6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf"
 
 # Single files from pinned upstream commits (raw.githubusercontent.com).
 GF="https://raw.githubusercontent.com/google/fonts"
@@ -55,6 +59,13 @@ for w in Regular Italic SemiBold Bold; do
   extract literata "fonts/ttf/Literata-$w.ttf" "Literata-$w.ttf"
 done
 extract literata "OFL.txt" "LICENSE-Literata.txt"
+
+# Monospace for terminals and code: the NL cut has no programming ligatures.
+fetch "$JBMONO_URL" "$JBMONO_SHA256" jbmono
+for w in Regular Bold; do
+  extract jbmono "fonts/ttf/JetBrainsMonoNL-$w.ttf" "JetBrainsMonoNL-$w.ttf"
+done
+extract jbmono "OFL.txt" "LICENSE-JetBrainsMono.txt"
 
 # fetch_file <url> <sha256> <output file>
 fetch_file() {

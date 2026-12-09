@@ -214,6 +214,10 @@ fn start(app: &mut App, b: Busy) {
 /// Switch the radio (Settings, quick settings, airplane mode). On: start a scan as
 /// soon as it is up. Errors (the eros script's message) are shown on the Wi-Fi page.
 pub fn set_enabled(app: &mut App, p: &mut Platform, on: bool) {
+    if on && app.quick.airplane {
+        app.settings.wifi.err = Some("Airplane mode is on: turn it off to use Wi-Fi".into());
+        return;
+    }
     let r = p.wifi.as_mut().map(|w| w.set_enabled(on));
     reload(app, p);
     app.settings.wifi.busy = None;
@@ -445,6 +449,8 @@ pub fn view(app: &mut App) -> E {
         for (i, n) in nets.iter().enumerate() {
             col = col.push(net_row(m, n, i + 1 == nets.len()));
         }
+    } else if app.quick.airplane {
+        col = col.push(note("Airplane mode is on. Turn it off in the quick settings to use Wi-Fi.", BODY.color(INK_2)));
     }
     app.pages = pages;
     app.page = app.page.min(pages - 1);

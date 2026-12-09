@@ -107,42 +107,70 @@ pub fn root_view(app: &mut App) -> E {
         n => format!("{n} pages"),
     };
     let open = |p: Page| set(Msg::Open(p));
-    let mut rows = vec![
-        header("Settings").el(),
-        section("Light"),
-        nav_row("Frontlight", Some(light), open(Page::Frontlight), true),
-        section("Connections"),
-        nav_row("Wi-Fi", Some(m.wifi.summary()), open(Page::Wifi), true),
-        section("Display"),
-        list_row("Full refresh every")
-            .trailing(Trailing::Text(refresh))
-            .on_tap(AppMsg::CycleFull)
-            .el(),
-        nav_row(
-            "Boot logo",
-            Some(custom(m.img.has(Kind::Logo))),
-            open(Page::Images(Kind::Logo)),
-            false,
-        ),
-        nav_row(
-            "Sleep image",
-            Some(custom(m.img.has(Kind::Sleep))),
-            open(Page::Images(Kind::Sleep)),
-            true,
-        ),
-        section("Device"),
-        nav_row("Device info", None, open(Page::DeviceInfo), false),
-        nav_row("Developer", None, open(Page::Developer), true),
+    // Feature rows: drop the module's own section title where it is merged into a group here.
+    let tail = |v: Vec<E>| -> Vec<E> { v.into_iter().skip(1).collect() };
+    let mut reading = vec![section("Reading")];
+    reading.extend(crate::typo::settings_rows(app));
+    reading.extend(tail(crate::readx::settings_rows(app)));
+    let mut conn = vec![section("Connections"), nav_row("Wi-Fi", Some(m.wifi.summary()), open(Page::Wifi), false)];
+    conn.extend(crate::quick::settings_rows(app));
+    conn.extend(tail(crate::cal::settings_rows(app)));
+    // Groups are never split across pages.
+    let groups: Vec<Vec<E>> = vec![
+        reading,
+        vec![section("Light"), nav_row("Frontlight", Some(light), open(Page::Frontlight), true)],
+        conn,
+        crate::timeset::settings_rows(app),
+        vec![
+            section("Display"),
+            list_row("Full refresh every").trailing(Trailing::Text(refresh)).on_tap(AppMsg::CycleFull).el(),
+            nav_row("Boot logo", Some(custom(m.img.has(Kind::Logo))), open(Page::Images(Kind::Logo)), false),
+            nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), true),
+        ],
+        crate::apps::settings_rows(app),
+        vec![
+            section("Device"),
+            nav_row("Device info", None, open(Page::DeviceInfo), false),
+            nav_row("Developer", None, open(Page::Developer), true),
+        ],
     ];
-    // Feature sections (each module adds its own rows).
-    rows.extend(crate::typo::settings_rows(app));
-    rows.extend(crate::quick::settings_rows(app));
-    rows.extend(crate::timeset::settings_rows(app));
-    rows.extend(crate::cal::settings_rows(app));
-    rows.extend(crate::apps::settings_rows(app));
-    rows.extend(crate::readx::settings_rows(app));
-    let body = column(rows);
+    let pages_of = pack(groups.iter().map(Vec::len).collect(), ROOT_ROWS_PER_PAGE);
+    let n_pages = pages_of.iter().max().map_or(1, |p| p + 1);
+    app.pages = n_pages;
+    app.page = app.page.min(n_pages - 1);
+    let mut rows = vec![header("Settings").el()];
+    for (g, pg) in groups.into_iter().zip(pages_of) {
+        if pg == app.page {
+            rows.extend(g);
+        }
+    }
+    let mut body = column(vec![]).flex(1, column(rows).el());
+    if n_pages > 1 {
+        body = body.push(crate::screens::pager_row(app, n_pages));
+    }
     crate::screens::frame(app, body.el(), Some(crate::app::Tab::Settings), false)
+}
+
+/// Rows (and section titles) that fit one page of the Settings tab.
+const ROOT_ROWS_PER_PAGE: usize = 11;
+
+/// The page of each group (sizes in rows), filling pages in order, never splitting a group.
+fn pack(sizes: Vec<usize>, per_page: usize) -> Vec<usize> {
+    let (mut page, mut used) = (0, 0);
+    sizes
+        .into_iter()
+        .map(|n| {
+            if n == 0 {
+                return page;
+            }
+            if used > 0 && used + n > per_page {
+                page += 1;
+                used = 0;
+            }
+            used += n;
+            page
+        })
+        .collect()
 }
 
 fn custom(has: bool) -> String {

@@ -21,11 +21,12 @@ pub fn gap(px: u32) -> E {
 
 /// The status bar with clock, Wi-Fi and battery.
 pub fn status(app: &App) -> E {
-    let mut sb = status_bar(app.time()).wifi(app.wifi_on);
+    let mut sb = status_bar(app.time()).wifi(app.wifi_on).airplane(app.quick.airplane);
     if let Some(b) = app.battery() {
         sb = sb.battery(b.percent, b.charging);
     }
-    sb.el()
+    // A tap on the bar opens the quick settings.
+    tappable(sb.el(), Msg::Quick(crate::quick::Msg::Toggle)).el()
 }
 
 /// The pager row (previous, "Page 2 of 7", next) at the foot of a paged view.

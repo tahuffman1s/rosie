@@ -101,7 +101,24 @@ impl Rig {
         }
         panic!("no control sends {want:?}");
     }
+    /// The Settings tab is paged: turn to the page that has `want` (if any does).
+    fn page_to(&mut self, want: &Msg) {
+        if self.app.screen != Screen::Root(Tab::Settings) {
+            return;
+        }
+        let has = |app: &App| (0..1200).step_by(3).any(|y| (0..825).step_by(3).any(|x| app.hit(x, y).is_some_and(|(m, _)| &m == want)));
+        for pg in 0..self.app.pages.max(1) {
+            if has(&self.app) {
+                return;
+            }
+            self.app.page = pg + 1;
+            self.app.redraw(&mut self.p, Change::Content).unwrap();
+        }
+        self.app.page = 0;
+        self.app.redraw(&mut self.p, Change::Content).unwrap();
+    }
     fn tap_msg(&mut self, want: &Msg) {
+        self.page_to(want);
         let r = self.find(want);
         self.tap(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
     }

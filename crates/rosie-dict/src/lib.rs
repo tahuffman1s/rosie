@@ -294,7 +294,7 @@ fn render(data: &[u8], same: Option<&str>) -> String {
         let s = match t {
             b'm' | b'l' | b'q' => s.into_owned(),
             b't' | b'y' => format!("[{}]", s.trim()),
-            b'g' | b'x' | b'h' | b'k' | b'w' | b'W' if t != b'W' => strip_markup(&s),
+            b'g' | b'x' | b'h' | b'k' | b'w' => strip_markup(&s),
             _ => continue,
         };
         let s = s.trim();
@@ -308,9 +308,10 @@ fn render(data: &[u8], same: Option<&str>) -> String {
     out
 }
 
-/// One field of type `t` at the start of `d`: its bytes and how many bytes it took.
+/// One field of type `t` at the start of `d`: its bytes and how many bytes it took. With
+/// `sametypesequence` the last field has neither size nor terminator (`last`).
 fn field(t: u8, d: &[u8], last: bool) -> (&[u8], usize) {
-    if last && same_seq_last(t) {
+    if last {
         return (d, d.len());
     }
     if t.is_ascii_uppercase() {
@@ -324,11 +325,6 @@ fn field(t: u8, d: &[u8], last: bool) -> (&[u8], usize) {
         let z = d.iter().position(|&c| c == 0).unwrap_or(d.len());
         (&d[..z], (z + 1).min(d.len()))
     }
-}
-
-/// With `sametypesequence` the last field has neither size nor terminator.
-fn same_seq_last(_t: u8) -> bool {
-    true
 }
 
 /// Removes tags, turns block breaks into newlines and decodes basic entities.
@@ -421,7 +417,7 @@ pub fn find(dir: &Path) -> Vec<PathBuf> {
 pub fn candidates(word: &str) -> Vec<String> {
     let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
     let mut out: Vec<String> = Vec::new();
-    let mut add = |s: String, out: &mut Vec<String>| {
+    let add = |s: String, out: &mut Vec<String>| {
         if !s.is_empty() && !out.contains(&s) {
             out.push(s);
         }

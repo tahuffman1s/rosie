@@ -17,7 +17,7 @@ fn cover_h(w: u32) -> u32 {
     w * 3 / 2
 }
 
-const VIEW_NAMES: [&str; 4] = ["Grid", "List", "Authors", "Series"];
+const VIEW_NAMES: [&str; 5] = ["Grid", "List", "Authors", "Series", "Sets"];
 const FILTERS: [(&str, Filter); 4] = [("All", Filter::All), ("New", Filter::Unread), ("Reading", Filter::Reading), ("Finished", Filter::Finished)];
 const SORTS: [(&str, &str, Sort); 4] =
     [("Recent", "Recent", Sort::Recent), ("Title", "Title", Sort::Title), ("Author", "Author", Sort::Author), ("Date added", "Added", Sort::Added)];
@@ -155,9 +155,45 @@ fn series_rows(app: &mut App, list: &[Group]) -> E {
     col.el()
 }
 
+/// Calibre collections (and tags) with a fan of covers; a collection holds the books in
+/// `collection_books` order.
+fn collection_rows(app: &mut App, list: &[Group]) -> E {
+    let mut col = column(vec![]);
+    for (k, Group { name, count: n }) in list.iter().enumerate() {
+        let firsts: Vec<Book> = collection_books(app, name).into_iter().take(3).collect();
+        let imgs: Vec<rosie_ui::widget::Image> = firsts.iter().map(|b| image(app.cover(b, 56, 84))).collect();
+        let mut r = list_row(name)
+            .title_style(BOOK_TITLE)
+            .subtitle(format!("{n} {}", if *n == 1 { "book" } else { "books" }))
+            .leading(fan(imgs, 56, 84, 20).el())
+            .trailing(Trailing::Chevron)
+            .on_tap(Msg::OpenCollection(name.clone()));
+        if k + 1 == list.len() {
+            r = r.no_divider();
+        }
+        col = col.push(r.el());
+    }
+    col.el()
+}
+
+/// The books of a collection: books of one series stay together in series order, the
+/// rest by sort title (a series sorts under its name).
+pub fn collection_books(app: &App, name: &str) -> Vec<Book> {
+    let mut v = app.lib.by_tag(name).unwrap_or_default();
+    v.sort_by(|a, b| collection_key(a).cmp(&collection_key(b)));
+    v
+}
+
+fn collection_key(b: &Book) -> (String, i64, String) {
+    match &b.series {
+        Some(s) => (s.name.to_lowercase(), (s.index.unwrap_or(0.0) * 1000.0).round() as i64, b.sort_title.to_lowercase()),
+        None => (b.sort_title.to_lowercase(), 0, String::new()),
+    }
+}
+
 pub fn view(app: &mut App) -> E {
     let hdr = header("Library").action(Icon::Sort, Msg::OpenSort).action(Icon::Search, Msg::OpenSearch).el();
-    let seg = segmented(VIEW_NAMES.iter().map(|s| s.to_string()).collect(), app.view as usize, |i| Msg::SetView(View::ALL[i.min(3)]));
+    let seg = segmented(VIEW_NAMES.iter().map(|s| s.to_string()).collect(), app.view as usize, |i| Msg::SetView(View::ALL[i.min(View::ALL.len() - 1)]));
 
     let mut filters: Vec<E> = FILTERS.iter().map(|(n, f)| chip(*n, app.filter == *f, Msg::SetFilter(*f)).el()).collect();
     let _ = &mut filters;
@@ -194,6 +230,16 @@ pub fn view(app: &mut App) -> E {
             let (range, pages) = page_range(all.len(), GROUP_PER_PAGE, app.page);
             (series_rows(app, &all[range]), pages)
         }
+        View::Collections => {
+            let all = app.lib.tags().unwrap_or_default();
+            let (range, pages) = page_range(all.len(), GROUP_PER_PAGE, app.page);
+            let c = if all.is_empty() {
+                center(label("No collections yet. Calibre tags and collections appear here.", BODY.color(INK_2)).lines(3).center().el()).el()
+            } else {
+                collection_rows(app, &all[range])
+            };
+            (c, pages)
+        }
     };
     app.pages = pages;
     app.page = app.page.min(pages - 1);
@@ -218,6 +264,16 @@ pub fn series_view(app: &mut App, name: &str) -> E {
     app.pages = pages;
     app.page = app.page.min(pages - 1);
     let list = book_list(app, &books[range], true);
+    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(pager_row(app, pages)).push(gap(L as u32));
+    frame(app, body.el(), None, false)
+}
+
+pub fn collection_view(app: &mut App, name: &str) -> E {
+    let books = collection_books(app, name);
+    let (range, pages) = page_range(books.len(), 6, app.page);
+    app.pages = pages;
+    app.page = app.page.min(pages - 1);
+    let list = book_list(app, &books[range], false);
     let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(pager_row(app, pages)).push(gap(L as u32));
     frame(app, body.el(), None, false)
 }

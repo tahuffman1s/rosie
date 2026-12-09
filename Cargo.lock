@@ -925,11 +925,17 @@ version = "0.1.0"
 dependencies = [
  "image",
  "png 0.18.1",
+ "rosie-app",
+ "rosie-calibre",
+ "rosie-dict",
  "rosie-library",
  "rosie-platform",
  "rosie-reader",
  "rosie-ui",
+ "rosie-update",
  "tempfile",
+ "toml",
+ "ureq",
  "zip 9.9.0",
 ]
 
@@ -958,6 +964,15 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "rosie-dict"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "tempfile",
 ]
 
 [[package]]

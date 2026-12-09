@@ -17,7 +17,9 @@ const TOC_PER_PAGE: usize = 9;
 pub struct Reader {
     pub id: BookId,
     pub title: String,
-    doc: Option<Document>,
+    pub(crate) doc: Option<Document>,
+    pub path: std::path::PathBuf,
+    pub view: rosie_reader::View,
     reflow: Reflow,
     pub page: usize,
     pub pages: usize,
@@ -27,13 +29,13 @@ pub struct Reader {
     img: Option<Rc<GreyImage>>,
     /// The page after the current one, rendered ahead.
     next: Option<(usize, Rc<GreyImage>)>,
-    toc: Vec<TocEntry>,
+    pub(crate) toc: Vec<TocEntry>,
     /// The page changed since opening: only then is the place saved on leaving.
     moved: bool,
 }
 
-fn render_page(doc: &Document, page: usize, w: u32, h: u32) -> Result<Rc<GreyImage>, String> {
-    let g = doc.render(page, w, h).map_err(|e| e.to_string())?;
+fn render_page(doc: &Document, page: usize, w: u32, h: u32, view: &rosie_reader::View) -> Result<Rc<GreyImage>, String> {
+    let g = if doc.is_fixed_layout() && *view != rosie_reader::View::default() { doc.render_view(page, w, h, view) } else { doc.render(page, w, h) }.map_err(|e| e.to_string())?;
     Ok(Rc::new(GreyImage { width: g.width, height: g.height, pixels: g.pixels }))
 }
 
@@ -49,7 +51,7 @@ impl Reader {
         }
         self.img = None;
         if let Some(doc) = &self.doc {
-            match render_page(doc, self.page, w, h) {
+            match render_page(doc, self.page, w, h, &self.view) {
                 Ok(i) => self.img = Some(i),
                 Err(e) => self.error = Some(e),
             }
@@ -58,6 +60,17 @@ impl Reader {
 }
 
 impl Reader {
+    pub fn doc(&self) -> Option<&Document> {
+        self.doc.as_ref()
+    }
+    /// Title of the chapter that holds `page`.
+    pub fn chapter(&self, page: usize) -> String {
+        self.toc.iter().rev().find(|e| e.page.is_some_and(|p| p <= page)).map(|e| e.title.clone()).unwrap_or_default()
+    }
+    /// The first page after the chapter that holds `page`.
+    pub fn chapter_end(&self, page: usize) -> usize {
+        self.toc.iter().filter_map(|e| e.page).filter(|p| *p > page).min().unwrap_or(self.pages)
+    }
     /// The location of the start of the current page, as saved in the library.
     #[cfg(test)]
     pub fn location_text(&self) -> String {
@@ -73,6 +86,8 @@ pub fn open(app: &mut App, id: BookId) {
         id,
         title: String::new(),
         doc: None,
+        path: std::path::PathBuf::new(),
+        view: rosie_reader::View::default(),
         reflow,
         page: 0,
         pages: 1,
@@ -87,7 +102,11 @@ pub fn open(app: &mut App, id: BookId) {
         None => r.error = Some("This book is no longer in the library.".to_string()),
         Some(b) => {
             r.title = b.title.clone();
-            match Document::open(&b.path, &r.reflow) {
+            r.path = b.path.clone();
+            let opts = crate::readx::open_book(app, id, &b.path, &b.title, &b.authors.join(", "));
+            r.view = opts.view;
+            let opened = if opts.pdf_reflow { Document::open_pdf_reflowed(&b.path, &r.reflow).or_else(|_| Document::open(&b.path, &r.reflow)) } else { Document::open(&b.path, &r.reflow) };
+            match opened {
                 Err(e) => r.error = Some(format!("This book could not be opened ({e}).")),
                 Ok(doc) => {
                     r.pages = doc.page_count().max(1);
@@ -108,6 +127,7 @@ pub fn close(app: &mut App) {
     if app.reader.as_ref().is_some_and(|r| r.moved) {
         save(app);
     }
+    crate::readx::close_book(app);
     app.reader = None;
 }
 
@@ -138,11 +158,16 @@ fn go(app: &mut App, page: usize) -> Change {
     r.moved = true;
     r.load(w, h);
     save(app);
+    crate::readx::on_page_turn(app);
     Change::Book
 }
 
 /// Page turn: `d` pages forward (negative: back).
 pub fn turn(app: &mut App, d: i32) -> Change {
+    let Some(r) = &app.reader else { return Change::Content };
+    if let Some(c) = crate::readx::advance_view(app, d) {
+        return c;
+    }
     let Some(r) = &app.reader else { return Change::Content };
     let target = (r.page as i64 + d as i64).clamp(0, r.pages as i64 - 1) as usize;
     go(app, target)
@@ -154,6 +179,19 @@ pub fn goto(app: &mut App, page: usize) -> Change {
         // Same page: still a new screen (Contents closed).
         Change::Content => Change::Screen,
         c => c,
+    }
+}
+
+/// Next (`d` > 0) or previous chapter by the table of contents; a book without one turns the page.
+pub fn chapter(app: &mut App, d: i32) -> Change {
+    let Some(r) = &app.reader else { return Change::Content };
+    let here = r.page;
+    let starts = r.toc.iter().filter_map(|e| e.page);
+    let target = if d > 0 { starts.filter(|&p| p > here).min() } else { starts.filter(|&p| p < here).max() };
+    match target {
+        Some(t) => go(app, t),
+        None if r.toc.is_empty() => turn(app, d.signum()),
+        None => Change::Content,
     }
 }
 
@@ -211,7 +249,7 @@ pub fn prefetch(app: &mut App) {
         return;
     }
     if let Some(doc) = &r.doc {
-        if let Ok(img) = render_page(doc, want, w, h) {
+        if let Ok(img) = render_page(doc, want, w, h, &r.view) {
             r.next = Some((want, img));
         }
     }
@@ -219,11 +257,14 @@ pub fn prefetch(app: &mut App) {
 
 // ---------------------------------------------------------------- page widget
 
-/// The page, with the tap zones: left third back, right two thirds forward, a band at
-/// the top and the centre open the menu. With the menu open any tap on the page closes it.
+/// The page, with the tap zones (`readx::zones`), links and long press. With the menu or a
+/// card open any tap on the page closes it.
 struct PageView {
     img: Option<Rc<GreyImage>>,
-    menu: bool,
+    marks: crate::readx::PageMarks,
+    modal: bool,
+    zones: crate::readx::zones::Zones,
+    links: Vec<(Rect, usize)>,
     r: Rect,
 }
 
@@ -239,56 +280,61 @@ impl Widget<Msg> for PageView {
         if let Some(img) = &self.img {
             c.draw_image(img, self.r);
         }
+        self.marks.draw(c);
     }
     fn rect(&self) -> Rect {
         self.r
     }
     fn tap(&self, x: i32, y: i32) -> Option<(Msg, Rect)> {
+        use crate::readx::{zones::Action, Msg as RMsg};
         let r = self.r;
         if !r.contains(x, y) {
             return None;
         }
-        let (fx, fy) = ((x - r.x) as f32 / r.w as f32, (y - r.y) as f32 / r.h as f32);
-        let msg = if self.menu || (y - r.y) < 130 || ((1.0 / 3.0..2.0 / 3.0).contains(&fx) && (0.35..0.65).contains(&fy)) {
-            Msg::ReaderMenu
-        } else if fx < 1.0 / 3.0 {
-            Msg::ReaderTurn(-1)
-        } else {
-            Msg::ReaderTurn(1)
+        let none = Rect::new(x, y, 0, 0);
+        if self.modal {
+            return Some((Msg::Readx(RMsg::PageTap(x, y)), none));
+        }
+        if let Some((_, i)) = self.links.iter().find(|(lr, _)| lr.contains(x, y)) {
+            return Some((Msg::Readx(RMsg::Link(*i)), none));
+        }
+        let msg = match self.zones.action_at(r.w, r.h, x - r.x, y - r.y) {
+            Action::Next => Msg::ReaderTurn(1),
+            Action::Prev => Msg::ReaderTurn(-1),
+            Action::Menu => Msg::ReaderMenu,
+            Action::Bookmark => Msg::Readx(RMsg::ZoneBookmark),
+            Action::None => return Some((Msg::Swallow, none)),
         };
-        Some((msg, Rect::new(x, y, 0, 0)))
+        Some((msg, none))
+    }
+    fn long_press(&self, x: i32, y: i32) -> Option<Msg> {
+        self.r.contains(x, y).then(|| Msg::Readx(crate::readx::Msg::PageHold(x, y)))
     }
 }
 
 pub fn view(app: &mut App) -> E {
-    let Some(r) = &app.reader else {
+    if app.reader.is_none() {
         return frame(app, column(vec![header("Book").back(Msg::Back).el()]).el(), None, false);
-    };
-    if let Some(e) = &r.error {
-        let msg = column(vec![label(e, BODY).center().lines(5).el(), gap(L as u32), secondary("Back", Msg::Back).el()]).cross(Cross::Center);
-        let body = column(vec![header(&r.title).back(Msg::Back).el()]).flex(1, center(padding((0, XXL, 0, XXL), msg.el()).el()).el());
+    }
+    if let Some(e) = app.reader.as_ref().and_then(|r| r.error.clone()) {
+        let title = app.reader.as_ref().map(|r| r.title.clone()).unwrap_or_default();
+        let msg = column(vec![label(&e, BODY).center().lines(5).el(), gap(L as u32), secondary("Back", Msg::Back).el()]).cross(Cross::Center);
+        let body = column(vec![header(&title).back(Msg::Back).el()]).flex(1, center(padding((0, XXL, 0, XXL), msg.el()).el()).el());
         return frame(app, body.el(), None, false);
     }
-    let page = PageView { img: r.img.clone(), menu: r.menu, r: Rect::new(0, 0, 0, 0) }.el();
+    let marks = crate::readx::page_marks(app);
+    let links = crate::readx::page_links(app).iter().enumerate().map(|(i, l)| (Rect::new(l.rect.0, l.rect.1, l.rect.2, l.rect.3), i)).collect();
+    let cards = crate::readx::overlay_cards(app);
+    let r = app.reader.as_ref().expect("reader");
+    let page = PageView { img: r.img.clone(), marks, modal: r.menu || cards.is_some(), zones: app.readx.zones.clone(), links, r: Rect::new(0, 0, 0, 0) }.el();
+    if let Some(c) = cards {
+        return overlay(vec![page, c]).el();
+    }
     if !r.menu {
         return page;
     }
     let top = panel(column(vec![status(app), header(&r.title).back(Msg::Back).el()]).el(), Msg::Swallow).bottom_edge();
-    let frac = (r.page + 1) as f32 / r.pages as f32;
-    let info = row(vec![label(format!("Page {} of {}", r.page + 1, r.pages), LABEL).el()])
-        .spacer()
-        .push(label(percent(frac), LABEL.color(INK_2)).el());
-    let controls = row(vec![secondary("Contents", Msg::OpenToc).el()])
-        .spacer()
-        .push(label("Text size", BODY.color(INK_2)).el())
-        .push(icon_button(Icon::Minus, Msg::TextSize(-1)).enabled(app.font_pt > MIN_PT).el())
-        .push(sized(Some(64), None, label(format!("{} pt", app.font_pt), LABEL).center().el()).el())
-        .push(icon_button(Icon::Plus, Msg::TextSize(1)).enabled(app.font_pt < MAX_PT).el())
-        .gap(S)
-        .cross(Cross::Center);
-    let bottom_body = column(vec![info.el(), gap(S as u32), progress(frac).el(), gap(L as u32), controls.el()]).padding((L, MARGIN, XL, MARGIN));
-    let bottom = panel(bottom_body.el(), Msg::Swallow);
-    let bars = column(vec![top.el()]).spacer().push(bottom.el());
+    let bars = column(vec![top.el()]).spacer().push(crate::readx::menu_panel(app));
     overlay(vec![page, bars.el()]).el()
 }
 
@@ -324,4 +370,23 @@ pub fn contents_view(app: &mut App) -> E {
     let content = if toc.is_empty() { center(label("This book has no table of contents.", BODY.color(INK_2)).el()).el() } else { list.el() };
     let body = column(vec![header("Contents").back(Msg::Back).el(), gap(S as u32)]).flex(1, content).push(pager_row(app, pages)).push(gap(L as u32));
     frame(app, body.el(), None, false)
+}
+
+/// Draws the current page again (after a change of view).
+pub fn rerender(app: &mut App) -> Change {
+    let (w, h) = app.size();
+    if let Some(r) = &mut app.reader {
+        r.next = None;
+        r.img = None;
+        r.load(w, h);
+    }
+    Change::Book
+}
+
+/// Opens the book again (PDF text reflow switched).
+pub fn reopen(app: &mut App) {
+    let Some(r) = &app.reader else { return };
+    let id = r.id;
+    close(app);
+    open(app, id);
 }

@@ -45,6 +45,8 @@ fn main() {
         fs::write(&marker, VERSION).unwrap();
     }
 
+    patch_hyphenation(&src);
+
     let cc = cc::Build::new().get_compiler();
     let cxx = cc::Build::new().cpp(true).get_compiler();
     let ar = cc::Build::new().get_archiver();
@@ -135,6 +137,36 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=stdc++");
     println!("cargo:rustc-link-lib=m");
+}
+
+/// MuPDF has no `hyphens: auto`; it only honours soft hyphens in the text. This patch makes
+/// html-parse.c ask the shim (rr_hyphenate_word, csrc/shim.c) for soft hyphens in each long
+/// word while `rr_hyph_on` is set. Idempotent; fails the build if MuPDF's code changed.
+fn patch_hyphenation(src: &Path) {
+    let file = src.join("source/html/html-parse.c");
+    let text = fs::read_to_string(&file).unwrap();
+    if text.contains("rr_hyph_on") {
+        // An earlier version of this patch declared a plain int.
+        if text.contains("extern int rr_hyph_on;") {
+            fs::write(&file, text.replace("extern int rr_hyph_on;", "extern __thread int rr_hyph_on;")).unwrap();
+        }
+        return;
+    }
+    let a = "\t\t\tconst char *prev, *mark = text;\n";
+    let b = "\t\t\tif (mark != text)\n\t\t\t\tadd_flow_word(ctx, pool, flow, box, mark, text, lang);\n";
+    assert!(text.matches(a).count() == 1 && text.matches(b).count() == 1, "MuPDF html-parse.c changed: update patch_hyphenation");
+    let a2 = format!(
+        "{a}\t\t\tconst char *rr_end = NULL;\n\t\t\tchar rr_buf[1024];\n\
+         \t\t\tif (rr_hyph_on && (lang == 0 || lang == fz_text_language_from_string(\"en\")))\n\
+         \t\t\t{{\n\t\t\t\tconst char *e = text;\n\t\t\t\twhile (*e && !iswhite(*e)) e++;\n\
+         \t\t\t\tif (e - text < 250 && rr_hyphenate_word(text, (size_t)(e - text), rr_buf, sizeof rr_buf))\n\
+         \t\t\t\t{{\n\t\t\t\t\trr_end = e;\n\t\t\t\t\ttext = mark = rr_buf;\n\t\t\t\t}}\n\t\t\t}}\n"
+    );
+    let b2 = format!("{b}\t\t\tif (rr_end)\n\t\t\t\ttext = rr_end;\n");
+    let mut t = text.replacen(a, &a2, 1).replacen(b, &b2, 1);
+    let marker = "static void generate_text(";
+    t = t.replacen(marker, &format!("extern __thread int rr_hyph_on;\nextern int rr_hyphenate_word(const char *, size_t, char *, size_t);\n\n{marker}"), 1);
+    fs::write(&file, t).unwrap();
 }
 
 fn ranlib_cmd(ar: &str) -> String {

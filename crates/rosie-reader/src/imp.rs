@@ -26,9 +26,8 @@ extern "C" {
         h: c_uint,
         dpi: c_uint,
         font_pt: c_float,
-        margin_pt: c_float,
-        line_spacing: c_float,
-        font_path: *const c_char,
+        user_css: *const c_char,
+        hyphenate: c_int,
     ) -> c_int;
     fn rr_page_count(d: *mut RrDoc) -> c_int;
     fn rr_render(d: *mut RrDoc, page: c_int, w: c_uint, h: c_uint, out: *mut u8) -> c_int;
@@ -146,7 +145,7 @@ impl Inner {
         Err(first_err.unwrap_or_else(|| Error::Open("unsupported format".into())))
     }
 
-    fn from_mem(data: &[u8], magic: &str, extra: Meta) -> Result<Inner> {
+    pub(crate) fn from_mem(data: &[u8], magic: &str, extra: Meta) -> Result<Inner> {
         let mut err = [0 as c_char; 512];
         let m = CString::new(magic).unwrap();
         // SAFETY: data is valid for len bytes; the shim copies it.
@@ -190,7 +189,12 @@ impl Inner {
         Ok(Inner { d, pages: 0, reflowable: unsafe { rr_is_reflowable(d) } != 0, extra })
     }
 
-    fn last_error(&self) -> String {
+    /// The shim handle, for the reader-controls code in view.rs (same crate).
+    pub(crate) fn raw(&self) -> *mut c_void {
+        self.d as *mut c_void
+    }
+
+    pub(crate) fn last_error(&self) -> String {
         unsafe { CStr::from_ptr(rr_error(self.d)) }.to_string_lossy().into_owned()
     }
 
@@ -199,10 +203,9 @@ impl Inner {
     }
 
     pub fn relayout(&mut self, r: &Reflow) -> Result<()> {
-        let font = r.font.as_ref().map(|f| CString::new(f.as_os_str().as_bytes()).unwrap_or_default());
-        let fp = font.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-        // SAFETY: d is live; font pointer is null or NUL-terminated and outlives the call.
-        let rc = unsafe { rr_layout(self.d, r.width, r.height, r.dpi, r.font_size, r.margin, r.line_spacing, fp) };
+        let css = cstr(&crate::css::user_css(r));
+        // SAFETY: d is live; css is NUL-terminated and outlives the call.
+        let rc = unsafe { rr_layout(self.d, r.width, r.height, r.dpi, r.font_size, css.as_ptr(), r.hyphenate as c_int) };
         if rc != 0 {
             return Err(Error::Render(self.last_error()));
         }

@@ -27,6 +27,23 @@ reference). Blocking std sockets, no async.
   (the lead can: Calibre → Connect/share → Start wireless device connection, then
   `discover` + `run_session` from a sim build).
 
+## Calibre round 2 (B3): content server, app page
+
+- `rosie-calibre::Server` (`src/server.rs`, ureq): `/ajax/library-info`, `/ajax/categories`,
+  category items, `/ajax/search` + `/ajax/books`, `/get/thumb|cover`, `/get/<FMT>/<id>`;
+  `download` streams the best format (EPUB, KEPUB, AZW3, FB2, MOBI, PDF...) into a
+  `DirStorage` with Calibre metadata and cover. Basic auth only. Test: `tests/server.rs`
+  (std TCP fake server).
+- `DirStorage` writes `metadata.calibre` and `.driveinfo.calibre`; `Event::Receiving`
+  gives "title n of m"; `set_read_states` hands the app's reading state to a session.
+- rosie-library: `metadata.calibre` is also read from a folder directly below the books
+  root, and changed sidecar metadata updates unchanged books on scan.
+- App: `app/src/cal.rs` + `cal/` (state, worker threads polled by `tick`, pages, sim shots,
+  tests). Prefs `calibre.*`. Read flags changed in Calibre are applied to the library after
+  a session; finished books are sent to Calibre as read.
+- Open: OPDS, digest auth, collections through `SEND_BOOKLISTS`, progress has no Calibre
+  column (only read flag and date), real-Calibre and on-device tests.
+
 ## rosie-update (app updates, round 1: done)
 
 - Package: `rosie-<ver>-<target>.tar.gz`, `manifest.json` first (name, version, target,

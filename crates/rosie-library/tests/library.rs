@@ -460,3 +460,35 @@ fn progress_persists_across_reopen() {
     assert!(matches!(lib.location(BookId(9999)), Err(Error::NotFound(_))));
     assert!(matches!(lib.set_progress(BookId(9999), 0.1, ""), Err(Error::NotFound(_))));
 }
+
+#[test]
+fn calibre_metadata_changes_reach_unchanged_books() {
+    let dir = tempfile::tempdir().unwrap();
+    let books = dir.path().join("books");
+    std::fs::create_dir_all(books.join("Calibre/Ann")).unwrap();
+    std::fs::write(books.join("Calibre/Ann/b.txt"), "hello").unwrap();
+    let side = |tags: &str, idx: f64| {
+        std::fs::write(
+            books.join("Calibre/metadata.calibre"),
+            format!(r#"[{{"lpath":"Ann/b.txt","title":"Bee","authors":["Ann"],"series":"Saga","series_index":{idx},"tags":{tags}}}]"#),
+        )
+        .unwrap();
+    };
+    side(r#"["fantasy"]"#, 1.0);
+    let mut lib = Library::open(Config {
+        books_dir: books.clone(),
+        db_path: dir.path().join("l.db"),
+        thumbs_dir: dir.path().join("t"),
+        thumbs: Default::default(),
+        exclude: vec![],
+    })
+    .unwrap();
+    assert_eq!(lib.scan().unwrap().added, 1);
+    assert_eq!(lib.by_tag("fantasy").unwrap().len(), 1);
+    assert_eq!(lib.scan().unwrap().unchanged, 1);
+    side(r#"["fantasy","epic"]"#, 2.5);
+    let r = lib.scan().unwrap();
+    assert_eq!((r.updated, r.unchanged), (1, 0));
+    assert_eq!(lib.by_tag("epic").unwrap().len(), 1);
+    assert_eq!(lib.by_series("Saga").unwrap()[0].series.as_ref().unwrap().index, Some(2.5));
+}

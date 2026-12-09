@@ -13,6 +13,7 @@ rosie-platform = { path = "crates/rosie-platform" }
 rosie-ui = { path = "crates/rosie-ui" }
 rosie-library = { path = "crates/rosie-library" }
 rosie-reader = { path = "crates/rosie-reader" }
+rosie-dict = { path = "crates/rosie-dict" }
 rosie-app = { path = "crates/rosie-app" }
 
 [profile.release]

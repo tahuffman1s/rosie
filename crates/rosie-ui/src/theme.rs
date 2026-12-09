@@ -43,6 +43,9 @@ pub enum Family {
     Sans,
     /// Literata: book titles, descriptions, reading.
     Serif,
+    /// JetBrains Mono NL (no ligatures): code, terminals, columns of digits. Regular and
+    /// Bold only; every glyph has the same advance.
+    Mono,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +69,15 @@ impl TextStyle {
         self.color = c;
         self
     }
+    /// The same style in another family (`BODY.family(Family::Mono)`).
+    pub const fn family(mut self, f: Family) -> Self {
+        self.family = f;
+        self
+    }
+    pub const fn weight(mut self, w: u16) -> Self {
+        self.weight = w;
+        self
+    }
     pub const fn italic(mut self) -> Self {
         self.italic = true;
         self
@@ -83,3 +95,5 @@ pub const BODY: TextStyle = TextStyle::new(Family::Sans, 12.0, 400, 1.3);
 pub const BODY_SERIF: TextStyle = TextStyle::new(Family::Serif, 12.0, 400, 1.4);
 pub const LABEL: TextStyle = TextStyle::new(Family::Sans, 11.0, 500, 1.2);
 pub const CAPTION: TextStyle = TextStyle::new(Family::Sans, 9.5, 400, 1.3).color(INK_2);
+/// Monospace text at body size (JetBrains Mono NL).
+pub const MONO: TextStyle = TextStyle::new(Family::Mono, 11.0, 400, 1.25);

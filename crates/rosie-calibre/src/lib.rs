@@ -13,6 +13,7 @@
 mod discover;
 mod proto;
 mod session;
+mod server;
 mod storage;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -20,7 +21,8 @@ use std::{fmt, io};
 
 pub use discover::{discover, Found};
 pub use session::{run_session, Event};
-pub use storage::{is_safe_lpath, CalibreBook, DeviceStorage, DirStorage, ReadState};
+pub use server::{best_format, device_metadata, exact_query, lpath_for, normalize_url, Category, Group, LibraryInfo, Libraries, Order, Paged, RemoteBook, Server, ServerError};
+pub use storage::{is_safe_lpath, CalibreBook, DeviceStorage, DirStorage, ReadState, DRIVEINFO_FILE, METADATA_FILE};
 
 /// Calibre's `BROADCAST_PORTS`; clients must probe all of them.
 pub const BROADCAST_PORTS: [u16; 5] = [54982, 48123, 39001, 44044, 59678];

@@ -118,6 +118,9 @@ pub struct DirStorage {
 }
 
 const STATE_FILE: &str = ".rosie-calibre.json";
+/// Calibre's metadata cache in the books root (read by the library, KOReader, Kobo).
+pub const METADATA_FILE: &str = "metadata.calibre";
+pub const DRIVEINFO_FILE: &str = ".driveinfo.calibre";
 
 impl DirStorage {
     /// Open (creating if needed) a library directory. The default capacity is 4 GiB.
@@ -160,10 +163,40 @@ impl DirStorage {
         }
     }
 
+    /// Replace all read states at once (one write); used to hand the app's reading
+    /// state to a session before Calibre asks for the book list.
+    pub fn set_read_states(&mut self, states: impl IntoIterator<Item = (String, ReadState)>) -> io::Result<()> {
+        self.state.read = states.into_iter().collect();
+        self.save()
+    }
+
+    fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let tmp = self.root.join(format!("{name}.tmp"));
+        fs::write(&tmp, bytes)?;
+        fs::rename(tmp, self.root.join(name))
+    }
+
+    /// Writes the private state plus the two files Calibre's own device drivers
+    /// (and KOReader, Kobo) use: `metadata.calibre` (JSON list of book metadata,
+    /// each with its `lpath`) and `.driveinfo.calibre`.
     fn save(&self) -> io::Result<()> {
-        let tmp = self.root.join(format!("{STATE_FILE}.tmp"));
-        fs::write(&tmp, serde_json::to_vec_pretty(&self.state)?)?;
-        fs::rename(tmp, self.root.join(STATE_FILE))
+        self.write_atomic(STATE_FILE, &serde_json::to_vec_pretty(&self.state)?)?;
+        let list: Vec<Value> = self
+            .state
+            .books
+            .iter()
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(l, m)| {
+                let mut m = m.clone();
+                m.insert("lpath".into(), l.clone().into());
+                Value::Object(m)
+            })
+            .collect();
+        self.write_atomic(METADATA_FILE, &serde_json::to_vec(&list)?)?;
+        if let Some(info) = &self.state.device_info {
+            self.write_atomic(DRIVEINFO_FILE, &serde_json::to_vec(info)?)?;
+        }
+        Ok(())
     }
 
     fn used(&self) -> u64 {
@@ -267,6 +300,52 @@ mod tests {
         for bad in ["", "/etc/passwd", "../x.epub", "a/../b", "a//b", "a\\b", "C:x", "./a", "a\0b"] {
             assert!(!is_safe_lpath(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn writes_calibre_files() {
+        let dir = std::env::temp_dir().join(format!("rosie-cal-st-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = DirStorage::new(&dir).unwrap();
+        let m = serde_json::json!({"uuid":"u1","title":"T","authors":["A"],"series":"S","series_index":3.0,"tags":["x","y"]});
+        let b = CalibreBook { lpath: "A/T.epub".into(), metadata: m.as_object().unwrap().clone() };
+        st.store_book(&b, &mut &b"data"[..], 4).unwrap();
+        st.set_device_info(serde_json::json!({"device_store_uuid":"d","device_name":"R"})).unwrap();
+        let v: Value = serde_json::from_slice(&fs::read(dir.join(METADATA_FILE)).unwrap()).unwrap();
+        assert_eq!(v[0]["lpath"], "A/T.epub");
+        assert_eq!(v[0]["tags"], serde_json::json!(["x", "y"]));
+        let d: Value = serde_json::from_slice(&fs::read(dir.join(DRIVEINFO_FILE)).unwrap()).unwrap();
+        assert_eq!(d["device_store_uuid"], "d");
+        st.delete_book("A/T.epub").unwrap();
+        let v: Value = serde_json::from_slice(&fs::read(dir.join(METADATA_FILE)).unwrap()).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_a_large_file_and_keeps_quota() {
+        struct Gen(u64);
+        impl Read for Gen {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = (self.0 as usize).min(buf.len());
+                buf[..n].fill(7);
+                self.0 -= n as u64;
+                Ok(n)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("rosie-cal-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = DirStorage::new(&dir).unwrap().with_quota(100 << 20);
+        let b = CalibreBook { lpath: "big.pdf".into(), metadata: Map::new() };
+        let len = 40u64 << 20;
+        st.store_book(&b, &mut Gen(len), len).unwrap();
+        assert_eq!(fs::metadata(dir.join("big.pdf")).unwrap().len(), len);
+        assert_eq!(st.free_space(), (100 << 20) - len);
+        assert!(!dir.join("big.part").exists());
+        let b2 = CalibreBook { lpath: "short.pdf".into(), metadata: Map::new() };
+        assert!(st.store_book(&b2, &mut Gen(10), 20).is_err());
+        assert!(!dir.join("short.pdf").exists() && !dir.join("short.part").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

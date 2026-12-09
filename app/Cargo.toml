@@ -9,9 +9,12 @@ rosie-platform.workspace = true
 rosie-ui.workspace = true
 rosie-library.workspace = true
 rosie-reader.workspace = true
+rosie-dict.workspace = true
 rosie-app = { workspace = true, features = ["store"] }
 rosie-update = { path = "../crates/rosie-update" }
+rosie-calibre = { path = "../crates/rosie-calibre" }
 ureq = { version = "2", default-features = false, features = ["tls"] }
+toml = "0.8"
 png = "0.18.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

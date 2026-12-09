@@ -179,6 +179,11 @@ impl crate::Power for ErosPower {
         // The light goes off before the sleep and comes back after the wake, also when
         // the sleep is refused.
         let saved = lights_off(&self.backlight);
+        // The Wi-Fi card's driver hangs the resume: the hook unbinds it first.
+        let hook = std::path::Path::new(SLEEP_HOOK).exists();
+        if hook {
+            let _ = Command::new(SLEEP_HOOK).arg("pre").status();
+        }
         // Blocks until the device has woken again. EBUSY: a driver refused; try again.
         let r = crate::retry_busy(crate::SUSPEND_RETRIES, crate::SUSPEND_RETRY_GAP, || {
             std::fs::OpenOptions::new()
@@ -186,10 +191,16 @@ impl crate::Power for ErosPower {
                 .open(&self.state)?
                 .write_all(word.as_bytes())
         });
+        if hook {
+            let _ = Command::new(SLEEP_HOOK).arg("post").status();
+        }
         lights_restore(saved);
         r
     }
 }
+
+/// Run before (`pre`) and after (`post`) the sleep: Wi-Fi down and the SDIO radio unbound.
+const SLEEP_HOOK: &str = "/usr/sbin/eros-sleep";
 
 #[cfg(test)]
 mod tests {

@@ -101,6 +101,16 @@ bookmarks, highlights and notes, dictionary lookup, page-turn by tap zones and k
 3. **Browse a Calibre library:** the content server's API over Wi-Fi: browse, search by
    author/series/tag, download with metadata and cover.
 
+Status: (1) and (3) are built and tested off-device (fake Calibre / fake HTTP server);
+not yet tried against a real Calibre or on the device. Settings > Calibre has Connect /
+Disconnect with live status, options (name, password, read and last-read columns, folder,
+auto-connect) and the content server browser (newest, titles, authors, series, tags,
+search, details with cover, download with progress, then a library rescan). Books land in
+the configured folder with `metadata.calibre` and `.driveinfo.calibre`; the library reads
+them (tags and series from Calibre also appear as Library > Sets, i.e. collections). (2) USB
+drive is not started. Not done: OPDS (the JSON `/ajax` API is used), digest auth, Calibre
+collections via `SEND_BOOKLISTS`.
+
 ## 8. Updates (M6)
 
 - **Packages** are published as GitHub releases and signed (ed25519, minisign format);

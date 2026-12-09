@@ -13,12 +13,25 @@ pub struct Reflow {
     pub dpi: u32,
     /// Body font size in points.
     pub font_size: f32,
-    /// Margins in points.
+    /// Left and right margins in points (also top and bottom unless `margin_v` is set).
     pub margin: f32,
+    /// Top and bottom margins in points; `None`: same as `margin`.
+    pub margin_v: Option<f32>,
     /// Line height as a multiple of the font size (e.g. 1.4).
     pub line_spacing: f32,
     /// A TTF/OTF file for body text; `None` for MuPDF's built-in serif.
     pub font: Option<PathBuf>,
+    /// Bold, italic and bold-italic files of the same family; `None`: MuPDF picks or
+    /// synthesizes the style from the built-in fonts.
+    pub font_bold: Option<PathBuf>,
+    pub font_italic: Option<PathBuf>,
+    pub font_bold_italic: Option<PathBuf>,
+    /// Sets everything in the bold face (heavier reading text).
+    pub bold: bool,
+    /// Justified text (MuPDF's default) or ragged right.
+    pub justify: bool,
+    /// Soft hyphens inside long words (English patterns; MuPDF has no `hyphens: auto`).
+    pub hyphenate: bool,
 }
 
 impl Default for Reflow {
@@ -29,8 +42,15 @@ impl Default for Reflow {
             dpi: 150,
             font_size: 11.0,
             margin: 18.0,
+            margin_v: None,
             line_spacing: 1.4,
             font: None,
+            font_bold: None,
+            font_italic: None,
+            font_bold_italic: None,
+            bold: false,
+            justify: true,
+            hyphenate: false,
         }
     }
 }
@@ -231,6 +251,7 @@ impl Document {
     }
 }
 
+mod css;
 mod djvu;
 mod imp;
 mod view;

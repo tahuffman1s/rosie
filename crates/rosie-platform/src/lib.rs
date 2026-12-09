@@ -13,6 +13,9 @@ use std::time::Duration;
 
 pub mod eros;
 pub mod sim;
+pub mod storage;
+pub mod ntp;
+pub mod tz;
 
 /// A rectangle in portrait screen coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

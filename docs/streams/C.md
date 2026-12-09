@@ -20,6 +20,32 @@ added, last_read, progress 0..1, status New/Reading/Finished. `Config.thumbs`
 `Location` is `chapter:offset` as a string; store it with `Library::set_progress`.
 `Reflow`: size, dpi, font size, margin, line spacing, font file.
 
+## What exists: reader controls (`crates/rosie-reader/src/view.rs`, "Reader controls" in csrc/shim.c)
+
+All on `Document`; rects are pixels of a plain `render(page, w, h)`. Words, links and
+views need MuPDF text (PDF, EPUB, ...); DjVu and comics give empty lists, and for DjVu
+`render_view` only applies gamma, contrast and landscape.
+
+- `words(page, w, h) -> Vec<Word { text, rect }>` (reading order), `word_at(.., x, y)`,
+  `text_in(.., from, to) -> (text, line rects)` for selection highlights.
+- `links(..) -> Vec<Link { rect, target: Page(n) | Uri(s), target_y }>` (`target_y`: 0..1 of
+  the target page height, set for footnote-like destinations); `link_text(&link, max_chars)`
+  reads the text from there (footnote popup; empty for `Uri`).
+- `content_bbox(page) -> (left, top, right, bottom)` fractions of the page (auto-crop,
+  measured on a 400 px render, small padding).
+- `render_view(page, w, h, &View) -> GreyImage`, exactly w x h. `View { fit: Page|Width|Height,
+  zoom, pan, crop: None|Auto|Manual{left,top,right,bottom}, columns 1|2, column 0|1, gamma,
+  contrast, landscape }`. `pan` is 0..1 of the scrollable distance (0,0 = top left) and only
+  matters where the zoomed page is larger than the screen. `columns = 2` splits the cropped
+  page in halves, one per screen, zoomed to width. `gamma`: v^(1/gamma); `contrast` about
+  mid grey. `landscape`: laid out for h x w, rotated 90 degrees clockwise. `View::default()`
+  equals `render`.
+- `is_fixed_layout()`; `Document::open_pdf_reflowed(path, &Reflow)`: text lines to simple HTML
+  (paragraphs from blocks, gaps and indents; headings by font size against the body size;
+  running heads and page numbers dropped; hyphenation joined; images not kept), then laid
+  out like an EPUB (relayout, Locations, search, words work). Refuses PDFs without text.
+- Tests: `tests/view.rs` (fixture PDFs built in the test); `ROSIE_SCREENS=<dir>` writes PNGs.
+
 ## State
 
 - **rosie-library** works and is tested (20 tests): recursive scan (skips hidden folders

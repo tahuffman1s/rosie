@@ -2,8 +2,10 @@
 mod app;
 mod apps;
 mod cal;
+mod keymap;
 mod prefs;
 mod quick;
+mod rotate;
 mod readx;
 mod timeset;
 mod typo;
@@ -51,6 +53,8 @@ fn sim(out: &Path) -> std::io::Result<()> {
         ("library-author", Screen::Author("Ursula K. Le Guin".into()), View::Grid, 0, false),
         ("library-series", Screen::Root(Tab::Library), View::Series, 0, false),
         ("library-series-books", Screen::SeriesBooks("Earthsea Cycle".into()), View::Grid, 0, false),
+        ("library-collections", Screen::Root(Tab::Library), View::Collections, 0, false),
+        ("library-collection-books", Screen::CollectionBooks("Science fiction".into()), View::Grid, 0, false),
         ("library-sort", Screen::Root(Tab::Library), View::Grid, 0, true),
         ("details", Screen::Details(first_new), View::Grid, 0, false),
         ("details-reading", Screen::Details(reading), View::Grid, 0, false),

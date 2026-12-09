@@ -73,6 +73,11 @@ fn zero() -> String {
 }
 
 impl IndexEntry {
+    /// `min_rosie` <= the running Rosie.
+    pub fn compatible_with(&self, rosie_version: &str) -> bool {
+        min_rosie_ok(&self.min_rosie, rosie_version)
+    }
+
     pub fn icon_bytes(&self) -> Option<Vec<u8>> {
         base64::engine::general_purpose::STANDARD.decode(self.icon_png.as_ref()?).ok()
     }

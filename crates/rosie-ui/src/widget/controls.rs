@@ -433,15 +433,21 @@ impl<M> Widget<M> for TabBar<M> {
 pub struct StatusBar {
     time: String,
     wifi: Option<bool>,
+    airplane: bool,
     battery: Option<(u8, bool)>,
     r: Rect,
 }
 pub fn status_bar(time: impl Into<String>) -> StatusBar {
-    StatusBar { time: time.into(), wifi: None, battery: None, r: ZERO }
+    StatusBar { time: time.into(), wifi: None, airplane: false, battery: None, r: ZERO }
 }
 impl StatusBar {
     pub fn wifi(mut self, connected: bool) -> Self {
         self.wifi = Some(connected);
+        self
+    }
+    /// Airplane mode: an airplane instead of the Wi-Fi icon.
+    pub fn airplane(mut self, on: bool) -> Self {
+        self.airplane = on;
         self
     }
     pub fn battery(mut self, percent: u8, charging: bool) -> Self {
@@ -476,7 +482,10 @@ impl<M> Widget<M> for StatusBar {
                 ic(c, Icon::Charging, x);
             }
         }
-        if let Some(on) = self.wifi {
+        if self.airplane {
+            x -= 24 + if self.battery.is_some() { M } else { 0 };
+            ic(c, Icon::Airplane, x);
+        } else if let Some(on) = self.wifi {
             x -= 24 + if self.battery.is_some() { M } else { 0 };
             ic(c, if on { Icon::Wifi } else { Icon::WifiOff }, x);
         }

@@ -88,9 +88,28 @@ pub(super) fn text(n: Node) -> Option<String> {
 
 // ---- Calibre ----
 
+/// `metadata.calibre` of the books root and of each folder directly below it
+/// (a Calibre wireless folder); keys are paths relative to the books root.
 pub fn load_calibre(books_dir: &Path) -> HashMap<String, Meta> {
     let mut map = HashMap::new();
-    let Ok(data) = std::fs::read(books_dir.join("metadata.calibre")) else { return map };
+    if let Ok(rd) = std::fs::read_dir(books_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !e.path().join("metadata.calibre").is_file() {
+                continue;
+            }
+            for (k, v) in load_calibre_file(&e.path().join("metadata.calibre")) {
+                map.insert(format!("{name}/{k}"), v);
+            }
+        }
+    }
+    map.extend(load_calibre_file(&books_dir.join("metadata.calibre")));
+    map
+}
+
+fn load_calibre_file(file: &Path) -> HashMap<String, Meta> {
+    let mut map = HashMap::new();
+    let Ok(data) = std::fs::read(file) else { return map };
     let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(&data) else {
         return map;
     };

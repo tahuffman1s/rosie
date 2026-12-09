@@ -15,7 +15,7 @@ macro_rules! font {
     };
 }
 
-const FONTS: [&[u8]; 8] = [
+const FONTS: [&[u8]; 10] = [
     font!("Inter-Regular.ttf"),
     font!("Inter-Medium.ttf"),
     font!("Inter-SemiBold.ttf"),
@@ -24,7 +24,32 @@ const FONTS: [&[u8]; 8] = [
     font!("Literata-Italic.ttf"),
     font!("Literata-SemiBold.ttf"),
     font!("Literata-Bold.ttf"),
+    font!("JetBrainsMonoNL-Regular.ttf"),
+    font!("JetBrainsMonoNL-Bold.ttf"),
 ];
+
+/// Reader families, by file name. Only the UI fonts above are loaded into the text engine;
+/// these are for MuPDF.
+const BUNDLED: [(&str, &[u8]); 15] = [
+    ("Literata-Regular.ttf", font!("Literata-Regular.ttf")),
+    ("Literata-Italic.ttf", font!("Literata-Italic.ttf")),
+    ("Literata-SemiBold.ttf", font!("Literata-SemiBold.ttf")),
+    ("Literata-Bold.ttf", font!("Literata-Bold.ttf")),
+    ("Bitter-Regular.ttf", font!("Bitter-Regular.ttf")),
+    ("Bitter-Italic.ttf", font!("Bitter-Italic.ttf")),
+    ("Bitter-Bold.ttf", font!("Bitter-Bold.ttf")),
+    ("NotoSerif-Regular.ttf", font!("NotoSerif-Regular.ttf")),
+    ("NotoSerif-Italic.ttf", font!("NotoSerif-Italic.ttf")),
+    ("NotoSerif-Bold.ttf", font!("NotoSerif-Bold.ttf")),
+    ("NotoSerif-BoldItalic.ttf", font!("NotoSerif-BoldItalic.ttf")),
+    ("AtkinsonHyperlegible-Regular.ttf", font!("AtkinsonHyperlegible-Regular.ttf")),
+    ("AtkinsonHyperlegible-Italic.ttf", font!("AtkinsonHyperlegible-Italic.ttf")),
+    ("AtkinsonHyperlegible-Bold.ttf", font!("AtkinsonHyperlegible-Bold.ttf")),
+    ("AtkinsonHyperlegible-BoldItalic.ttf", font!("AtkinsonHyperlegible-BoldItalic.ttf")),
+];
+
+/// Room, in em, that the line box must leave below the baseline for descenders.
+const DESCENT: f32 = 0.23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
@@ -37,12 +62,20 @@ pub struct Text {
     fs: FontSystem,
     cache: SwashCache,
     buf: Buffer,
+    scale: f32,
+}
+
+/// The bundled font file with this file name (e.g. `Bitter-Regular.ttf`), for callers that
+/// need a path on disk (the book reader).
+pub fn bundled_font(file: &str) -> Option<&'static [u8]> {
+    BUNDLED.iter().find(|(n, _)| *n == file).map(|(_, b)| *b)
 }
 
 fn attrs(style: &TextStyle) -> Attrs<'static> {
     let name = match style.family {
         Family::Sans => "Inter",
         Family::Serif => "Literata",
+        Family::Mono => "JetBrains Mono NL",
     };
     Attrs::new()
         .family(CFamily::Name(name))
@@ -61,12 +94,25 @@ impl Text {
         let sources = FONTS.iter().map(|b| fontdb::Source::Binary(Arc::new(*b)));
         let mut fs = FontSystem::new_with_fonts(sources);
         let buf = Buffer::new(&mut fs, Metrics::new(16.0, 20.0));
-        Text { fs, cache: SwashCache::new(), buf }
+        Text { fs, cache: SwashCache::new(), buf, scale: 1.0 }
+    }
+
+    /// Scales every size (the "UI text size" setting); clamped to 0.8..=1.15.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale.clamp(0.8, 1.15);
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    fn px(&self, style: &TextStyle) -> f32 {
+        style.px() * self.scale
     }
 
     /// Shape `s` with the given width; returns (lines, widest line, per-line end byte).
     fn shape(&mut self, s: &str, style: &TextStyle, max_width: Option<u32>) {
-        let px = style.px();
+        let px = self.px(style);
         self.buf.set_metrics(Metrics::new(px, (px * style.line_height).max(1.0)));
         self.buf.set_wrap(if max_width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
         self.buf.set_size(max_width.map(|w| w as f32), None);
@@ -130,7 +176,7 @@ impl Text {
     pub fn measure(&mut self, s: &str, style: &TextStyle, max_width: Option<u32>, max_lines: Option<usize>) -> (u32, u32) {
         self.prepare(s, style, max_width, max_lines);
         let lines = self.line_count().max(1);
-        let h = (lines as f32 * style.px() * style.line_height).ceil() as u32;
+        let h = (lines as f32 * self.px(style) * style.line_height).ceil() as u32;
         (self.widest().ceil() as u32, h)
     }
 
@@ -146,8 +192,8 @@ impl Text {
         c.clip(Some(clip));
         let mut lines = 0;
         let grey = style.color;
-        let runs: Vec<_> = self.buf.layout_runs().map(|r| (r.line_y, r.line_w, r.glyphs.iter().map(|g| g.physical((0.0, 0.0), 1.0)).collect::<Vec<_>>())).collect();
-        for (line_y, line_w, glyphs) in runs {
+        let runs: Vec<_> = self.buf.layout_runs().map(|r| (r.line_y, r.line_w, r.line_top, r.line_height, r.glyphs.iter().map(|g| g.physical((0.0, 0.0), 1.0)).collect::<Vec<_>>())).collect();
+        for (line_y, line_w, line_top, line_h, glyphs) in runs {
             lines += 1;
             let ox = match align {
                 Align::Left => 0.0,
@@ -155,7 +201,10 @@ impl Text {
                 Align::Right => (rect.w as f32 - line_w).max(0.0),
             };
             let ox = ox.round() as i32;
-            let oy = line_y.round() as i32;
+            // Tall fonts (Literata) put the baseline so low that descenders (g, y, p) fall
+            // below a tight line box and get clipped: lift the baseline until they fit.
+            let lift = (DESCENT * self.px(style) - (line_h - (line_y - line_top))).max(0.0);
+            let oy = (line_y - lift).round() as i32;
             for g in glyphs {
                 let Some(img) = self.cache.get_image(&mut self.fs, g.cache_key).as_ref() else { continue };
                 let (w, h) = (img.placement.width, img.placement.height);
@@ -182,7 +231,15 @@ impl Text {
             }
         }
         c.clip(saved);
-        (lines.max(1) as f32 * style.px() * style.line_height).ceil() as u32
+        (lines.max(1) as f32 * self.px(style) * style.line_height).ceil() as u32
+    }
+
+    /// Width, height and number of lines of `s` laid out in `style`, wrapped to `max_width`
+    /// (None: one line), at most `max_lines` lines. Same rules as `measure`; for apps that
+    /// own a `Text` (`Ctx::text_mut()`) and need to size things before building a view.
+    pub fn measure_lines(&mut self, s: &str, style: &TextStyle, max_width: Option<u32>, max_lines: Option<usize>) -> (u32, u32, usize) {
+        let (w, h) = self.measure(s, style, max_width, max_lines);
+        (w, h, self.line_count().max(1))
     }
 
     /// Width of `s` on one line.
@@ -209,6 +266,59 @@ mod tests {
         let (w2, h2) = t.measure(LONG, &BODY, Some(300), None);
         assert!(h2 > h1 && w2 <= 300, "{h1} {h2} {w2}");
         assert_ne!(t.width("Hello world", &BODY), t.width("Hello world", &BODY_SERIF));
+    }
+
+    #[test]
+    fn mono_glyphs_share_one_advance() {
+        let mut t = Text::new();
+        let mono = MONO;
+        let mut adv = Vec::new();
+        for s in ["iiii", "MMMM", "i.M W"] {
+            t.shape(s, &mono, None);
+            for r in t.buf.layout_runs() {
+                adv.extend(r.glyphs.iter().map(|g| g.w));
+            }
+        }
+        assert!(adv.len() >= 12 && adv.iter().all(|w| (w - adv[0]).abs() < 0.01), "{adv:?}");
+        let (a, b) = (t.width("iiii", &mono), t.width("MMMM", &mono));
+        assert_eq!(a, b);
+        assert!(a as f32 > 4.0 * 0.5 * mono.px(), "fell back to a proportional font? {a}");
+        assert!(t.width("MMMM", &mono) != t.width("MMMM", &BODY));
+        assert_eq!(t.width("iiii", &mono.weight(700)), t.width("MMMM", &mono.weight(700)));
+        let two = t.width("iiii iiii", &mono);
+        let (w, h, n) = t.measure_lines("iiii iiii iiii", &mono, Some(two), None);
+        assert!(w > 0 && h > 0 && n == 2, "{w} {h} {n}");
+    }
+
+    /// Descenders (g, y, p, q) must be inside the line box: a clip to the measured height
+    /// loses no ink compared with a clip that has room.
+    #[test]
+    fn descenders_fit_the_line_box() {
+        let mut t = Text::new();
+        let mut sheet = Canvas::new(500, 400);
+        let mut sy = 10;
+        for st in [DISPLAY, HEADLINE, TITLE, BOOK_TITLE, BODY, BODY_SERIF, LABEL, CAPTION, MONO] {
+            let (_, h) = t.measure("gypqjQ,;", &st, None, None);
+            let ink = |t: &mut Text, rh: u32| {
+                let mut c = Canvas::new(400, 200);
+                t.draw(&mut c, "gypqjQ,;", &st, Rect::new(10, 20, 380, rh), Align::Left, None);
+                c.pixels.iter().filter(|&&p| p < 200).count()
+            };
+            let (_, hh) = t.measure("gypqjQ,;", &st, None, None);
+            let r = Rect::new(10, sy, 480, hh);
+            sheet.fill_rect(r, FILL);
+            t.draw(&mut sheet, "gypqjQ,; Hxg", &st, r, Align::Left, None);
+            sy += hh as i32 + 6;
+            let (tight, roomy) = (ink(&mut t, h), ink(&mut t, h + 60));
+            assert_eq!(tight, roomy, "{:?} {}pt clipped: box {h}px", st.family, st.size_pt);
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/B3-sdk2/screens");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = std::fs::File::create(dir.join("ui-descenders.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(f), sheet.width, sheet.height);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&sheet.pixels).unwrap();
     }
 
     #[test]

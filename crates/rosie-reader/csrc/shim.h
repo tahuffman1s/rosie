@@ -15,8 +15,12 @@ void rr_close(rr_doc *d);
 const char *rr_error(const rr_doc *d);
 
 int rr_is_reflowable(rr_doc *d);
-int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_pt, float margin_pt,
-              float line_spacing, const char *font_path);
+/* user_css: the user style sheet (fonts, margins, spacing, alignment); hyphenate: soft hyphens. */
+int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_pt, const char *user_css,
+              int hyphenate);
+/* Used by MuPDF's html-parse.c (patched by build.rs). */
+extern __thread int rr_hyph_on;
+int rr_hyphenate_word(const char *in, size_t len, char *out, size_t outsz);
 int rr_page_count(rr_doc *d);
 
 /* Renders into out (w*h bytes, grey, white background, page centered). */
@@ -38,5 +42,25 @@ int rr_metadata(rr_doc *d, const char *key, char *buf, size_t size);
 /* One zip entry into malloc'd memory (0 ok, -1 missing); release with rr_free. */
 int rr_zip_read(const char *path, const char *name, unsigned char **out, size_t *len);
 void rr_free(void *p);
+
+
+/* ---- Reader controls (src/view.rs) ---- */
+typedef void (*rr_word_cb)(void *user, const char *text, int x, int y, int w, int h);
+/* Words with boxes in pixels of a plain render at w x h. */
+int rr_words(rr_doc *d, int page, unsigned w, unsigned h, rr_word_cb cb, void *user);
+/* target_page is -1 for external or unresolved links; target_y is a 0..1 fraction of the target
+ * page height, or -1. */
+typedef void (*rr_link_cb)(void *user, int x, int y, int w, int h, const char *uri, int target_page, float target_y);
+int rr_links(rr_doc *d, int page, unsigned w, unsigned h, rr_link_cb cb, void *user);
+/* Text from y_frac of the page on (a footnote body); returns length or -1. */
+int rr_text_from(rr_doc *d, int page, float y_frac, int max_chars, char *buf, size_t size);
+int rr_page_bounds(rr_doc *d, int page, float *out4);
+/* Content bounds as fractions: left, top, right, bottom. */
+int rr_content_bbox(rr_doc *d, int page, float *out4);
+int rr_render_region(rr_doc *d, int page, float rx0, float ry0, float rx1, float ry1, float scale,
+                     float px, float py, unsigned w, unsigned h, unsigned char *out);
+typedef void (*rr_line_cb)(void *user, int page, int block, float x0, float y0, float x1, float y1,
+                           float size, int bold, const char *text, float page_w, float page_h);
+int rr_pdf_lines(rr_doc *d, rr_line_cb cb, void *user);
 
 #endif

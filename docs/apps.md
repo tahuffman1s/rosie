@@ -44,13 +44,14 @@ Rosie runs the exec as a child process: cwd = the app folder, environment:
 | `ROSIE_APP_ID` | the id |
 | `ROSIE_APP_DIR` | `/mnt/ext1/eros/apps/<id>` |
 | `ROSIE_APP_DATA` | `/mnt/ext1/eros/app-data/<id>` (created by Rosie) |
-| `ROSIE_BOOKS` | books root, `/mnt/ext1` |
+| `ROSIE_BOOKS` | books root, `/mnt/ext1` (see "Storage") |
+| `ROSIE_REQUEST` | `<app-data>/request.toml`: the file an app writes to ask Rosie for something after it exits (see "Open in reader") |
 | `ROSIE_VERSION` | the running Rosie's version |
 | `ROSIE_PLATFORM` | `eros` or `sim` |
 | `ROSIE_SIM_ROOT`, `ROSIE_SIM_OUT`, `ROSIE_SIM_SCRIPT` | sim only: files root, PNG of the last frame, input script |
 
 (`rosie_app::AppEnv::from_env()` reads them; `AppEnv::to_vars()` is what Rosie sets, so
-both sides share one definition.) stdout and stderr are appended to `<data>/log.txt`.
+both sides share one definition.) Rosie also sets `ROSIE_REQUEST` = `<data>/request.toml`: an app that wants a book opened writes `open = "<absolute path>"` there and exits; Rosie deletes the file, adds the book to the library if needed and opens it in the reader. stdout and stderr are appended to `<data>/log.txt`.
 
 While the app runs Rosie neither draws nor reads input: it waits for the child. The app
 opens the framebuffer and the input devices itself, through the SDK. When it exits Rosie
@@ -59,7 +60,7 @@ non-zero exit shows a short message.
 
 Conventions, all handled by the SDK by default:
 
-- Home key exits the app (code 0).
+- Home key exits the app (code 0), on the key-down edge.
 - Power key suspends: draw nothing new, `Power::suspend`, then redraw full after waking.
 - Leave within 2 s of SIGTERM.
 
@@ -70,7 +71,9 @@ pub trait RosieApp {
     type Msg: Clone + 'static;
     fn view(&mut self, cx: &Ctx) -> El<Self::Msg>;
     fn update(&mut self, msg: Self::Msg, cx: &mut Ctx) -> Flow;
-    fn key(&mut self, key: Key, cx: &mut Ctx) -> Option<Self::Msg> { None }   // first look at every key
+    fn key(&mut self, key: Key, cx: &mut Ctx) -> Option<Self::Msg> { None }   // first look at every key-down
+    fn key_event(&mut self, key: Key, down: bool, time_ms: u64, cx: &mut Ctx) -> Option<Self::Msg>
+        { if down { self.key(key, cx) } else { None } }                        // both edges; default as shown
     fn swipe(&mut self, dir: Dir, cx: &mut Ctx) -> Option<Self::Msg> { None }
     fn tick(&mut self, cx: &mut Ctx) -> Option<Self::Msg> { None }
     fn tick_every(&self) -> Option<Duration> { None }
@@ -90,11 +93,15 @@ Only changed areas are refreshed. `Stay` leaves the screen as is (and undoes pre
 - A touch inverts the touched control at once with A2; on release the message is delivered.
   Long press (500 ms) delivers the widget's long-press message; swipes go to `swipe`
   (>= 80 px, mostly horizontal or vertical); all through `rosie_ui::gesture::Recognizer`.
+- `key_event` sees every key edge (down and up, with the event time in ms); its default
+  calls `key` for down edges and ignores up edges. Override it for hold-to-repeat or games.
+  Home and Power default actions (exit, suspend) happen on the down edge only, and only when
+  `key_event` returned `None`.
 - `key` sees every key down first (`Key::PageForward`, `PageBack`, `Home`, `Menu`, `Back`,
   `Enter`, `Power`). Return `None` for the default. Returning a message for `Home` or
   `Power` overrides the default; exit then is your job (`Flow::Exit`).
 - `Ctx`: `size()` (825x1200), `env()`, `platform_mut()` (light, power, wifi, clock, system, ...),
-  `text_mut()`, `time_text()`, `battery()`, `request_full_refresh()` (next update is GC16),
+  `text()` / `text_mut()` (the text engine, see below), `open_in_reader(path)`, `time_text()`, `battery()`, `request_full_refresh()` (next update is GC16),
   `draw_raw(|canvas| ..)` / `draw_raw_as(change, ..)`: paint pixels yourself (games); the
   result goes through the same planner. The next `Flow::Redraw` shows `view()` again.
 - `rosie_app::ui::app_frame(cx, title, close_msg, body)`: Rosie's status bar (time, battery),
@@ -148,7 +155,74 @@ script, saves the last frame as a grey PNG and exits (also when the script ends)
 one line per step, `#` comments: `tap X Y`, `long X Y`, `swipe X0 Y0 X1 Y1`,
 `key home|power|back|menu|enter|pageforward|pageback`, `wait MS`. Tests can instead use
 `run_with` with `rosie_platform::sim::headless_in(dir)` and set `script` on the handle
-(see `crates/rosie-app/tests/hello.rs`). In the sim `tick` does not fire.
+(see `crates/rosie-app/tests/hello.rs`).
+
+The sim clock is virtual: the script's. Events carry their times (`tap`, `long`, `swipe`, `key`
+advance 200-800 ms), `wait MS` advances it by MS without ending the run (the run ends when the
+script is used up), and after every step `tick` is called once for each `tick_every` that fits
+in the elapsed script time (the first at start + `tick_every`). So `wait 5000` with a 1 s
+`tick_every` gives 5 ticks, deterministically and instantly. A hand-built script (a
+`VecDeque<Vec<Event>>` set on the handle) that contains an empty batch still ends the run.
+
+### Open in reader
+
+An app that finds a book (a file browser, a download app) hands it to Rosie's reader:
+
+```rust
+Msg::OpenBook(path) => cx.open_in_reader(path),   // returns Flow::Exit(0)
+```
+
+`open_in_reader` writes `open = "<absolute path>"` into the file named by `ROSIE_REQUEST`
+(`<app-data>/request.toml`, folder created if needed) and returns `Flow::Exit(0)`; return it
+from `update`. On a write error it logs to stderr and returns `Flow::Stay`.
+
+Rosie side: after the child exits, if `AppEnv::request_path()` (= `<app-data>/request.toml`)
+exists, read it, delete it (also when it cannot be parsed), and if it has `open` with an
+existing file, open that book in the reader instead of returning to the apps screen. Only
+the `open` key exists so far; unknown keys are ignored. A stale file from a crashed run
+is handled the same way, so Rosie should also delete it before starting an app.
+
+### Text
+
+`rosie_ui::theme::Family` has `Sans` (Inter), `Serif` (Literata) and `Mono` (JetBrains Mono NL,
+Regular and Bold, no programming ligatures, all glyphs one advance). Pick it with
+`BODY.family(Family::Mono)` or use the ready-made `MONO` style (11 pt, line height 1.25);
+`TextStyle::weight(w)` gives the Bold cut (700). `label(s, MONO)` works like any label.
+
+Measuring: `cx.text_mut()` is the `rosie_ui::text::Text` the views are laid out with (also
+`cx.text()` for scale and the like). On it:
+`measure(s, &style, max_width: Option<u32>, max_lines: Option<usize>) -> (w, h)`,
+`measure_lines(...) -> (w, h, line_count)` and `width(s, &style)`, all in px. `Text::new()` makes
+a private one if you need it outside `Ctx` (it loads the fonts: build it once).
+
+### Text fields
+
+`text_field(value, placeholder)` draws a caret when `.focused(true)` (a 3 px bar at the
+cursor). `.cursor(i)` puts it at char index `i` (default: the end; the field scrolls to keep
+it visible), `.on_tap_at(|i| Msg::Cursor(i))` delivers the char index nearest the finger.
+`keyboard(state, on_key).cursor_keys(true)` adds left/right keys beside the space bar
+(`KeyPress::Left` / `Right`); `KeyboardState::apply_at(key, &mut text, &mut cursor)` edits at the
+cursor (insert, backspace before it, left, right); `apply(key, &mut text)` is the old
+end-of-text version. Without `.cursor`, `.on_tap_at` and `.cursor_keys` everything behaves as before.
+
+### Storage
+
+`ROSIE_BOOKS` (`Paths::books`, `/mnt/ext1`) is the books root and the only data volume eros
+mounts: partition 1 of the **eMMC** (FAT32, about 6.7 GB), mounted by init
+(`init/init.c` in the eros repository). It is not the SD card. The SD slot is not mounted
+automatically on eros, and nothing is mounted at `/mnt/ext2` (that is the stock PocketBook
+firmware's path for the SD card; eros uses it only if someone mounts there). Apps should not
+assume a second volume. `rosie_platform::storage` lists what is there:
+
+```rust
+for m in rosie_app::rosie_platform::storage::mounts() { // vfat/exfat under /mnt, sorted by path
+    // m.device "/dev/mmcblk1p1", m.path "/mnt/ext2", m.fstype "vfat",
+    // m.medium Internal | Sd | Usb | Other, m.removable()
+}
+```
+
+Constants `storage::INTERNAL` (`/mnt/ext1`) and `storage::SD_STOCK` (`/mnt/ext2`). The list
+can be empty or hold only the internal volume; a removable volume can vanish at any time.
 
 ## The store
 
@@ -189,3 +263,15 @@ size for the index) and signs the index with `rosie_update::sign_file`. All of i
 `rosie-app` behind the `store` feature (off by default; apps do not need it):
 `Index`, `IndexEntry`, `verify_index(json, sig, pubkey)`, `install`, `remove`,
 `installed(apps_root)`, `updates`, `pack`.
+
+## Rosie side (app/src/apps)
+
+Apps tab: 3-column paged grid of icons (PNG reduced to grey), tap opens, long press gives
+Open / Details / Remove (confirmed). Store (header button): index fetched and verified on a
+thread, then Install / Update / Installed per app, details with permissions, progress while
+downloading. Offline shows "Connect to Wi-Fi first", a 404 shows "The store is empty for
+now", a bad signature shows an error and offers nothing. `apps::launch` waits for the child,
+drops queued input, forces a GC16 redraw and reports a non-zero exit. Tests:
+`app/src/apps/tests.rs` (local HTTP server, throwaway key); pictures: `rosie --sim`
+(`apps-*.png`). Not tested on the device: running a real ARM app, downloads over TLS from
+GitHub. Back while the long-press sheet is open leaves the page rather than closing it.

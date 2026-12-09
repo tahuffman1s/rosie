@@ -35,6 +35,18 @@ pub trait RosieApp {
     fn key(&mut self, _key: Key, _cx: &mut Ctx) -> Option<Self::Msg> {
         None
     }
+    /// Every key edge, down (`down: true`) and up, with the event time in ms. The default
+    /// calls [`key`](RosieApp::key) on the down edge and ignores the up edge. Override
+    /// it to see releases (hold-to-repeat, games). Return a message to handle the key
+    /// yourself; `None` keeps the default (Home exits and Power suspends, on the down
+    /// edge only).
+    fn key_event(&mut self, key: Key, down: bool, _time_ms: u64, cx: &mut Ctx) -> Option<Self::Msg> {
+        if down {
+            self.key(key, cx)
+        } else {
+            None
+        }
+    }
     fn swipe(&mut self, _dir: Dir, _cx: &mut Ctx) -> Option<Self::Msg> {
         None
     }
@@ -88,8 +100,41 @@ impl Ctx {
         &mut self.platform
     }
 
+    /// The text engine the views are laid out with. Measure with it before building a
+    /// view: `text().measure(s, &BODY, Some(width), None)` is (width, height) in px;
+    /// `measure_lines` adds the line count; `width(s, &style)` is one line's width.
+    pub fn text(&self) -> &Text {
+        &self.text
+    }
+
+    /// Measuring needs `&mut` (shaping caches); this is the one to call `measure` on.
     pub fn text_mut(&mut self) -> &mut Text {
         &mut self.text
+    }
+
+    /// Ask Rosie to open the book at `path` (a file on the device, e.g. under
+    /// `env().books`) after this app exits: writes `open = "<absolute path>"` into the
+    /// request file ([`AppEnv::request_path`]) and returns `Flow::Exit(0)`. Return it from
+    /// `update`. On a write error it logs and returns `Flow::Stay`.
+    pub fn open_in_reader(&mut self, path: impl AsRef<std::path::Path>) -> Flow {
+        match self.write_request("open", path.as_ref()) {
+            Ok(()) => Flow::Exit(0),
+            Err(e) => {
+                eprintln!("rosie-app: open_in_reader: {e}");
+                Flow::Stay
+            }
+        }
+    }
+
+    fn write_request(&self, key: &str, path: &std::path::Path) -> io::Result<()> {
+        let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+        let file = self.env.request_path();
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // A TOML basic string: escape backslash and quote.
+        let v = abs.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(file, format!("{key} = \"{v}\"\n"))
     }
 
     /// The next screen update is a GC16 full refresh (clears ghosting).
@@ -168,6 +213,8 @@ struct Runner<A: RosieApp> {
     last_at: Instant,
     skew_ms: u64,
     next_tick: Option<Instant>,
+    /// Sim: virtual time (ms) of the next tick.
+    vtick: u64,
     exit: Option<i32>,
 }
 
@@ -225,15 +272,36 @@ impl<A: RosieApp> Runner<A> {
         Ok(())
     }
 
-    fn key(&mut self, key: Key) -> io::Result<()> {
-        if let Some(m) = self.app.key(key, &mut self.cx) {
+    fn key(&mut self, key: Key, down: bool, time_ms: u64) -> io::Result<()> {
+        if let Some(m) = self.app.key_event(key, down, time_ms, &mut self.cx) {
             return self.dispatch(m);
         }
-        match key {
-            Key::Home => self.exit = Some(0),
-            Key::Power => self.suspend()?,
-            _ => {}
+        if down {
+            match key {
+                Key::Home => self.exit = Some(0),
+                Key::Power => self.suspend()?,
+                _ => {}
+            }
         }
+        Ok(())
+    }
+
+    /// Sim only: the virtual clock is the script's time. Fire `tick` for every
+    /// `tick_every` that has passed since the last one.
+    fn sim_ticks(&mut self) -> io::Result<()> {
+        let Some(every) = self.app.tick_every() else { return Ok(()) };
+        let every = (every.as_millis() as u64).max(1);
+        let now = self.last_ms + self.skew_ms;
+        let mut n = 0;
+        while self.vtick <= now && self.exit.is_none() && n < 100_000 {
+            self.vtick += every;
+            n += 1;
+            if let Some(m) = self.app.tick(&mut self.cx) {
+                self.dispatch(m)?;
+            }
+        }
+        // A huge wait does not fire a hundred thousand ticks twice.
+        self.vtick = self.vtick.max(now + 1);
         Ok(())
     }
 
@@ -257,12 +325,12 @@ impl<A: RosieApp> Runner<A> {
     /// One wait for input. `false` when the sim script is used up.
     fn step(&mut self) -> io::Result<bool> {
         let deadline = self.rec.next_deadline_ms(self.now_ms()).map(Duration::from_millis);
-        let tick_wait = self.next_tick.map(|t| t.saturating_duration_since(Instant::now()));
+        let sim = self.cx.platform.name == "sim";
+        let tick_wait = self.next_tick.filter(|_| !sim).map(|t| t.saturating_duration_since(Instant::now()));
         let wait = match (deadline, tick_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let sim = self.cx.platform.name == "sim";
         let events = self.cx.platform.input.poll(wait)?;
         if events.is_empty() {
             if let Some(d) = deadline {
@@ -272,6 +340,9 @@ impl<A: RosieApp> Runner<A> {
                 }
                 for g in self.rec.tick(self.now_ms()) {
                     self.gesture(g)?;
+                }
+                if sim {
+                    self.sim_ticks()?;
                 }
                 return Ok(true);
             }
@@ -287,19 +358,28 @@ impl<A: RosieApp> Runner<A> {
             self.last_ms = time_ms;
             self.last_at = Instant::now();
             self.skew_ms = 0;
-            if touch {
+            if is_wait(&ev) {
+                // `wait` in a sim script: time passes, a pending long press may come due.
+                for g in self.rec.tick(self.now_ms()) {
+                    self.gesture(g)?;
+                }
+            } else if touch {
                 for g in self.rec.feed(&ev) {
                     self.gesture(g)?;
                     if self.exit.is_some() {
                         return Ok(true);
                     }
                 }
-            } else if let Event::Key { key, down: true, .. } = ev {
-                self.key(key)?;
+            } else if let Event::Key { key, down, time_ms } = ev {
+                self.key(key, down, time_ms)?;
             }
             if self.exit.is_some() {
                 return Ok(true);
             }
+        }
+        if sim {
+            self.sim_ticks()?;
+            return Ok(true);
         }
         if let (Some(every), Some(t)) = (self.app.tick_every(), self.next_tick) {
             if Instant::now() >= t {
@@ -313,10 +393,26 @@ impl<A: RosieApp> Runner<A> {
     }
 }
 
+/// Time of the first scripted event (see [`parse_script`]); the sim's virtual clock starts here.
+const SCRIPT_START_MS: u64 = 1000;
+
+/// What `wait` in a sim script becomes: a move of a finger that does not exist, stamped
+/// with the new time. It tells the runtime that time passed without ending the script.
+const WAIT_ID: u32 = u32::MAX;
+
+fn wait_marker(time_ms: u64) -> Event {
+    Event::Touch { id: WAIT_ID, phase: TouchPhase::Move, x: -1, y: -1, time_ms }
+}
+
+fn is_wait(e: &Event) -> bool {
+    matches!(e, Event::Touch { id: WAIT_ID, phase: TouchPhase::Move, .. })
+}
+
 /// Run `app` on `platform` until it exits; returns the exit code. In a sim platform
 /// the run also ends (with 0) when the scripted input is used up.
 pub fn run_with<A: RosieApp>(app: A, platform: Platform, env: AppEnv) -> io::Result<i32> {
     let next_tick = app.tick_every().map(|d| Instant::now() + d);
+    let vtick = SCRIPT_START_MS + app.tick_every().map_or(0, |d| d.as_millis() as u64).max(1);
     let mut r = Runner {
         app,
         cx: Ctx::new(platform, env),
@@ -326,6 +422,7 @@ pub fn run_with<A: RosieApp>(app: A, platform: Platform, env: AppEnv) -> io::Res
         last_at: Instant::now(),
         skew_ms: 0,
         next_tick,
+        vtick,
         exit: None,
     };
     r.redraw(Change::Screen)?;
@@ -384,11 +481,15 @@ fn run_env<A: RosieApp>(app: A, env: AppEnv) -> io::Result<i32> {
 /// long X Y           a finger held 600 ms
 /// swipe X0 Y0 X1 Y1  a finger dragged
 /// key NAME           home power back menu enter pageforward pageback
-/// wait MS            time passes
+/// wait MS            time passes (the run goes on; the virtual clock moves and `tick` fires)
 /// ```
+///
+/// The sim's clock is the script's: events carry their times, and after every step the
+/// runtime calls `tick` once per `tick_every` that has passed. A run ends when the script
+/// is used up (also after a trailing `wait`).
 pub fn parse_script(text: &str) -> Result<VecDeque<Vec<Event>>, String> {
     let mut out = VecDeque::new();
-    let mut t: u64 = 1000;
+    let mut t: u64 = SCRIPT_START_MS;
     let touch = |phase, x, y, time_ms| Event::Touch { id: 0, phase, x, y, time_ms };
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -438,7 +539,7 @@ pub fn parse_script(text: &str) -> Result<VecDeque<Vec<Event>>, String> {
             }
             "wait" => {
                 t += num(1)?.max(0) as u64;
-                out.push_back(vec![]);
+                out.push_back(vec![wait_marker(t)]);
             }
             c => return Err(format!("line {}: unknown command {c:?}", n + 1)),
         }

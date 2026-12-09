@@ -8,6 +8,8 @@ pub const ID: &str = "ROSIE_APP_ID";
 pub const DIR: &str = "ROSIE_APP_DIR";
 pub const DATA: &str = "ROSIE_APP_DATA";
 pub const BOOKS: &str = "ROSIE_BOOKS";
+/// File an app writes to ask Rosie for something after it exits (`<data>/request.toml`).
+pub const REQUEST: &str = "ROSIE_REQUEST";
 pub const VERSION: &str = "ROSIE_VERSION";
 pub const PLATFORM: &str = "ROSIE_PLATFORM";
 pub const SIM_ROOT: &str = "ROSIE_SIM_ROOT";
@@ -55,6 +57,17 @@ impl AppEnv {
         }
     }
 
+    /// The request file: `$ROSIE_REQUEST`, else `<data>/request.toml`. See
+    /// `Ctx::open_in_reader`.
+    pub fn request_path(&self) -> PathBuf {
+        std::env::var_os(REQUEST).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| self.default_request_path())
+    }
+
+    /// `<data>/request.toml`: what Rosie sets `ROSIE_REQUEST` to.
+    pub fn default_request_path(&self) -> PathBuf {
+        self.data.join("request.toml")
+    }
+
     /// The variables to set on the child process.
     pub fn to_vars(&self) -> Vec<(&'static str, String)> {
         let p = |p: &PathBuf| p.to_string_lossy().into_owned();
@@ -63,6 +76,7 @@ impl AppEnv {
             (DIR, p(&self.dir)),
             (DATA, p(&self.data)),
             (BOOKS, p(&self.books)),
+            (REQUEST, p(&self.default_request_path())),
             (VERSION, self.rosie_version.clone()),
             (PLATFORM, self.platform.clone()),
         ];

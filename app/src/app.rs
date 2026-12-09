@@ -3,7 +3,7 @@
 use crate::screens;
 use crate::screens::{reader, search};
 use rosie_library::{Book, BookId, Config, Group, Library, Sort, Status, ThumbSizes};
-use rosie_platform::{BatteryState, Event, Key, Platform};
+use rosie_platform::{BatteryState, Event, Platform};
 use rosie_ui::canvas::{Canvas, GreyImage};
 use rosie_ui::gesture::{Dir, Gesture, Recognizer};
 use rosie_ui::refresh::{Change, Planner};
@@ -59,6 +59,8 @@ pub enum Screen {
     Details(BookId),
     Author(String),
     SeriesBooks(String),
+    /// The books of one Calibre collection / tag.
+    CollectionBooks(String),
     Reader(BookId),
     /// The table of contents of the open book.
     Contents(BookId),
@@ -80,10 +82,11 @@ pub enum View {
     List,
     Authors,
     Series,
+    Collections,
 }
 
 impl View {
-    pub const ALL: [View; 4] = [View::Grid, View::List, View::Authors, View::Series];
+    pub const ALL: [View; 5] = [View::Grid, View::List, View::Authors, View::Series, View::Collections];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +103,7 @@ pub enum Msg {
     Read(BookId),
     OpenAuthor(String),
     OpenSeries(String),
+    OpenCollection(String),
     SeeAll,
     SetView(View),
     SetFilter(Filter),
@@ -136,7 +140,7 @@ pub enum Msg {
 impl Msg {
     /// Taps that show no pressed feedback.
     pub fn silent(&self) -> bool {
-        matches!(self, Msg::Dismiss | Msg::Swallow | Msg::ReaderTurn(_) | Msg::ReaderMenu)
+        matches!(self, Msg::Dismiss | Msg::Swallow | Msg::ReaderTurn(_) | Msg::ReaderMenu) || matches!(self, Msg::Readx(m) if m.silent())
     }
 }
 
@@ -193,6 +197,8 @@ pub struct App {
     pub settings: crate::settings::State,
     /// When `Power::suspend` last returned (power-key debounce, `settings::WAKE_IGNORE`).
     pub last_wake: Option<Instant>,
+    /// The button map and press state (`<books>/eros/keymap.toml`, see `crate::keymap`).
+    pub keys: crate::keymap::Keys,
     /// Saved settings (`<data>/settings.txt`), one key prefix per feature.
     pub prefs: crate::prefs::Prefs,
     pub typo: crate::typo::State,
@@ -221,12 +227,14 @@ impl App {
         let (b, wm) = p.light.as_ref().map(|l| l.get()).unwrap_or((60, 40));
         let paths = p.system.paths();
         let lib = open_library(&paths);
-        let prefs = if sim { crate::prefs::Prefs::load(&std::env::temp_dir().join(format!("rosie-sim-prefs-{}", std::process::id()))) } else { crate::prefs::Prefs::load(&paths.data) };
+        let prefs = if sim { crate::prefs::Prefs::load(&paths.data.join("sim")) } else { crate::prefs::Prefs::load(&paths.data) };
+        let mut text = Text::new();
+        text.set_scale(crate::typo::saved_ui_scale(&prefs));
         App {
             lib,
             data_dir: paths.data.clone(),
             cache: RefCell::new(Cache::default()),
-            text: Text::new(),
+            text,
             covers: HashMap::new(),
             thumbs: HashMap::new(),
             reader: None,
@@ -266,6 +274,7 @@ impl App {
             sim,
             battery_fixed: sim.then_some(BatteryState { percent: 76, charging: false }),
             battery: p.battery.as_ref().and_then(|b| b.state()),
+            keys: crate::keymap::Keys::with_map(crate::keymap::load_map(&crate::keymap::file_in(&paths))),
             last_ms: 0,
             last_at: Instant::now(),
             skew_ms: 0,
@@ -380,6 +389,7 @@ impl App {
             Screen::Details(id) => screens::details::view(self, id),
             Screen::Author(name) => screens::library::author_view(self, &name),
             Screen::SeriesBooks(name) => screens::library::series_view(self, &name),
+            Screen::CollectionBooks(name) => screens::library::collection_view(self, &name),
             Screen::Reader(_) => reader::view(self),
             Screen::Contents(_) => reader::contents_view(self),
             Screen::Search => search::view(self),
@@ -402,6 +412,23 @@ impl App {
     }
 
     // ---------------------------------------------------------------- update
+
+    /// Go back one screen without side effects (reader sub-pages).
+    pub(crate) fn pop(&mut self) -> bool {
+        match self.stack.pop() {
+            Some((s, page)) => {
+                self.screen = s;
+                self.page = page;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Page-refresh interval of the panel planner (a book may override the setting).
+    pub fn set_full_every_pages(&mut self, n: u32) {
+        self.planner.set_full_every_pages(n);
+    }
 
     pub(crate) fn push(&mut self, s: Screen) {
         let prev = std::mem::replace(&mut self.screen, s);
@@ -462,6 +489,9 @@ impl App {
                 if was_open { Change::LeaveBook } else { Change::Screen }
             }
             Msg::Back => {
+                if crate::readx::back(self) {
+                    return Change::Content;
+                }
                 if self.sort_open {
                     self.sort_open = false;
                     return Change::Content;
@@ -524,6 +554,10 @@ impl App {
             }
             Msg::OpenSeries(s) => {
                 self.push(Screen::SeriesBooks(s));
+                Change::Screen
+            }
+            Msg::OpenCollection(s) => {
+                self.push(Screen::CollectionBooks(s));
                 Change::Screen
             }
             Msg::SeeAll => {
@@ -607,7 +641,7 @@ impl App {
         if let Some(b) = p.battery.as_ref().and_then(|b| b.state()) {
             self.battery = Some(b);
         }
-        self.time = clock_text(p);
+        self.time = crate::timeset::clock_text(&self.timeset, p);
         self.now = p.clock.unix();
         let mut tree = self.view();
         let (w, h) = (self.canvas.width, self.canvas.height);
@@ -615,7 +649,7 @@ impl App {
         widget::render(&mut tree, &mut self.text, &mut c);
         let plan = self.planner.plan(&self.shown, &c.pixels, change);
         if !plan.is_empty() {
-            p.display.present(&c.frame(), &plan)?;
+            crate::rotate::present(p, self.quick.rotated, &c, &plan)?;
         }
         self.shown.copy_from_slice(&c.pixels);
         self.canvas = c;
@@ -631,7 +665,7 @@ impl App {
         c.invert_rect(r);
         let plan = self.planner.plan_rects(&[r], &c.pixels, Change::Pressed);
         if !plan.is_empty() {
-            p.display.present(&c.frame(), &plan)?;
+            crate::rotate::present(p, self.quick.rotated, &c, &plan)?;
         }
         self.shown = c.pixels;
         self.pressed = Some(r);
@@ -645,7 +679,7 @@ impl App {
         };
         let plan = self.planner.plan_rects(&[r], &self.canvas.pixels, Change::Pressed);
         if !plan.is_empty() {
-            p.display.present(&self.canvas.frame(), &plan)?;
+            crate::rotate::present(p, self.quick.rotated, &self.canvas, &plan)?;
         }
         self.shown.copy_from_slice(&self.canvas.pixels);
         Ok(())
@@ -716,6 +750,12 @@ impl App {
             Gesture::Swipe { dir, y, .. } => match dir {
                 Dir::Left => self.dispatch(p, Msg::PageNext)?,
                 Dir::Right => self.dispatch(p, Msg::PagePrev)?,
+                Dir::Up | Dir::Down if crate::readx::pannable(self) => {
+                    let dy = if dir == Dir::Up { 1 } else { -1 };
+                    if let Some(c) = crate::readx::pan(self, 0, dy) {
+                        self.redraw(p, c)?;
+                    }
+                }
                 // From the top edge: the quick settings, on any screen.
                 Dir::Down if y < QUICK_EDGE && !self.quick.open => self.dispatch(p, Msg::Quick(crate::quick::Msg::Toggle))?,
                 Dir::Up if self.quick.open => self.dispatch(p, Msg::Quick(crate::quick::Msg::Close))?,
@@ -725,19 +765,6 @@ impl App {
         Ok(())
     }
 
-    fn key(&mut self, p: &mut Platform, key: Key) -> io::Result<()> {
-        let m = match key {
-            Key::PageForward => Msg::PageNext,
-            Key::PageBack => Msg::PagePrev,
-            Key::Back => Msg::Back,
-            Key::Home => Msg::Tab(Tab::Home),
-            Key::Menu => Msg::Quick(crate::quick::Msg::Toggle),
-            Key::Power => return crate::settings::power_key(self, p),
-            _ => return Ok(()),
-        };
-        self.dispatch(p, m)
-    }
-
     fn now_ms(&self) -> u64 {
         self.last_ms + self.last_at.elapsed().as_millis() as u64 + self.skew_ms
     }
@@ -745,7 +772,9 @@ impl App {
     /// Handle one batch of input (or a timeout). `false` when nothing happened and
     /// nothing is pending: the sim script is exhausted.
     pub fn step(&mut self, p: &mut Platform, timeout: Option<Duration>) -> io::Result<bool> {
-        let deadline = self.rec.next_deadline_ms(self.now_ms()).map(Duration::from_millis);
+        let kctx = crate::keymap::context(&self.screen);
+        let now = self.now_ms();
+        let deadline = [self.rec.next_deadline_ms(now), self.keys.next_deadline_ms(now, kctx)].into_iter().flatten().min().map(Duration::from_millis);
         let wait = match (timeout, deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -760,13 +789,19 @@ impl App {
                 self.skew_ms += d.as_millis() as u64;
             }
             let gestures = self.rec.tick(self.now_ms());
-            let any = !gestures.is_empty();
+            let mut any = !gestures.is_empty();
             for g in gestures {
                 self.gesture(p, g)?;
+            }
+            let kctx = crate::keymap::context(&self.screen);
+            for a in self.keys.tick(self.now_ms(), kctx) {
+                any = true;
+                crate::keymap::run(self, p, a)?;
             }
             return Ok(any);
         }
         for ev in events {
+            let ev = crate::rotate::event(self.quick.rotated, self.canvas.width, self.canvas.height, ev);
             match ev {
                 Event::Touch { time_ms, .. } => {
                     self.last_ms = time_ms;
@@ -780,8 +815,9 @@ impl App {
                     self.last_ms = time_ms;
                     self.last_at = Instant::now();
                     self.skew_ms = 0;
-                    if down {
-                        self.key(p, key)?;
+                    let kctx = crate::keymap::context(&self.screen);
+                    for a in self.keys.feed(key, down, time_ms, kctx) {
+                        crate::keymap::run(self, p, a)?;
                     }
                 }
             }
@@ -792,6 +828,7 @@ impl App {
     /// Draw the first screen and handle input forever.
     pub fn run(&mut self, p: &mut Platform) -> io::Result<()> {
         crate::settings::refresh(self, p);
+        crate::quick::start(self, p);
         self.redraw(p, Change::Screen)?;
         loop {
             let timeout = self.wants_tick().then_some(TICK);

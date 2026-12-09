@@ -116,6 +116,7 @@ fn full_session_with_password_sync_and_books() {
     for lpath in ["Author One/Alpha - Author One.epub", "beta.pdf"] {
         assert!(events.contains(&Event::BookReceived { lpath: lpath.into() }), "{events:?}");
     }
+    assert!(events.iter().any(|e| matches!(e, Event::Receiving { title, index: 1, total } if title == "Alpha" && *total >= 1)), "{events:?}");
     assert!(events.contains(&Event::MetadataUpdated { lpath: "beta.pdf".into() }));
     assert!(events.contains(&Event::BookDeleted { lpath: "beta.pdf".into() }));
     assert_eq!(events.last(), Some(&Event::Disconnected));
@@ -148,6 +149,12 @@ fn full_session_with_password_sync_and_books() {
     assert_eq!(store.read_state("seed.epub").unwrap().progress, Some(0.5));
 
     assert!(!dir.join("beta.pdf").exists());
+    // The files other Calibre-aware readers expect in the books root.
+    let mc: Value = serde_json::from_slice(&std::fs::read(dir.join("metadata.calibre")).unwrap()).unwrap();
+    let mc = mc.as_array().unwrap();
+    assert!(mc.iter().any(|b| b["lpath"] == "Author One/Alpha - Author One.epub" && b["series"] == "Saga"), "{mc:?}");
+    assert!(!mc.iter().any(|b| b["lpath"] == "beta.pdf"));
+    assert!(dir.join(".driveinfo.calibre").is_file());
     let info = store.device_info().unwrap();
     assert_eq!(info["device_name"], "My Rosie");
     assert!(info["device_store_uuid"].as_str().unwrap().len() >= 32);
