@@ -417,7 +417,8 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
             _ => break,
         }
     }
-    // TODO(keymap): crate::keymap::reload(app, p) once app/src/keymap.rs exists.
+    // An app (Buttons) may have changed the keymap: apply it now, not after a restart.
+    crate::keymap::reload(app, p);
     open_request(app, &request);
 }
 
