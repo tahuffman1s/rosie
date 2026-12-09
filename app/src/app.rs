@@ -115,6 +115,8 @@ pub enum Msg {
     Brightness(u8),
     Warmth(u8),
     CycleFull,
+    /// Step the auto-sleep delay (Settings > Display).
+    CycleSleep,
     OpenSearch,
     /// A key of the on-screen keyboard (Search).
     Key(rosie_ui::widget::KeyPress),
@@ -213,6 +215,8 @@ pub struct App {
     pub apps: crate::apps::State,
     pub readx: crate::readx::State,
     pub sd: crate::sd::State,
+    /// USB drive mode (`crate::usb`).
+    pub usb: crate::usb::State,
 
     /// Status bar clock, from `Platform::clock` (set on every redraw).
     time: String,
@@ -223,7 +227,9 @@ pub struct App {
     battery: Option<BatteryState>,
     last_ms: u64,
     last_at: Instant,
-    skew_ms: u64,
+    pub(crate) skew_ms: u64,
+    /// `now_ms()` of the last input or wake (auto-sleep counts from here, see `crate::idle`).
+    pub(crate) idle_from: u64,
 }
 
 impl App {
@@ -277,6 +283,7 @@ impl App {
             apps: crate::apps::State::new(p, &prefs),
             readx: crate::readx::State::new(p, &prefs),
             sd: crate::sd::State::new(p),
+            usb: crate::usb::State::new(p),
             prefs,
             time: clock_text(p),
             now: p.clock.unix(),
@@ -287,10 +294,20 @@ impl App {
             last_ms: 0,
             last_at: Instant::now(),
             skew_ms: 0,
+            idle_from: 0,
         }
     }
 
     // ---------------------------------------------------------------- queries
+
+    /// Use `lib` from now on and return the old library (USB drive mode closes the files
+    /// of the real one while the storage is exported). Cached results and covers go.
+    pub(crate) fn swap_library(&mut self, lib: Library) -> Library {
+        self.changed();
+        self.covers.clear();
+        self.thumbs.clear();
+        std::mem::replace(&mut self.lib, lib)
+    }
 
     /// Forget cached query results (after a change to the library).
     pub fn changed(&mut self) {
@@ -392,6 +409,10 @@ impl App {
 
     pub fn view(&mut self) -> El<Msg> {
         self.paged.set(None);
+        // Exported to a computer: only this page, nothing of the library.
+        if self.usb.locked() {
+            return crate::usb::page(self);
+        }
         let mut root = match self.screen.clone() {
             Screen::Root(Tab::Home) => screens::home::view(self),
             Screen::Root(Tab::Library) => screens::library::view(self),
@@ -418,7 +439,7 @@ impl App {
         if self.quick.open {
             root = crate::quick::overlay(self, root);
         }
-        root
+        crate::usb::overlay_over(self, root)
     }
 
     // ---------------------------------------------------------------- update
@@ -644,6 +665,10 @@ impl App {
             }
             // Routed by `dispatch` (they need the platform).
             Msg::Set(_) | Msg::Typo(_) | Msg::Quick(_) | Msg::Timeset(_) | Msg::Cal(_) | Msg::Apps(_) | Msg::Readx(_) => Change::Content,
+            Msg::CycleSleep => {
+                crate::idle::cycle(self);
+                Change::Content
+            }
             Msg::CycleFull => {
                 self.full_cycle = (self.full_cycle + 1) % FULL_CYCLE.len();
                 self.planner.set_full_every_pages(self.full_every());
@@ -728,6 +753,10 @@ impl App {
         if matches!(msg, Msg::Swallow) {
             return self.unpress(p);
         }
+        // While the storage is exported only the USB page's own taps work.
+        if self.usb.locked() && !matches!(msg, Msg::Set(crate::settings::Msg::Usb(_))) {
+            return self.unpress(p);
+        }
         let mut msg = msg;
         let routed = match std::mem::replace(&mut msg, Msg::Swallow) {
             Msg::Set(m) => Some(crate::settings::update(self, p, m)?),
@@ -793,7 +822,7 @@ impl App {
             Gesture::Swipe { dir, y, .. } => match dir {
                 Dir::Left => self.dispatch(p, Msg::PageNext)?,
                 Dir::Right => self.dispatch(p, Msg::PagePrev)?,
-                Dir::Up | Dir::Down if crate::readx::pannable(self) => {
+                Dir::Up | Dir::Down if !self.usb.locked() && crate::readx::pannable(self) => {
                     let dy = if dir == Dir::Up { 1 } else { -1 };
                     if let Some(c) = crate::readx::pan(self, 0, dy) {
                         self.redraw(p, c)?;
@@ -808,7 +837,7 @@ impl App {
         Ok(())
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(crate) fn now_ms(&self) -> u64 {
         self.last_ms + self.last_at.elapsed().as_millis() as u64 + self.skew_ms
     }
 
@@ -843,6 +872,8 @@ impl App {
             }
             return Ok(any);
         }
+        // Any input restarts the auto-sleep countdown.
+        self.idle_from = self.now_ms();
         for ev in events {
             let ev = crate::rotate::event(self.quick.rotated, self.canvas.width, self.canvas.height, ev);
             match ev {
@@ -850,6 +881,7 @@ impl App {
                     self.last_ms = time_ms;
                     self.last_at = Instant::now();
                     self.skew_ms = 0;
+                    self.idle_from = self.now_ms();
                     for g in self.rec.feed(&ev) {
                         self.gesture(p, g)?;
                     }
@@ -858,6 +890,7 @@ impl App {
                     self.last_ms = time_ms;
                     self.last_at = Instant::now();
                     self.skew_ms = 0;
+                    self.idle_from = self.now_ms();
                     let kctx = crate::keymap::context(&self.screen);
                     for a in self.keys.feed(key, down, time_ms, kctx) {
                         crate::keymap::run(self, p, a)?;
@@ -893,8 +926,19 @@ impl App {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            let timeout = match (timeout, crate::usb::poll_timeout(self)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            // The status bar clock (next minute) and the auto-sleep deadline are the only
+            // timers an idle reader needs.
+            let timeout = match (timeout, crate::idle::next_wake(self, p)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.step(p, timeout)?;
             self.tick(p)?;
+            crate::idle::tick(self, p)?;
         }
     }
 
@@ -912,7 +956,7 @@ impl App {
     /// Let every feature look at its background work; redraw once if any asks.
     pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
         let mut change: Option<Change> = None;
-        for f in [crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick] {
+        for f in [crate::usb::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick] {
             if let Some(c) = f(self, p)? {
                 change = Some(match change {
                     Some(Change::Screen) | None => c,
@@ -934,7 +978,7 @@ fn clock_text(p: &Platform) -> String {
 
 /// Opens the library under the platform's paths and scans it; if the data folder cannot
 /// be used, falls back to a temporary one (books still show, state is lost at reboot).
-fn open_library(paths: &rosie_platform::Paths, sources: (Vec<PathBuf>, Vec<PathBuf>)) -> Library {
+pub(crate) fn open_library(paths: &rosie_platform::Paths, sources: (Vec<PathBuf>, Vec<PathBuf>)) -> Library {
     let try_open = |data: &Path| -> Option<Library> {
         std::fs::create_dir_all(data).ok()?;
         let cfg = Config {

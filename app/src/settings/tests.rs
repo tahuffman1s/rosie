@@ -348,8 +348,7 @@ fn reboot_to_fel_needs_the_confirm_sheet() {
 fn ssh_switch_and_screen_test() {
     let mut r = Rig::new();
     r.open(Page::Developer);
-    r.tap_set(Msg::Dev(dev::Msg::ToggleSsh));
-    assert!(r.p.system.ssh_enabled());
+    r.tap_set(Msg::Dev(dev::Msg::ToggleSshWifi));
     assert_eq!(r.app.settings.dev.ip.as_deref(), Some("192.168.1.42"));
     r.key(Key::Back);
     r.open(Page::Developer);
@@ -426,6 +425,32 @@ fn wifi_on_off_is_remembered_across_restarts() {
     crate::quick::start(&mut app3, &mut r.p);
     assert!(!r.p.wifi.as_ref().unwrap().enabled());
     assert_eq!(app3.prefs.str("wifi.on"), Some("true"));
+}
+
+#[test]
+fn ssh_over_wifi_toggle_states() {
+    let mut r = Rig::new();
+    r.open(Page::Developer);
+    // Default off, no key file: the toggle is refused with the reason, nothing is saved.
+    assert!(!r.app.settings.dev.ssh_wifi.on && !r.app.settings.dev.ssh_wifi.keys);
+    r.tap_set(Msg::Dev(dev::Msg::ToggleSshWifi));
+    assert!(!r.p.system.ssh_wifi().on);
+    assert!(r.app.settings.dev.note.as_deref().unwrap().contains("authorized_keys"));
+    // A key file appears (comments do not count), then the toggle turns it on and off.
+    let keys = r.dir.path().join("books/eros/ssh");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("authorized_keys"), "# nothing\n").unwrap();
+    r.tap_set(Msg::Dev(dev::Msg::ToggleSshWifi));
+    assert!(!r.p.system.ssh_wifi().on);
+    std::fs::write(keys.join("authorized_keys"), "ssh-ed25519 AAAA me@pc\n").unwrap();
+    r.tap_set(Msg::Dev(dev::Msg::ToggleSshWifi));
+    assert!(r.p.system.ssh_wifi().on && r.app.settings.dev.ssh_wifi.on);
+    assert_eq!(std::fs::read_to_string(r.dir.path().join("books/eros/ssh-wifi")).unwrap(), "on\n");
+    assert!(r.st.borrow().led_log.contains(&"ssh-wifi on".to_string()));
+    r.tap_set(Msg::Dev(dev::Msg::ToggleSshWifi));
+    assert!(!r.p.system.ssh_wifi().on);
+    // Search finds it.
+    assert!(super::search::search("ssh over").iter().any(|&i| super::search::TABLE[i].name == "SSH over Wi-Fi"));
 }
 
 #[test]

@@ -62,11 +62,14 @@ pub const TABLE: &[Item] = &[
     Item { name: "Full refresh every", section: "Display", keywords: "refresh ghosting flash pages screen", root: true, target: || AppMsg::CycleFull },
     Item { name: "Boot logo", section: "Display", keywords: "startup image splash picture", root: true, target: || open(Page::Images(Kind::Logo)) },
     Item { name: "Sleep image", section: "Display", keywords: "standby screensaver picture cover", root: true, target: || open(Page::Images(Kind::Sleep)) },
+    Item { name: "Sleep after", section: "Display", keywords: "auto sleep idle minutes timeout power screen off", root: true, target: || AppMsg::CycleSleep },
     Item { name: "Storage", section: "Device", keywords: "sd card microsd eject unmount internal memory space free disk", root: true, target: || open(Page::Storage) },
+    Item { name: "USB connection", section: "Device", keywords: "usb drive computer cable connect charge only mass storage pc books transfer", root: true, target: || AppMsg::Set(SMsg::Usb(crate::usb::Msg::CycleMode)) },
     Item { name: "Eject SD card", section: "Device", keywords: "sd microsd unmount remove safely storage", root: false, target: || open(Page::Storage) },
     Item { name: "Status light", section: "Device", keywords: "led charging indicator storage activity blink off", root: true, target: || open(Page::StatusLight) },
     Item { name: "Device info", section: "Device", keywords: "about model serial memory storage battery version kernel", root: true, target: || open(Page::DeviceInfo) },
     Item { name: "System update", section: "Device", keywords: "upgrade eros release install firmware", root: true, target: || open(Page::Update) },
+    Item { name: "SSH over Wi-Fi", section: "Device", keywords: "ssh remote access wireless key login authorized_keys developer", root: false, target: || open(Page::Developer) },
     Item { name: "Developer", section: "Device", keywords: "dev tools logs screen test reboot recovery fel", root: true, target: || open(Page::Developer) },
 ];
 

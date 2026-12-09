@@ -161,6 +161,8 @@ struct Wireless {
     tx: Sender<WMsg>,
     rx: Receiver<WMsg>,
     running: bool,
+    /// USB drive mode is on: no sessions, no downloads (the storage is the computer's).
+    paused: bool,
     ids: HashMap<String, BookId>,
     before: HashMap<String, bool>,
 }
@@ -238,6 +240,7 @@ impl State {
                 tx,
                 rx,
                 running: false,
+                paused: false,
                 ids: HashMap::new(),
                 before: HashMap::new(),
             },
@@ -356,6 +359,10 @@ fn reading_states(app: &App, root: &Path) -> (Vec<(String, ReadState)>, HashMap<
 
 fn start_wireless(app: &mut App) {
     if app.cal.wl.running {
+        return;
+    }
+    if app.cal.wl.paused {
+        app.cal.wl.error = Some("Not while connected to a computer".into());
         return;
     }
     if app.cal.srv.dl.is_some() {
@@ -601,6 +608,10 @@ fn start_download(app: &mut App, id: u64) {
     if app.cal.srv.dl.is_some() {
         return;
     }
+    if app.cal.wl.paused {
+        app.cal.srv.notice = Some("Not while connected to a computer".into());
+        return;
+    }
     if app.cal.wl.phase == Phase::Connected {
         app.cal.srv.notice = Some("Disconnect from Calibre first".into());
         return;
@@ -765,6 +776,11 @@ fn pending_server(app: &App) -> bool {
 }
 
 /// True while this feature needs `tick` about once a second (background work).
+/// A Calibre session is running (keeps the device awake).
+pub fn syncing(app: &App) -> bool {
+    app.cal.wl.running
+}
+
 pub fn wants_tick(app: &App) -> bool {
     let w = &app.cal.wl;
     w.running || pending_server(app) || (auto(app) && app.wifi_on && !w.user_stopped)
@@ -777,12 +793,36 @@ pub fn tick(app: &mut App, _p: &mut Platform) -> io::Result<Option<Change>> {
     changed |= poll_server(app);
     feed_server(app);
     let w = &app.cal.wl;
-    if auto(app) && app.wifi_on && !w.running && !w.user_stopped && w.last_try.map_or(true, |t| t.elapsed() >= RETRY_AUTO) {
+    if auto(app) && app.wifi_on && !w.running && !w.user_stopped && !w.paused && w.last_try.map_or(true, |t| t.elapsed() >= RETRY_AUTO) {
         start_wireless(app);
         changed = true;
     }
     let visible = matches!(app.screen, Screen::Cal(_));
     Ok((changed && visible).then_some(Change::Content))
+}
+
+/// USB drive mode starts: stop the wireless session and a download (without counting it as
+/// the user's stop, so auto-connect resumes later), refuse new ones, and wait for the
+/// threads to let go of the books folder (a few seconds at most).
+pub fn usb_quiesce(app: &mut App) {
+    app.cal.wl.paused = true;
+    app.cal.wl.stop.store(true, Ordering::Relaxed);
+    app.cal.wl.phase = Phase::Idle;
+    app.cal.wl.receiving = None;
+    app.cal.srv.dl_stop.store(true, Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_secs(5);
+    while (app.cal.wl.running || app.cal.srv.dl.is_some()) && Instant::now() < until {
+        poll_wireless(app);
+        poll_server(app);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// USB drive mode ended: sessions and downloads are allowed again (auto-connect retries
+/// on its own).
+pub fn usb_resume(app: &mut App) {
+    app.cal.wl.paused = false;
+    app.cal.wl.last_try = None;
 }
 
 /// Rows this feature adds to the Settings tab (a section title and nav rows).

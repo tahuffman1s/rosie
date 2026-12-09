@@ -533,3 +533,82 @@ fn extra_root_appears_hides_and_keeps_state() {
     assert!(lib.book(card.id).is_err());
     assert_eq!(titles(&lib.all(Sort::Title).unwrap()), ["Internal One", "Other"]);
 }
+
+/// What Calibre's USB driver (the eros plugin) leaves on a drive: `metadata.calibre` with
+/// lpaths relative to the drive root, collections, a thumbnail entry, and a cover next to
+/// the book under its name.
+#[test]
+fn calibre_usb_drive_metadata_collections_and_covers() {
+    use base64::Engine;
+    let e = env();
+    let sd = e._tmp.path().join("sd");
+    // Internal drive: one book with a sidecar cover, one with only a metadata thumbnail,
+    // one Calibre knows nothing about.
+    std::fs::write(e.books.join("one.txt"), "hello").unwrap();
+    std::fs::write(e.books.join("one.jpg"), jpeg(40, 60)).unwrap();
+    std::fs::create_dir_all(e.books.join("Shelf")).unwrap();
+    std::fs::write(e.books.join("Shelf/two.txt"), "hello").unwrap();
+    std::fs::write(e.books.join("plain.txt"), "hello").unwrap();
+    let thumb = base64::engine::general_purpose::STANDARD.encode(png(20, 100, [0, 0, 0]));
+    std::fs::write(
+        e.books.join("metadata.calibre"),
+        format!(
+            r#"[
+          {{"lpath":"one.txt","title":"Calibre One","title_sort":"One, Calibre","authors":["Ann","Bob"],"series":"Saga","series_index":2.5,
+            "tags":["fantasy"],"device_collections":["Favourites","fantasy"],"uuid":"u1","thumbnail":null}},
+          {{"lpath":"Shelf/two.txt","title":"Calibre Two","authors":["Cy"],"tags":[],"device_collections":["To read"],
+            "thumbnail":[20,100,"{thumb}"]}}
+        ]"#
+        ),
+    )
+    .unwrap();
+    // The SD card has its own file, with lpaths relative to the card.
+    std::fs::create_dir_all(sd.join("Cards")).unwrap();
+    std::fs::write(sd.join("Cards/three.txt"), "hello").unwrap();
+    std::fs::write(sd.join("metadata.calibre"), r#"[{"lpath":"Cards/three.txt","title":"Calibre Three","authors":["Di"],"tags":["card"]}]"#).unwrap();
+    let mut lib = open(&e);
+    lib.set_sources(vec![sd.clone()], vec![]);
+    assert_eq!(lib.scan().unwrap().added, 4);
+
+    let one = by_title(&lib, "Calibre One");
+    assert_eq!(one.sort_title, "One, Calibre");
+    assert_eq!(one.authors, ["Ann", "Bob"]);
+    assert_eq!(one.series, Some(Series { name: "Saga".into(), index: Some(2.5) }));
+    assert_eq!(one.tags, ["fantasy", "Favourites"]);
+    let g = image::open(one.cover_thumb.unwrap()).unwrap(); // the 40x60 sidecar
+    assert_eq!((g.width(), g.height()), (30, 45));
+
+    let two = by_title(&lib, "Calibre Two");
+    assert_eq!(two.tags, ["To read"]);
+    let g = image::open(two.cover_thumb.unwrap()).unwrap(); // from the thumbnail entry (20x100)
+    assert_eq!((g.width(), g.height()), (9, 45));
+
+    let three = by_title(&lib, "Calibre Three");
+    assert_eq!((three.authors.clone(), three.tags.clone()), (vec!["Di".to_string()], vec!["card".to_string()]));
+
+    // Not in Calibre's list: falls back to the file name (embedded metadata: none for txt).
+    assert!(lib.all(Sort::Title).unwrap().iter().any(|b| b.title == "plain"));
+    assert_eq!(lib.by_tag("Favourites").unwrap().len(), 1);
+
+    // Calibre changes collections later: an unchanged book picks it up.
+    std::fs::write(
+        e.books.join("metadata.calibre"),
+        r#"[{"lpath":"one.txt","title":"Calibre One","authors":["Ann"],"tags":["fantasy"],"device_collections":["Done"]}]"#,
+    )
+    .unwrap();
+    assert_eq!(lib.scan().unwrap().updated, 1);
+    assert_eq!(lib.by_tag("Done").unwrap().len(), 1);
+    assert!(lib.by_tag("Favourites").unwrap().is_empty());
+}
+
+#[test]
+fn wireless_cover_folder_is_used() {
+    let e = env();
+    std::fs::create_dir_all(e.books.join(".covers/Ann")).unwrap();
+    std::fs::create_dir_all(e.books.join("Ann")).unwrap();
+    std::fs::write(e.books.join("Ann/b.txt"), "hello").unwrap();
+    std::fs::write(e.books.join(".covers/Ann/b.txt.jpg"), jpeg(40, 60)).unwrap();
+    let mut lib = open(&e);
+    lib.scan().unwrap();
+    assert!(by_title(&lib, "b").cover_thumb.is_some());
+}

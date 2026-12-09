@@ -223,15 +223,14 @@ impl Inner {
     fn gather(
         &self,
         f: &Found,
-        calibre: &HashMap<String, Meta>,
+        calibre: &HashMap<PathBuf, Meta>,
         sole_in_dir: bool,
     ) -> (Meta, bool, Option<Vec<u8>>) {
         let ex = meta::read_book(&f.path, f.format);
         let failed = ex.meta.is_none();
         let dir = f.path.parent().unwrap_or(&self.config.books_dir);
-        let rel = f.path.strip_prefix(&self.config.books_dir).unwrap_or(&f.path);
-        let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-        let mut m = calibre.get(&rel).cloned().unwrap_or_default();
+        let mut m = calibre.get(&f.path).cloned().unwrap_or_default();
+        let thumbnail = m.thumbnail.take();
         if sole_in_dir {
             if let Some(o) = std::fs::read_to_string(dir.join("metadata.opf")).ok().and_then(|x| meta::parse_opf(&x)) {
                 m.fill_from(o.meta);
@@ -244,18 +243,31 @@ impl Inner {
             m.sort_title = Some(meta::derive_sort_title(&title));
         }
         m.title = Some(title);
-        let cover = if sole_in_dir { cover::dir_cover(dir) } else { None }.or(ex.cover);
+        // Covers, best first: next to the book under its name (Calibre USB plugin), the
+        // book folder's cover.jpg, Calibre's stored cover (wireless, then the metadata
+        // file's thumbnail), the one inside the book.
+        let root = self.root_of(&f.path);
+        let cover = cover::sidecar_cover(&f.path)
+            .or_else(|| if sole_in_dir { cover::dir_cover(dir) } else { None })
+            .or_else(|| cover::wireless_cover(root, &f.path))
+            .or(thumbnail)
+            .or(ex.cover);
         (m, failed, cover)
     }
 
+    /// The library root (books folder or an extra root) that holds `path`.
+    fn root_of(&self, path: &Path) -> &Path {
+        self.extra
+            .iter()
+            .chain(std::iter::once(&self.config.books_dir))
+            .find(|r| path.starts_with(r))
+            .map(|r| r.as_path())
+            .unwrap_or(&self.config.books_dir)
+    }
+
     /// Applies the sidecar's fields to an unchanged book; true when anything differed.
-    fn apply_calibre_update(&mut self, id: i64, path: &Path, calibre: &HashMap<String, Meta>) -> Result<bool> {
-        if calibre.is_empty() {
-            return Ok(false);
-        }
-        let rel = path.strip_prefix(&self.config.books_dir).unwrap_or(path);
-        let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-        let Some(m) = calibre.get(&rel) else { return Ok(false) };
+    fn apply_calibre_update(&mut self, id: i64, path: &Path, calibre: &HashMap<PathBuf, Meta>) -> Result<bool> {
+        let Some(m) = calibre.get(path) else { return Ok(false) };
         let authors = (!m.authors.is_empty()).then(|| serde_json::to_string(&m.authors).unwrap_or_default());
         let tags = (!m.tags.is_empty()).then(|| serde_json::to_string(&m.tags).unwrap_or_default());
         let n = self.conn.execute(
@@ -294,7 +306,10 @@ impl Inner {
         for f in &found {
             *per_dir.entry(f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()).or_default() += 1;
         }
-        let calibre = meta::load_calibre(&self.config.books_dir);
+        let mut calibre = meta::load_calibre(&self.config.books_dir);
+        for root in &self.extra {
+            calibre.extend(meta::load_calibre(root));
+        }
         let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
         {
             let mut st = self.conn.prepare("SELECT path, id, mtime, size FROM books")?;

@@ -28,7 +28,7 @@ reader takes .ewf or .wbf by magic (default still .wbf). Tests:
 New traits (lib.rs): `Clock`, `Wifi`, `System`, `Power::reboot_to` / `suspend`.
 
 - `eros/wifi_adapter.rs`: `ErosWifi` over `WpaCtrl` (lazy socket, radio by rfkill or `EROS_WIFI_ON_CMD`/`OFF_CMD`, DHCP started once per association, wrong password seen as `TEMP-DISABLED`, join timeout 40 s). In `open()` when `wlan0` exists.
-- `eros/system.rs`: `ErosClock` (offset in `<data>/utc_offset`, `set_unix` = clock_settime + RTC_SET_TIME), `ErosSystem` (info from /proc and /sys under `EROS_SYS_ROOT`, logs from /var/log/messages else klogctl, dropbear via pidfile, choice in `<data>/ssh-enabled`, restored in `open()`).
+- `eros/system.rs`: `ErosClock` (offset in `<data>/utc_offset`, `set_unix` = clock_settime + RTC_SET_TIME), `ErosSystem` (info from /proc and /sys under `EROS_SYS_ROOT`, logs from /var/log/messages else klogctl, ssh over Wi-Fi via `eros-ssh`).
 - `eros/power.rs`: `reboot_to(Fel)` = RTC GP2 `0x5aa5a55a`; `Recovery` = RTC GP5 `0x52435652` (what stage 2's menu writes; the kernel's early init that reads it is not in the eros repo yet); both via `EROS_DEVMEM`, then the normal reboot. `suspend` writes `freeze` to `/sys/power/state`.
 - `sim.rs`: full Platform (light 60/40, battery 76 %, recording `SimState::power_log`, `SimState::wifi` knobs, fixed device info and 30 log lines). Sim Wi-Fi: `disconnect`/`forget` of the current network give Disconnected (not Off); only `set_enabled(false)` gives Off.
 - Env variables: table in `eros.rs`. Not tried on the device.

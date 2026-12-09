@@ -389,12 +389,19 @@ pub struct DeviceInfo {
     pub serial: Option<String>,
 }
 
+/// State of the SSH over Wi-Fi switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SshWifi {
+    pub on: bool,
+    pub keys: bool,
+}
+
+/// Why SSH over Wi-Fi cannot be turned on.
+pub const SSH_NO_KEYS: &str = "No authorized_keys file";
+
 pub trait System {
     fn paths(&self) -> Paths;
     fn info(&self) -> DeviceInfo;
-    fn ssh_enabled(&self) -> bool;
-    /// Start or stop the SSH server (eros: dropbear), and keep the choice across boots.
-    fn set_ssh(&mut self, on: bool) -> io::Result<()>;
     /// The last `max` lines of the system log (oldest first).
     fn logs(&self, max: usize) -> Vec<String>;
 
@@ -420,6 +427,31 @@ pub trait System {
     /// (total, free) bytes of the file system at `path`.
     fn space(&self, path: &Path) -> Option<(u64, u64)> {
         storage::space(path)
+    }
+    /// USB drive mode: what `/run/eros/usb` says; `None` on a platform without it.
+    /// Cheap (a small file read), so it can be polled.
+    fn usb_state(&self) -> Option<storage::UsbState> {
+        None
+    }
+    /// Export the internal storage and the SD card to the computer (eros:
+    /// `eros-usbdrive connect`, which syncs and unmounts them first). The error text is
+    /// the reason (a busy file system).
+    fn usb_connect(&mut self) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// Stop exporting and mount the storage again (`eros-usbdrive disconnect`).
+    fn usb_disconnect(&mut self) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// SSH over Wi-Fi: the saved choice (`<books>/eros/ssh-wifi`, off by default) and whether
+    /// a key file (`<books>/eros/ssh/authorized_keys`, at least one key) exists.
+    fn ssh_wifi(&self) -> SshWifi {
+        SshWifi::default()
+    }
+    /// Save the choice and apply it (eros: `eros-ssh apply`). Turning it on without a key
+    /// file is refused with the reason as the error text; the choice then stays off.
+    fn set_ssh_wifi(&mut self, _on: bool) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
     /// What the status light shows (missing or garbage file: `Charging`).
     fn status_light(&self) -> storage::StatusLight {

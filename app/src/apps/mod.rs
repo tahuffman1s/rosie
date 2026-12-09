@@ -44,10 +44,12 @@ type E = El<AppMsg>;
 pub const STORE_BASE: &str = "https://github.com/tahuffman1s/rosie-apps/releases/latest/download";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const COLS: usize = 3;
-const TILE_GAP: i32 = 24;
+const COLS: usize = 4;
+const TILE_GAP: i32 = 16;
 const ICON_PX: u32 = 144;
-const TILE_H: u32 = 232;
+/// Icon in the grid (khome-like); the details pages show `ICON_PX`.
+const GRID_ICON_PX: u32 = 104;
+const TILE_H: u32 = 176;
 
 /// What the store screen shows.
 pub enum Load {
@@ -564,9 +566,9 @@ fn main_view(app: &mut App) -> E {
     let cw = ((825 - 2 * MARGIN - (COLS as i32 - 1) * TILE_GAP) / COLS as i32) as u32;
     let mut cells: Vec<E> = Vec::new();
     for i in 0..n {
-        let g = app.apps.app_icon(i, ICON_PX);
+        let g = app.apps.app_icon(i, GRID_ICON_PX);
         let (id, name) = (app.apps.list[i].manifest.id.clone(), app.apps.list[i].manifest.name.clone());
-        let col = column(vec![icon_el(g, ICON_PX), gap(S as u32), label(name, LABEL).lines(2).center().el()]).cross(Cross::Center);
+        let col = column(vec![icon_el(g, GRID_ICON_PX), gap(S as u32), label(name, LABEL).lines(2).center().el()]).cross(Cross::Center);
         cells.push(sized(Some(cw), Some(TILE_H), tappable(col.el(), AppMsg::Apps(Msg::Launch(id.clone()))).on_long(AppMsg::Apps(Msg::Sheet(id))).el()).el());
     }
     let grid = crate::screens::paged_list(app).items(cells).grid(COLS, TILE_GAP, M).padding((M, MARGIN, 0, MARGIN));

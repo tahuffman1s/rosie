@@ -243,6 +243,13 @@ impl StatusLight {
 }
 
 /// (total, free) bytes of the file system holding `path` (`statvfs`).
+/// True when the key file has at least one line that is not blank or a comment.
+pub fn has_ssh_keys(p: &Path) -> bool {
+    std::fs::read_to_string(p)
+        .map(|t| t.lines().any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')))
+        .unwrap_or(false)
+}
+
 pub fn space(path: &Path) -> Option<(u64, u64)> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: a zeroed statvfs is a valid out-parameter.
@@ -256,6 +263,52 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
 
 /// The message of a refused eject (the card is in use).
 pub const SD_BUSY: &str = "SD card is busy";
+
+/// The USB drive state file, one line (see [`UsbState::parse`]).
+pub const USB_STATE: &str = "/run/eros/usb";
+
+/// What `/run/eros/usb` says (written by the eros watch daemon and `eros-usbdrive`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum UsbState {
+    /// Unplugged, or on a charger: no computer.
+    #[default]
+    Idle,
+    /// A computer enumerated the device; nothing is exported.
+    Host,
+    /// The storage is exported as USB drives: the internal one, and the SD card if `sd`.
+    Exported { internal: bool, sd: bool },
+    /// Connecting was refused: a file system is busy (the reason follows).
+    Busy(String),
+    Error(String),
+}
+
+impl UsbState {
+    /// `idle`, `host`, `exported internal[ sd]`, `busy REASON`, `error REASON`. A missing,
+    /// empty or unknown line is `Idle`.
+    pub fn parse(text: &str) -> UsbState {
+        let line = text.lines().next().unwrap_or("").trim();
+        let (word, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(w, r)| (w, r.trim()));
+        match word {
+            "host" => UsbState::Host,
+            "exported" => {
+                let has = |n: &str| rest.split_whitespace().any(|w| w == n);
+                UsbState::Exported { internal: has("internal"), sd: has("sd") }
+            }
+            "busy" => UsbState::Busy(rest.to_string()),
+            "error" => UsbState::Error(rest.to_string()),
+            _ => UsbState::Idle,
+        }
+    }
+
+    pub fn is_exported(&self) -> bool {
+        matches!(self, UsbState::Exported { .. })
+    }
+
+    /// Something is on the other end (anything but `Idle`).
+    pub fn plugged(&self) -> bool {
+        *self != UsbState::Idle
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -361,5 +414,20 @@ tmpfs /mnt tmpfs rw 0 0
     #[test]
     fn mounts_never_panics() {
         let _ = mounts();
+    }
+
+    #[test]
+    fn usb_state_lines() {
+        use super::UsbState::*;
+        assert_eq!(UsbState::parse("idle\n"), Idle);
+        assert_eq!(UsbState::parse(""), Idle);
+        assert_eq!(UsbState::parse("nonsense"), Idle);
+        assert_eq!(UsbState::parse("host\n"), Host);
+        assert_eq!(UsbState::parse("exported internal\n"), Exported { internal: true, sd: false });
+        assert_eq!(UsbState::parse("exported internal sd"), Exported { internal: true, sd: true });
+        assert_eq!(UsbState::parse("busy /mnt/ext1 is in use"), Busy("/mnt/ext1 is in use".into()));
+        assert_eq!(UsbState::parse("error no gadget"), Error("no gadget".into()));
+        assert!(UsbState::parse("exported internal").is_exported());
+        assert!(!Idle.plugged() && Host.plugged());
     }
 }

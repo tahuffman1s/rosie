@@ -39,6 +39,8 @@ pub struct SimState {
     pub script: VecDeque<Vec<Event>>,
     /// The sim's SD slot (see `SimSd`).
     pub sd: SimSd,
+    /// The sim's USB connection to a computer (see `SimUsb`).
+    pub usb: SimUsb,
     /// What the status light tool was asked to do ("apply charging+storage", ...).
     pub led_log: Vec<String>,
 }
@@ -53,6 +55,38 @@ pub struct SimSd {
     pub busy: bool,
     /// How many ejects succeeded.
     pub ejects: u32,
+}
+
+/// The sim's USB port. Tests drive it like a person and a computer would: `usb_plug`,
+/// `usb_unplug`, `usb_eject`. `usb_connect` hides the books folder (`<root>/books` becomes
+/// `<root>/books.exported`, where `host_dir` writes as the computer) as an unmounted
+/// partition is hidden, so anything that still reads it shows up as a failure.
+#[derive(Default)]
+pub struct SimUsb {
+    pub state: crate::storage::UsbState,
+    /// Connect is refused with this reason while set (a file system is busy).
+    pub busy: Option<String>,
+    pub connects: u32,
+    pub disconnects: u32,
+}
+
+impl SimState {
+    /// Plug in a computer (not a charger): the host enumerates the device.
+    pub fn usb_plug(&mut self) {
+        if !self.usb.state.plugged() {
+            self.usb.state = crate::storage::UsbState::Host;
+        }
+    }
+    /// Unplug the cable (or leave it on a charger): whatever was exported is gone.
+    pub fn usb_unplug(&mut self) {
+        self.usb.state = crate::storage::UsbState::Idle;
+    }
+    /// The computer ejects the drives: the daemon takes the storage back and mounts it.
+    pub fn usb_eject(&mut self) {
+        if self.usb.state.is_exported() {
+            self.usb.state = crate::storage::UsbState::Host;
+        }
+    }
 }
 
 impl SimState {
@@ -166,7 +200,6 @@ fn headless_with(root: &Path, wifi_present: bool) -> (Platform, SimHandle) {
         }),
         system: Box::new(SimSystem {
             root: root.to_path_buf(),
-            ssh: false,
             sim: state.clone(),
         }),
     };
@@ -460,7 +493,6 @@ pub const SIM_UPTIME_S: u64 = 3 * 3600 + 25 * 60 + 12;
 /// Paths under `root`; fixed device facts.
 pub struct SimSystem {
     pub root: std::path::PathBuf,
-    pub ssh: bool,
     pub sim: SimHandle,
 }
 
@@ -505,13 +537,6 @@ impl crate::System for SimSystem {
             serial: Some("B288-0000-1337".into()),
         }
     }
-    fn ssh_enabled(&self) -> bool {
-        self.ssh
-    }
-    fn set_ssh(&mut self, on: bool) -> io::Result<()> {
-        self.ssh = on;
-        Ok(())
-    }
     fn sd_mount_point(&self) -> Option<std::path::PathBuf> {
         Some(self.root.join("sd"))
     }
@@ -539,6 +564,61 @@ impl crate::System for SimSystem {
         } else {
             Err(io::Error::other("no SD card to mount"))
         }
+    }
+    fn usb_state(&self) -> Option<crate::storage::UsbState> {
+        let s = self.sim.borrow();
+        let hidden = self.root.join("books.exported").exists();
+        // The files return when the state leaves `exported` (unplug, eject), as on eros.
+        if hidden && !s.usb.state.is_exported() {
+            let _ = std::fs::rename(self.root.join("books.exported"), self.root.join("books"));
+        }
+        Some(s.usb.state.clone())
+    }
+    fn usb_connect(&mut self) -> io::Result<()> {
+        use crate::storage::UsbState;
+        let mut s = self.sim.borrow_mut();
+        if s.usb.state != UsbState::Host {
+            return Err(io::Error::other("not connected to a computer"));
+        }
+        if let Some(r) = s.usb.busy.clone() {
+            s.usb.state = UsbState::Busy(r.clone());
+            return Err(io::Error::other(r));
+        }
+        match std::fs::rename(self.root.join("books"), self.root.join("books.exported")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(self.root.join("books.exported"))?,
+            r => r?,
+        }
+        s.usb.state = UsbState::Exported { internal: true, sd: s.sd.state.is_mounted() };
+        s.usb.connects += 1;
+        Ok(())
+    }
+    fn usb_disconnect(&mut self) -> io::Result<()> {
+        use crate::storage::UsbState;
+        let mut s = self.sim.borrow_mut();
+        if self.root.join("books.exported").exists() {
+            std::fs::rename(self.root.join("books.exported"), self.root.join("books"))?;
+        }
+        if s.usb.state.is_exported() {
+            s.usb.state = UsbState::Host;
+            s.usb.disconnects += 1;
+        }
+        Ok(())
+    }
+    fn ssh_wifi(&self) -> crate::SshWifi {
+        let on = std::fs::read_to_string(self.root.join("books/eros/ssh-wifi")).map(|t| t.trim() == "on").unwrap_or(false);
+        crate::SshWifi { on, keys: crate::storage::has_ssh_keys(&self.root.join("books/eros/ssh/authorized_keys")) }
+    }
+    fn set_ssh_wifi(&mut self, on: bool) -> io::Result<()> {
+        if on && !self.ssh_wifi().keys {
+            return Err(io::Error::other(crate::SSH_NO_KEYS));
+        }
+        let f = self.root.join("books/eros/ssh-wifi");
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(f, if on { "on\n" } else { "off\n" })?;
+        self.sim.borrow_mut().led_log.push(format!("ssh-wifi {}", if on { "on" } else { "off" }));
+        Ok(())
     }
     fn status_light(&self) -> crate::storage::StatusLight {
         std::fs::read_to_string(self.root.join("books/eros/status-light")).map(|t| crate::storage::StatusLight::parse(&t)).unwrap_or_default()
@@ -620,9 +700,6 @@ mod tests {
         assert_eq!(p.clock.local().hour, 9);
         assert_eq!(p.system.logs(5).len(), 5);
         assert!(p.system.logs(1000).len() >= 30);
-        assert!(!p.system.ssh_enabled());
-        p.system.set_ssh(true).unwrap();
-        assert!(p.system.ssh_enabled());
         assert_eq!(p.system.info().ram_total_kb, Some(524288));
     }
 

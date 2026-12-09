@@ -113,6 +113,7 @@ fn reset(tx: Sender<WMsg>, rx: Receiver<WMsg>) -> Wireless {
         tx,
         rx,
         running: false,
+        paused: false,
         ids: HashMap::new(),
         before: HashMap::new(),
     }

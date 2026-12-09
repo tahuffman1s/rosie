@@ -34,10 +34,11 @@
 //! | `EROS_POWER_STATE`, `EROS_MEM_SLEEP` | `/sys/power/state`, `/sys/power/mem_sleep` |
 //! | `EROS_SD_STATE`, `EROS_SD_MOUNT` | `<sys root>/run/eros/sd`, `/mnt/sd` (the SD card; see `system`) |
 //! | `EROS_SDMOUNT_CMD`, `EROS_LED_CMD` | `eros-sdmount` (`eject` / `mount`), `eros-led` (`apply`) |
+//! | `EROS_USB_STATE`, `EROS_USBDRIVE_CMD` | `<sys root>/run/eros/usb`, `eros-usbdrive` (`connect` / `disconnect`; USB drive mode, see `system`) |
 //! | `EROS_DATA_ROOT` | `/mnt/ext1` (books; Rosie's data in `eros/rosie`) |
 //! | `EROS_SYS_ROOT` | empty; prefix for `/proc`, `/sys`, `/etc`, `/var`, `/run` reads |
 //! | `EROS_RTC_DEV` | `/dev/rtc0` |
-//! | `EROS_SSH_START_CMD`, `EROS_SSH_PIDFILE` | `dropbear -R -B -P {pidfile}`, `/run/dropbear.pid` |
+//! | `EROS_SSH_CMD` | `eros-ssh` (`apply`; SSH over Wi-Fi, key login only) |
 
 use crate::Platform;
 use std::io;
@@ -78,8 +79,7 @@ pub fn open() -> io::Result<Platform> {
     let battery = battery::ErosBattery::open(&env_path("EROS_POWER_SUPPLY_DIR", "/sys/class/power_supply"))
         .map(|b| Box::new(b) as Box<dyn crate::Battery>);
     let power = Some(Box::new(power::ErosPower::from_env()) as Box<dyn crate::Power>);
-    let mut system = system::ErosSystem::from_env();
-    system.restore_ssh();
+    let system = system::ErosSystem::from_env();
     Ok(Platform {
         name: "eros",
         display: Box::new(display),

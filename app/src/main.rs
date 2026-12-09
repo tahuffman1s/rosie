@@ -2,6 +2,7 @@
 mod app;
 mod apps;
 mod cal;
+mod idle;
 mod keymap;
 mod prefs;
 mod quick;
@@ -10,6 +11,7 @@ mod readx;
 mod sd;
 mod timeset;
 mod typo;
+mod usb;
 #[allow(dead_code)]
 mod mock;
 mod screens;

@@ -5,7 +5,7 @@ use crate::Format;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Default, Clone, Debug)]
 pub struct Meta {
@@ -16,6 +16,8 @@ pub struct Meta {
     pub series_index: Option<f64>,
     pub tags: Vec<String>,
     pub language: Option<String>,
+    /// JPEG/PNG bytes of the `thumbnail` entry of `metadata.calibre`, if it has one.
+    pub thumbnail: Option<Vec<u8>>,
 }
 
 impl Meta {
@@ -39,6 +41,9 @@ impl Meta {
         }
         if self.language.is_none() {
             self.language = lower.language;
+        }
+        if self.thumbnail.is_none() {
+            self.thumbnail = lower.thumbnail;
         }
     }
 }
@@ -88,28 +93,31 @@ pub(super) fn text(n: Node) -> Option<String> {
 
 // ---- Calibre ----
 
-/// `metadata.calibre` of the books root and of each folder directly below it
-/// (a Calibre wireless folder); keys are paths relative to the books root.
-pub fn load_calibre(books_dir: &Path) -> HashMap<String, Meta> {
+/// `metadata.calibre` of a library root (the books folder, an SD card) and of each folder
+/// directly below it (a Calibre wireless folder); keys are the absolute book paths.
+/// Calibre's USB drivers and the wireless connection both write this file, with each
+/// book's `lpath` relative to the folder holding the file.
+pub fn load_calibre(root: &Path) -> HashMap<PathBuf, Meta> {
     let mut map = HashMap::new();
-    if let Ok(rd) = std::fs::read_dir(books_dir) {
+    if let Ok(rd) = std::fs::read_dir(root) {
         for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !e.path().join("metadata.calibre").is_file() {
+            let dir = e.path();
+            if e.file_name().to_string_lossy().starts_with('.') || !dir.join("metadata.calibre").is_file() {
                 continue;
             }
-            for (k, v) in load_calibre_file(&e.path().join("metadata.calibre")) {
-                map.insert(format!("{name}/{k}"), v);
-            }
+            map.extend(load_calibre_file(&dir));
         }
     }
-    map.extend(load_calibre_file(&books_dir.join("metadata.calibre")));
+    map.extend(load_calibre_file(root));
     map
 }
 
-fn load_calibre_file(file: &Path) -> HashMap<String, Meta> {
+/// Largest `thumbnail` kept per book (base64 length); bigger ones are skipped.
+const MAX_THUMB_B64: usize = 400_000;
+
+fn load_calibre_file(dir: &Path) -> HashMap<PathBuf, Meta> {
     let mut map = HashMap::new();
-    let Ok(data) = std::fs::read(file) else { return map };
+    let Ok(data) = std::fs::read(dir.join("metadata.calibre")) else { return map };
     let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(&data) else {
         return map;
     };
@@ -121,16 +129,40 @@ fn load_calibre_file(file: &Path) -> HashMap<String, Meta> {
     for it in items {
         let Some(lpath) = it.get("lpath").and_then(|v| v.as_str()) else { continue };
         let s = |k: &str| it.get(k).and_then(|v| v.as_str()).and_then(clean);
+        // Tags, then the device collections Calibre keeps for the book (no duplicates).
+        let mut tags = strs(&it["tags"]);
+        for c in strs(&it["device_collections"]) {
+            if !tags.contains(&c) {
+                tags.push(c);
+            }
+        }
+        // `thumbnail` is [width, height, base64 image].
+        let thumbnail = it
+            .get("thumbnail")
+            .and_then(|t| t.as_array())
+            .and_then(|t| t.get(2))
+            .and_then(|v| v.as_str())
+            .filter(|b| !b.is_empty() && b.len() <= MAX_THUMB_B64)
+            .and_then(|b| {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.decode(b).ok()
+            });
         let m = Meta {
             title: s("title"),
             sort_title: s("title_sort"),
             authors: strs(&it["authors"]),
             series: s("series"),
             series_index: if s("series").is_some() { it.get("series_index").and_then(|v| v.as_f64()) } else { None },
-            tags: strs(&it["tags"]),
+            tags,
             language: strs(&it["languages"]).into_iter().next(),
+            thumbnail,
         };
-        map.insert(lpath.replace('\\', "/"), m);
+        let rel = lpath.replace('\\', "/");
+        let rel = rel.trim_start_matches('/');
+        if rel.split('/').any(|c| c == "..") {
+            continue;
+        }
+        map.insert(dir.join(rel), m);
     }
     map
 }

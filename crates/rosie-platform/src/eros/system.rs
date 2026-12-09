@@ -2,8 +2,7 @@
 //!
 //! Environment: `EROS_DATA_ROOT` (SD card, default `/mnt/ext1`), `EROS_SYS_ROOT` (prefix
 //! for `/proc`, `/sys`, `/etc`, `/var` and `/run`, default empty), `EROS_RTC_DEV`
-//! (default `/dev/rtc0`), `EROS_SSH_START_CMD` (default `dropbear -R -B -P {pidfile}`),
-//! `EROS_SSH_PIDFILE` (default `<sys root>/run/dropbear.pid`).
+//! (default `/dev/rtc0`).
 //!
 //! SD card and status light: `EROS_SD_STATE` (default `<sys root>/run/eros/sd`),
 //! `EROS_SD_MOUNT` (`/mnt/sd`), `EROS_SDMOUNT_CMD` (`eros-sdmount`; called with `eject` or
@@ -11,8 +10,7 @@
 //! the word in `<books>/eros/status-light`.
 //!
 //! Persisted next to Rosie's data (`<data>/`): `utc_offset` (seconds, text),
-//! `time_format` (`12` or `24`, for apps) and
-//! `ssh-enabled` (`1` or `0`).
+//! `time_format` (`12` or `24`, for apps).
 
 use crate::storage::{self, SdState, StatusLight};
 use crate::{Clock, DeviceInfo, Paths, System};
@@ -156,12 +154,13 @@ impl Clock for ErosClock {
 pub struct ErosSystem {
     root: PathBuf,
     sys: PathBuf,
-    pidfile: PathBuf,
-    start_cmd: String,
     sd_state: PathBuf,
     sd_mount: PathBuf,
     sdmount_cmd: String,
     led_cmd: String,
+    ssh_cmd: String,
+    usb_state: PathBuf,
+    usbdrive_cmd: String,
 }
 
 /// Runs `cmd arg`; the trimmed stderr (or the exit status) as the error.
@@ -177,28 +176,37 @@ fn run_tool(cmd: &str, arg: &str) -> io::Result<()> {
     Err(io::Error::other(if err.is_empty() { format!("{cmd} {arg} failed: {}", out.status) } else { err }))
 }
 
+/// Runs `cmd arg` (`eros-usbdrive connect`): the trimmed stderr, else stdout, else the exit
+/// status is the error.
+fn run_usbdrive(cmd: &str, arg: &str) -> io::Result<()> {
+    let out = Command::new(cmd).arg(arg).output().map_err(|e| io::Error::new(e.kind(), format!("{cmd}: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    let (err, o) = (text(&out.stderr), text(&out.stdout));
+    Err(io::Error::other(if !err.is_empty() { err } else if !o.is_empty() { o } else { format!("{cmd} {arg} failed: {}", out.status) }))
+}
+
 impl ErosSystem {
     pub fn from_env() -> Self {
         let sys = PathBuf::from(super::env_or("EROS_SYS_ROOT", ""));
-        let pidfile = super::env_path(
-            "EROS_SSH_PIDFILE",
-            &format!("{}/run/dropbear.pid", sys.display()),
-        );
-        let start_cmd = super::env_or("EROS_SSH_START_CMD", "dropbear -R -B -P {pidfile}");
-        Self::new(data_root(), sys, pidfile, start_cmd)
+        Self::new(data_root(), sys)
     }
 
-    pub fn new(root: PathBuf, sys: PathBuf, pidfile: PathBuf, start_cmd: String) -> Self {
+    pub fn new(root: PathBuf, sys: PathBuf) -> Self {
         let sd_state = super::env_path("EROS_SD_STATE", &format!("{}{}", sys.display(), storage::SD_STATE));
+        let usb_state = super::env_path("EROS_USB_STATE", &format!("{}{}", sys.display(), storage::USB_STATE));
         ErosSystem {
             root,
             sys,
-            pidfile,
-            start_cmd,
             sd_state,
             sd_mount: super::env_path("EROS_SD_MOUNT", storage::SD_MOUNT),
             sdmount_cmd: super::env_or("EROS_SDMOUNT_CMD", "eros-sdmount"),
             led_cmd: super::env_or("EROS_LED_CMD", "eros-led"),
+            ssh_cmd: super::env_or("EROS_SSH_CMD", "eros-ssh"),
+            usb_state,
+            usbdrive_cmd: super::env_or("EROS_USBDRIVE_CMD", "eros-usbdrive"),
         }
     }
 
@@ -218,42 +226,6 @@ impl ErosSystem {
         data_dir_of(&self.root)
     }
 
-    fn running_pid(&self) -> Option<i32> {
-        let pid: i32 = std::fs::read_to_string(&self.pidfile)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        // SAFETY: signal 0 only checks that the process exists.
-        (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
-    }
-
-    /// Start dropbear if the user chose it (`<data>/ssh-enabled` holds `1`). Call at
-    /// start-up; failures are ignored.
-    pub fn restore_ssh(&mut self) {
-        let want = std::fs::read_to_string(self.data().join("ssh-enabled"))
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
-        if want && !self.ssh_enabled() {
-            let _ = self.start_ssh();
-        }
-    }
-
-    fn start_ssh(&mut self) -> io::Result<()> {
-        if let Some(dir) = self.pidfile.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let cmd = self
-            .start_cmd
-            .replace("{pidfile}", &self.pidfile.to_string_lossy());
-        // dropbear forks into the background itself, so this returns at once.
-        let st = Command::new("sh").arg("-c").arg(&cmd).status()?;
-        if st.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("`{cmd}` failed: {st}")))
-        }
-    }
 }
 
 use storage::space as statvfs;
@@ -351,25 +323,6 @@ impl System for ErosSystem {
         }
     }
 
-    fn ssh_enabled(&self) -> bool {
-        self.running_pid().is_some()
-    }
-
-    fn set_ssh(&mut self, on: bool) -> io::Result<()> {
-        if on {
-            if !self.ssh_enabled() {
-                self.start_ssh()?;
-            }
-        } else if let Some(pid) = self.running_pid() {
-            // SAFETY: plain signal to the daemon named in our pidfile.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-            let _ = std::fs::remove_file(&self.pidfile);
-        }
-        let dir = self.data();
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("ssh-enabled"), if on { "1\n" } else { "0\n" })
-    }
-
     fn sd_mount_point(&self) -> Option<PathBuf> {
         Some(self.sd_mount.clone())
     }
@@ -386,6 +339,36 @@ impl System for ErosSystem {
 
     fn sd_mount(&mut self) -> io::Result<()> {
         run_tool(&self.sdmount_cmd, "mount")
+    }
+
+    fn usb_state(&self) -> Option<storage::UsbState> {
+        let t = std::fs::read_to_string(&self.usb_state).unwrap_or_default();
+        Some(storage::UsbState::parse(&t))
+    }
+
+    fn usb_connect(&mut self) -> io::Result<()> {
+        run_usbdrive(&self.usbdrive_cmd, "connect")
+    }
+
+    fn usb_disconnect(&mut self) -> io::Result<()> {
+        run_usbdrive(&self.usbdrive_cmd, "disconnect")
+    }
+
+    fn ssh_wifi(&self) -> crate::SshWifi {
+        let on = std::fs::read_to_string(self.root.join("eros/ssh-wifi")).map(|t| t.trim() == "on").unwrap_or(false);
+        crate::SshWifi { on, keys: storage::has_ssh_keys(&self.root.join("eros/ssh/authorized_keys")) }
+    }
+
+    fn set_ssh_wifi(&mut self, on: bool) -> io::Result<()> {
+        if on && !self.ssh_wifi().keys {
+            return Err(io::Error::other(crate::SSH_NO_KEYS));
+        }
+        let f = self.root.join("eros/ssh-wifi");
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&f, if on { "on\n" } else { "off\n" })?;
+        run_tool(&self.ssh_cmd, "apply")
     }
 
     fn status_light(&self) -> StatusLight {
@@ -515,8 +498,6 @@ mod tests {
         let s = ErosSystem::new(
             d.join("ext1"),
             sys.clone(),
-            d.join("dropbear.pid"),
-            "sleep 60 & echo $! > {pidfile}".into(),
         );
         std::fs::create_dir_all(d.join("ext1")).unwrap();
         (d, s)
@@ -584,6 +565,45 @@ mod tests {
     }
 
     #[test]
+    fn usb_state_file_and_commands() {
+        let (d, mut s) = fake_sys("usb");
+        // No file: idle.
+        assert_eq!(s.usb_state(), Some(storage::UsbState::Idle));
+        put(&d.join("sys"), "/run/eros/usb", "host\n");
+        assert_eq!(s.usb_state(), Some(storage::UsbState::Host));
+        put(&d.join("sys"), "/run/eros/usb", "exported internal sd\n");
+        assert_eq!(s.usb_state(), Some(storage::UsbState::Exported { internal: true, sd: true }));
+        s.usbdrive_cmd = script(&d, "usb", "echo \"$1\" > \"$0.arg\"");
+        s.usb_connect().unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("usb.arg")).unwrap().trim(), "connect");
+        s.usb_disconnect().unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("usb.arg")).unwrap().trim(), "disconnect");
+        s.usbdrive_cmd = script(&d, "usbbad", "echo '/mnt/ext1: busy' >&2; exit 1");
+        assert_eq!(s.usb_connect().unwrap_err().to_string(), "/mnt/ext1: busy");
+        s.usbdrive_cmd = d.join("missing").to_string_lossy().into_owned();
+        assert!(s.usb_connect().is_err());
+    }
+
+    #[test]
+    fn ssh_wifi_file_keys_and_command() {
+        let (d, mut s) = fake_sys("sshwifi");
+        assert_eq!(s.ssh_wifi(), crate::SshWifi { on: false, keys: false });
+        s.ssh_cmd = script(&d, "sshc", "echo \"$1\" > \"$0.arg\"");
+        assert!(s.set_ssh_wifi(true).unwrap_err().to_string().contains("authorized_keys"));
+        assert!(!s.ssh_wifi().on);
+        std::fs::create_dir_all(d.join("ext1/eros/ssh")).unwrap();
+        std::fs::write(d.join("ext1/eros/ssh/authorized_keys"), "# c\n").unwrap();
+        assert!(!s.ssh_wifi().keys);
+        std::fs::write(d.join("ext1/eros/ssh/authorized_keys"), "ssh-ed25519 AAAA x\n").unwrap();
+        s.set_ssh_wifi(true).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("ext1/eros/ssh-wifi")).unwrap(), "on\n");
+        assert_eq!(std::fs::read_to_string(d.join("sshc.arg")).unwrap().trim(), "apply");
+        assert_eq!(s.ssh_wifi(), crate::SshWifi { on: true, keys: true });
+        s.set_ssh_wifi(false).unwrap();
+        assert!(!s.ssh_wifi().on);
+    }
+
+    #[test]
     fn status_light_file_and_led_command() {
         let (d, mut s) = fake_sys("led");
         assert_eq!(s.status_light(), StatusLight::Charging);
@@ -606,45 +626,5 @@ mod tests {
         put(&d.join("sys"), "/var/log/messages", "a\nb\nc\nd\n");
         assert_eq!(s.logs(2), ["c", "d"]);
         assert_eq!(s.logs(10).len(), 4);
-    }
-
-    #[test]
-    fn ssh_start_stop_and_persist() {
-        let (d, mut s) = fake_sys("ssh");
-        assert!(!s.ssh_enabled());
-        s.set_ssh(true).unwrap();
-        assert!(s.ssh_enabled());
-        assert_eq!(
-            std::fs::read_to_string(d.join("ext1/eros/rosie/ssh-enabled"))
-                .unwrap()
-                .trim(),
-            "1"
-        );
-        let pid: i32 = std::fs::read_to_string(d.join("dropbear.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        s.set_ssh(false).unwrap();
-        assert!(!s.ssh_enabled());
-        assert_eq!(
-            std::fs::read_to_string(d.join("ext1/eros/rosie/ssh-enabled"))
-                .unwrap()
-                .trim(),
-            "0"
-        );
-        // The daemon is not our child: init reaps it; wait for it to go.
-        for _ in 0..100 {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        // restore_ssh follows the saved choice.
-        std::fs::write(d.join("ext1/eros/rosie/ssh-enabled"), "1\n").unwrap();
-        s.restore_ssh();
-        assert!(s.ssh_enabled());
-        s.set_ssh(false).unwrap();
     }
 }

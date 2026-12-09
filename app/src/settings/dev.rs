@@ -20,14 +20,15 @@ pub enum Msg {
     Ask(BootTarget),
     /// The sheet's confirm button.
     Reboot,
-    ToggleSsh,
+    /// SSH over Wi-Fi (key login only; refused without a key file).
+    ToggleSshWifi,
     /// Next screen-test pattern.
     TestNext,
 }
 
 pub struct Model {
     pub confirm: Option<BootTarget>,
-    pub ssh: bool,
+    pub ssh_wifi: rosie_platform::SshWifi,
     pub ip: Option<String>,
     pub note: Option<String>,
     pub logs: Vec<String>,
@@ -39,7 +40,7 @@ impl Model {
     pub fn new(p: &Platform) -> Model {
         Model {
             confirm: None,
-            ssh: p.system.ssh_enabled(),
+            ssh_wifi: p.system.ssh_wifi(),
             ip: None,
             note: None,
             logs: vec![],
@@ -49,7 +50,7 @@ impl Model {
     }
 
     pub fn load_developer(&mut self, p: &mut Platform) {
-        self.ssh = p.system.ssh_enabled();
+        self.ssh_wifi = p.system.ssh_wifi();
         self.ip = p
             .wifi
             .as_mut()
@@ -106,12 +107,16 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             });
             Ok(Change::Content)
         }
-        Msg::ToggleSsh => {
-            let on = !app.settings.dev.ssh;
-            let r = p.system.set_ssh(on);
+        Msg::ToggleSshWifi => {
+            let on = !app.settings.dev.ssh_wifi.on;
+            let r = if on && !p.system.ssh_wifi().keys {
+                Err(io::Error::other(rosie_platform::SSH_NO_KEYS))
+            } else {
+                p.system.set_ssh_wifi(on)
+            };
             app.settings.dev.load_developer(p);
             if let Err(e) = r {
-                app.settings.dev.note = Some(format!("Could not change SSH: {e}"));
+                app.settings.dev.note = Some(format!("Could not change SSH over Wi-Fi: {e}"));
             }
             Ok(Change::Content)
         }
@@ -131,14 +136,6 @@ fn d(m: Msg) -> AppMsg {
 
 pub fn developer_view(app: &mut App) -> E {
     let m = &app.settings.dev;
-    let ssh_sub = if !m.ssh {
-        "Off".to_string()
-    } else {
-        match &m.ip {
-            Some(ip) => format!("On \u{b7} ssh root@{ip}"),
-            None => "On \u{b7} no network address yet".to_string(),
-        }
-    };
     let mut col = column(vec![
         header("Developer").back(AppMsg::Back).el(),
         section("Restart"),
@@ -158,14 +155,36 @@ pub fn developer_view(app: &mut App) -> E {
         col = col.push(note(n.clone(), BODY));
     }
     col = col.push(section("Remote access"));
+    let w = m.ssh_wifi;
+    let wifi_sub = match (w.on, w.keys) {
+        (true, _) => "On \u{b7} key login only".to_string(),
+        (false, true) => "Off".to_string(),
+        (false, false) => "Off \u{b7} needs a key file".to_string(),
+    };
     col = col.push(
-        list_row("SSH")
-            .subtitle(ssh_sub)
-            .trailing(Trailing::Toggle(m.ssh))
-            .on_tap(d(Msg::ToggleSsh))
+        list_row("SSH over Wi-Fi")
+            .subtitle(wifi_sub)
+            .trailing(Trailing::Toggle(w.on))
+            .on_tap(d(Msg::ToggleSshWifi))
             .no_divider()
             .el(),
     );
+    let addr = match &m.ip {
+        Some(ip) => format!("Wi-Fi address: {ip}"),
+        None => "Wi-Fi address: not connected".to_string(),
+    };
+    col = col.push(note(addr, BODY));
+    if !w.keys {
+        col = col.push(note(
+            "Warning: no authorized_keys file, so this stays off. Put your public key in eros/ssh/authorized_keys on the device storage.",
+            BODY,
+        ));
+    } else {
+        col = col.push(note(
+            "Key login only. Put your public key in eros/ssh/authorized_keys on the device storage.",
+            BODY,
+        ));
+    }
     col = col.push(section("Tools"));
     col = col.push(nav_row(
         "Show logs",

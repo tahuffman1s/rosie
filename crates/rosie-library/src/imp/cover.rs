@@ -20,6 +20,20 @@ pub fn dir_cover(dir: &Path) -> Option<Vec<u8>> {
     None
 }
 
+/// A cover image saved next to the book under the book's file name (`Title.epub` with
+/// `Title.jpg`), as the eros Calibre plugin does when Calibre sends a book over USB.
+pub fn sidecar_cover(book: &Path) -> Option<Vec<u8>> {
+    ["jpg", "jpeg", "png"].iter().find_map(|ext| std::fs::read(book.with_extension(ext)).ok())
+}
+
+/// The cover the wireless Calibre connection stored for a book: `<root>/.covers/<lpath>.jpg`.
+pub fn wireless_cover(root: &Path, book: &Path) -> Option<Vec<u8>> {
+    let rel = book.strip_prefix(root).ok()?;
+    let mut name = root.join(".covers").join(rel).into_os_string();
+    name.push(".jpg");
+    std::fs::read(name).ok()
+}
+
 pub fn thumb_paths(thumbs_dir: &Path, id: i64) -> (PathBuf, PathBuf) {
     (thumbs_dir.join(format!("{id}-grid.png")), thumbs_dir.join(format!("{id}-hero.png")))
 }

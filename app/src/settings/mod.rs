@@ -65,6 +65,8 @@ pub enum Msg {
     Update(update::Msg),
     Search(search::Msg),
     Storage(storage::Msg),
+    /// USB drive mode (`crate::usb`).
+    Usb(crate::usb::Msg),
 }
 
 pub struct State {
@@ -176,12 +178,14 @@ pub fn root_view(app: &mut App) -> E {
             section("Display"),
             list_row("Full refresh every").trailing(Trailing::Text(refresh)).on_tap(AppMsg::CycleFull).el(),
             nav_row("Boot logo", Some(custom(m.img.has(Kind::Logo))), open(Page::Images(Kind::Logo)), false),
-            nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), true),
+            nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), false),
+            list_row("Sleep after").trailing(Trailing::Text(crate::idle::label(app))).on_tap(AppMsg::CycleSleep).el(),
         ]),
         ("Apps", crate::apps::settings_rows(app)),
         ("Device", vec![
             section("Device"),
             nav_row("Storage", storage::row_value(app), open(Page::Storage), false),
+            crate::usb::settings_row(app),
             nav_row("Status light", Some(app.sd.light.label().to_string()), open(Page::StatusLight), false),
             nav_row("Device info", None, open(Page::DeviceInfo), false),
             nav_row("System update", update::row_value(app), open(Page::Update), false),
@@ -278,6 +282,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Update(m) => update::update(app, p, m),
         Msg::Search(m) => search::update(app, p, m),
         Msg::Storage(m) => storage::update(app, p, m),
+        Msg::Usb(m) => crate::usb::update(app, p, m),
     }
 }
 
@@ -322,6 +327,15 @@ pub fn power_key(app: &mut App, p: &mut Platform) -> io::Result<()> {
     if app.last_wake.is_some_and(|t| t.elapsed() < WAKE_IGNORE) {
         return Ok(());
     }
+    // Exported to a computer: sleeping would pull the drives out from under it.
+    if app.usb.locked() {
+        return Ok(());
+    }
+    sleep_now(app, p)
+}
+
+/// Sleep as the power key does (also when the auto-sleep delay has passed).
+pub fn sleep_now(app: &mut App, p: &mut Platform) -> io::Result<()> {
     app.settings.img.sleep = images::load_sleep(&app.settings.img.paths);
     let back = std::mem::replace(&mut app.screen, Screen::Setting(Page::Sleeping));
     let shown = app.redraw(p, Change::LeaveBook);
@@ -337,6 +351,9 @@ pub fn power_key(app: &mut App, p: &mut Platform) -> io::Result<()> {
             }
             None => Err(io::Error::from(io::ErrorKind::Unsupported)),
         });
+    // The idle countdown restarts at waking (the monotonic clock stood still while asleep),
+    // also after a refused sleep so it is not retried at once.
+    app.idle_from = app.now_ms();
     app.screen = back;
     app.settings.img.sleep = None;
     app.redraw(p, Change::Screen)?;
