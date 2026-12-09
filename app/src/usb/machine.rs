@@ -33,8 +33,8 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Ask => "Ask",
-            Mode::Always => "Always connect",
-            Mode::Charge => "Charge only",
+            Mode::Always => "Always USB storage",
+            Mode::Charge => "Always charge",
         }
     }
 
@@ -48,7 +48,7 @@ pub enum Phase {
     /// Nothing to show.
     #[default]
     Off,
-    /// The "Connect to computer?" dialog is open.
+    /// The "USB connected" dialog (Charge / USB storage) is open.
     Asking,
     /// `eros-usbdrive connect` is running.
     Connecting,
@@ -64,9 +64,9 @@ pub enum Phase {
 pub enum Input {
     /// The state file changed to this.
     State(UsbState),
-    /// Dialog: Connect.
+    /// Dialog: USB storage.
     Connect,
-    /// Dialog: Charge only.
+    /// Dialog: Charge.
     ChargeOnly,
     /// Connected page: Disconnect.
     Disconnect,
@@ -282,6 +282,38 @@ mod tests {
         // Repeated polls of the same state: no second dialog.
         assert!(m.handle(st(UsbState::Host), Mode::Ask).is_empty());
         assert!(m.plugged());
+    }
+
+    #[test]
+    fn asks_on_every_plug_in_and_goes_away_on_unplug() {
+        let mut m = Machine::default();
+        for round in 0..5 {
+            assert_eq!(m.handle(st(UsbState::Host), Mode::Ask), vec![ShowAsk], "plug-in {round}");
+            match round % 3 {
+                // pulled before an answer: the dialog goes by itself
+                0 => assert_eq!(m.handle(st(UsbState::Idle), Mode::Ask), vec![HideAsk]),
+                // Charge, then pulled
+                1 => {
+                    assert_eq!(m.handle(Input::ChargeOnly, Mode::Ask), vec![HideAsk]);
+                    assert!(m.handle(st(UsbState::Idle), Mode::Ask).is_empty());
+                }
+                // USB storage, connected, pulled
+                _ => {
+                    m.handle(Input::Connect, Mode::Ask);
+                    m.handle(Input::ConnectDone(Ok(())), Mode::Ask);
+                    m.handle(st(exported()), Mode::Ask);
+                    assert_eq!(m.handle(st(UsbState::Idle), Mode::Ask), vec![Rescan, ReturnToLibrary]);
+                }
+            }
+            assert_eq!(m.phase, Phase::Off);
+        }
+    }
+
+    #[test]
+    fn mode_labels() {
+        assert_eq!(Mode::Ask.label(), "Ask");
+        assert_eq!(Mode::Always.label(), "Always USB storage");
+        assert_eq!(Mode::Charge.label(), "Always charge");
     }
 
     #[test]

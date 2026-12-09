@@ -6,8 +6,9 @@ internal storage (`/mnt/ext1`) and the SD card, if one is in. The mechanism is e
 
 ## For the user
 
-Plug the device into a computer. Rosie asks "Connect to computer?" with **Connect** and
-**Charge only**. After Connect the screen says "Connected to computer". Copy books, then eject
+Plug the device into a computer. Rosie asks "USB connected" with **Charge** and
+**USB storage**, on every plug-in, and the question goes away by itself if the cable is pulled
+before an answer. After USB storage the screen says "Connected to computer". Copy books, then eject
 the drives on the computer or tap **Disconnect**. Rosie returns to the Library and scans it, so
 new books appear. A charger (no computer) never asks.
 
@@ -16,10 +17,10 @@ Settings, Device, **USB connection** (tap to change):
 | Choice | What happens on plugging in a computer |
 |---|---|
 | Ask (default) | the dialog above |
-| Always connect | connects at once, without asking |
-| Charge only | nothing |
+| Always USB storage | connects at once, without asking |
+| Always charge | nothing |
 
-"Charge only" in the dialog applies to that plug-in only; unplug and plug in again to be asked.
+"Charge" in the dialog applies to that plug-in only; unplug and plug in again to be asked.
 If a file system is busy the connection is refused and a message says why; the device keeps
 working as before.
 

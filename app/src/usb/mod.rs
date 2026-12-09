@@ -11,7 +11,9 @@
 //! device does not sleep meanwhile (`idle::keep_awake`). Afterwards the library is opened
 //! and scanned again, so books the computer added appear.
 //!
-//! The setting "USB connection" is `usb.mode` in the prefs (Ask, Always connect, Charge only).
+//! The setting "USB connection" is `usb.mode` in the prefs (Ask, Always USB storage, Always charge). In Ask the
+//! dialog "USB connected" (Charge / USB storage) comes up on every plug-in into a computer (the
+//! state going from `idle` to `host`) and goes away by itself when the cable is pulled.
 pub mod machine;
 #[cfg(test)]
 mod tests;
@@ -43,9 +45,9 @@ const MIN_GAP: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
-    /// Dialog: Connect.
+    /// Dialog: USB storage.
     Connect,
-    /// Dialog: Charge only.
+    /// Dialog: Charge.
     Charge,
     /// Connected page: Disconnect.
     Disconnect,
@@ -269,9 +271,9 @@ pub fn page(app: &mut App) -> E {
 pub fn overlay_over(app: &App, page: E) -> E {
     let (title, text, buttons): (&str, String, Flex<AppMsg>) = match &app.usb.m.phase {
         Phase::Asking => (
-            "Connect to computer?",
-            "Your books will be available as a USB drive.".into(),
-            row(vec![primary("Connect", m(Msg::Connect)).el(), secondary("Charge only", m(Msg::Charge)).el()]).gap(M).justify(Justify::End),
+            "USB connected",
+            "Charge only, or show your books to the computer as USB storage?".into(),
+            row(vec![secondary("Charge", m(Msg::Charge)).el(), primary("USB storage", m(Msg::Connect)).el()]).gap(M).justify(Justify::End),
         ),
         Phase::Notice(why) => ("Could not connect", why.clone(), row(vec![primary("OK", m(Msg::Ok)).el()]).justify(Justify::End)),
         _ => return page,
