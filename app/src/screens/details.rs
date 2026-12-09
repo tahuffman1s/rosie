@@ -59,6 +59,9 @@ pub fn view(app: &mut App, id: BookId) -> E {
     if let Some(l) = &b.language {
         meta = meta.push(list_row("Language").trailing(Trailing::Text(l.clone())).el());
     }
+    if app.sd.supported() {
+        meta = meta.push(list_row("Stored on").trailing(Trailing::Text(if app.sd.on_sd(&b.path) { "SD card" } else { "Internal storage" }.into())).el());
+    }
     meta = meta.push(list_row("Format").trailing(Trailing::Text(format_name(b.format))).no_divider().el());
     let body = column(vec![header("Details").back(Msg::Back).el(), top.el(), meta.el()]);
     frame(app, body.el(), None, false)

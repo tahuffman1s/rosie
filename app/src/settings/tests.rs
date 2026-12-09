@@ -582,7 +582,12 @@ fn search_finds_settings_by_name_section_and_keyword() {
     assert_eq!(first("zone"), "Time zone");
     assert!(search("zone").iter().any(|&i| TABLE[i].name == "Date & time"));
     assert_eq!(first("font"), "Font and layout");
-    assert_eq!(first("light"), "Frontlight");
+    assert_eq!(first("frontlight"), "Frontlight");
+    assert_eq!(first("brightness"), "Frontlight");
+    // "light" is a word of "Status light" too.
+    assert!(search("light").iter().any(|&i| TABLE[i].name == "Frontlight"));
+    assert_eq!(first("storage"), "Storage");
+    assert_eq!(first("eject"), "Eject SD card");
     assert_eq!(first("update"), "System update");
     assert_eq!(first("logo"), "Boot logo");
     assert_eq!(first("sleep"), "Sleep image");

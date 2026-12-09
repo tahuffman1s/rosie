@@ -37,6 +37,33 @@ pub struct SimState {
     pub refreshes: Vec<Refresh>,
     /// Batches of events still to be delivered; each `poll` hands out one batch.
     pub script: VecDeque<Vec<Event>>,
+    /// The sim's SD slot (see `SimSd`).
+    pub sd: SimSd,
+    /// What the status light tool was asked to do ("apply charging+storage", ...).
+    pub led_log: Vec<String>,
+}
+
+/// The sim's SD card. Its files are the folder `<root>/sd` (`SimSystem::sd_mount_point`),
+/// which exists whatever the state, as a real card's content stays in the card: the app
+/// must go by the state.
+#[derive(Default)]
+pub struct SimSd {
+    pub state: crate::storage::SdState,
+    /// Eject is refused with "SD card is busy" while set.
+    pub busy: bool,
+    /// How many ejects succeeded.
+    pub ejects: u32,
+}
+
+impl SimState {
+    /// Put a card in: mounted at once, as `eros-sdmount` does.
+    pub fn sd_insert(&mut self) {
+        self.sd.state = crate::storage::SdState::Mounted { dev: "/dev/mmcblk0p1".into(), fstype: "vfat".into() };
+    }
+    /// Pull the card out.
+    pub fn sd_remove(&mut self) {
+        self.sd.state = crate::storage::SdState::Absent;
+    }
 }
 
 impl SimState {
@@ -140,6 +167,7 @@ fn headless_with(root: &Path, wifi_present: bool) -> (Platform, SimHandle) {
         system: Box::new(SimSystem {
             root: root.to_path_buf(),
             ssh: false,
+            sim: state.clone(),
         }),
     };
     (platform, state)
@@ -433,9 +461,18 @@ pub const SIM_UPTIME_S: u64 = 3 * 3600 + 25 * 60 + 12;
 pub struct SimSystem {
     pub root: std::path::PathBuf,
     pub ssh: bool,
+    pub sim: SimHandle,
 }
 
 impl crate::System for SimSystem {
+    fn space(&self, path: &Path) -> Option<(u64, u64)> {
+        const GB: u64 = 1024 * 1024 * 1024;
+        if path.starts_with(self.root.join("sd")) {
+            Some((29 * GB + GB / 2, 21 * GB + GB / 4))
+        } else {
+            Some((6 * GB + GB * 7 / 10, 4 * GB + GB / 4))
+        }
+    }
     fn paths(&self) -> crate::Paths {
         crate::Paths {
             books: self.root.join("books"),
@@ -446,16 +483,20 @@ impl crate::System for SimSystem {
     }
     fn info(&self) -> crate::DeviceInfo {
         const GB: u64 = 1024 * 1024 * 1024;
+        let mut storage = vec![
+            ("Internal storage".to_string(), 6 * GB + GB * 7 / 10, 4 * GB + GB / 4),
+            ("System".to_string(), 96 * 1024 * 1024, 41 * 1024 * 1024),
+        ];
+        if self.sim.borrow().sd.state.is_mounted() {
+            storage.insert(1, ("SD card".to_string(), 29 * GB + GB / 2, 21 * GB + GB / 4));
+        }
         crate::DeviceInfo {
             model: "PocketBook InkPad Lite (PB970)".into(),
             soc: "Allwinner B288".into(),
             cpu: "2 x Cortex-A7, 1.0 GHz".into(),
             ram_total_kb: Some(512 * 1024),
             ram_free_kb: Some(231_412),
-            storage: vec![
-                ("SD card".into(), 29 * GB + GB / 2, 21 * GB + GB / 4),
-                ("System".into(), 96 * 1024 * 1024, 41 * 1024 * 1024),
-            ],
+            storage,
             screen: "825 x 1200, 150 dpi, 16 greys".into(),
             wifi_mac: Some(SIM_MAC.into()),
             os: "eros 0.1".into(),
@@ -469,6 +510,46 @@ impl crate::System for SimSystem {
     }
     fn set_ssh(&mut self, on: bool) -> io::Result<()> {
         self.ssh = on;
+        Ok(())
+    }
+    fn sd_mount_point(&self) -> Option<std::path::PathBuf> {
+        Some(self.root.join("sd"))
+    }
+    fn sd_state(&self) -> Option<crate::storage::SdState> {
+        Some(self.sim.borrow().sd.state.clone())
+    }
+    fn sd_eject(&mut self) -> io::Result<()> {
+        use crate::storage::SdState;
+        let mut s = self.sim.borrow_mut();
+        if !s.sd.state.is_mounted() {
+            return Err(io::Error::other("no SD card is mounted"));
+        }
+        if s.sd.busy {
+            return Err(io::Error::other(crate::storage::SD_BUSY));
+        }
+        s.sd.state = SdState::Ejected;
+        s.sd.ejects += 1;
+        Ok(())
+    }
+    fn sd_mount(&mut self) -> io::Result<()> {
+        let mut s = self.sim.borrow_mut();
+        if s.sd.state == crate::storage::SdState::Ejected {
+            s.sd_insert();
+            Ok(())
+        } else {
+            Err(io::Error::other("no SD card to mount"))
+        }
+    }
+    fn status_light(&self) -> crate::storage::StatusLight {
+        std::fs::read_to_string(self.root.join("books/eros/status-light")).map(|t| crate::storage::StatusLight::parse(&t)).unwrap_or_default()
+    }
+    fn set_status_light(&mut self, l: crate::storage::StatusLight) -> io::Result<()> {
+        let f = self.root.join("books/eros/status-light");
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(f, format!("{}\n", l.word()))?;
+        self.sim.borrow_mut().led_log.push(format!("apply {}", l.word()));
         Ok(())
     }
     fn logs(&self, max: usize) -> Vec<String> {

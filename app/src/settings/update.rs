@@ -78,7 +78,7 @@ impl Backend for Real {
         sys::download_image(m, staging, progress, cancel)
     }
     fn install(&self, f: &FetchedManifest, dl: &Downloaded, progress: &mut dyn FnMut(u8)) -> sys::Result<()> {
-        sys::install(Path::new(sys::EROS_UPDATE_BIN), &f.manifest_path, &f.sig_path, &dl.image, progress)
+        sys::install(Path::new(sys::EROS_UPDATE_BIN), &f.manifest_path, &f.sig_path, &dl.image, dl.boot.as_deref(), progress)
     }
     fn confirm_good(&self) -> sys::Result<bool> {
         sys::confirm_boot_good(Path::new(sys::BOOTCTL_BIN))

@@ -492,3 +492,44 @@ fn calibre_metadata_changes_reach_unchanged_books() {
     assert_eq!(lib.by_tag("epic").unwrap().len(), 1);
     assert_eq!(lib.by_series("Saga").unwrap()[0].series.as_ref().unwrap().index, Some(2.5));
 }
+
+#[test]
+fn extra_root_appears_hides_and_keeps_state() {
+    let e = env();
+    let sd = e._tmp.path().join("sd");
+    simple_epub(&e.books.join("a.epub"), "Internal One", &["A"]);
+    simple_epub(&sd.join("deep/b.epub"), "Card One", &["B"]);
+    let mut lib = open(&e);
+    // Not a source yet: only the internal book.
+    lib.scan().unwrap();
+    assert_eq!(titles(&lib.all(Sort::Title).unwrap()), ["Internal One"]);
+    // Card mounted: scanned too.
+    lib.set_sources(vec![sd.clone()], vec![]);
+    let r = lib.scan().unwrap();
+    assert_eq!(r.added, 1);
+    let card = by_title(&lib, "Card One");
+    lib.set_progress(card.id, 0.5, "loc").unwrap();
+    // Ejected: hidden everywhere, not opened, but kept (files still there or not).
+    lib.set_sources(vec![], vec![sd.clone()]);
+    let r = lib.scan().unwrap();
+    assert_eq!((r.removed, r.added), (0, 0));
+    assert_eq!(titles(&lib.all(Sort::Title).unwrap()), ["Internal One"]);
+    assert!(lib.book(card.id).is_err());
+    assert!(lib.search("Card").unwrap().is_empty());
+    assert!(lib.authors().unwrap().iter().all(|g| g.name != "B"));
+    assert!(lib.continue_reading(5).unwrap().is_empty());
+    // Back: same id, same progress.
+    lib.set_sources(vec![sd.clone()], vec![]);
+    let r = lib.scan().unwrap();
+    assert_eq!((r.added, r.removed), (0, 0));
+    let again = lib.book(card.id).unwrap();
+    assert_eq!(again.progress, 0.5);
+    // A card root that cannot be read during a scan does not forget its books.
+    std::fs::remove_dir_all(&sd).unwrap();
+    assert_eq!(lib.scan().unwrap().removed, 0);
+    // A book deleted from a readable card is forgotten.
+    simple_epub(&sd.join("c.epub"), "Other", &["C"]);
+    lib.scan().unwrap();
+    assert!(lib.book(card.id).is_err());
+    assert_eq!(titles(&lib.all(Sort::Title).unwrap()), ["Internal One", "Other"]);
+}

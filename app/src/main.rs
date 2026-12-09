@@ -7,12 +7,15 @@ mod prefs;
 mod quick;
 mod rotate;
 mod readx;
+mod sd;
 mod timeset;
 mod typo;
 #[allow(dead_code)]
 mod mock;
 mod screens;
 mod settings;
+#[cfg(test)]
+mod sd_tests;
 #[cfg(test)]
 mod tests;
 mod widgets;

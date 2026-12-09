@@ -1,22 +1,31 @@
-//! Where the storage is mounted.
+//! Where the storage is mounted, and the SD card.
 //!
-//! On eros (init/init.c in the eros repository) exactly one data volume is mounted for
-//! Rosie: `/mnt/ext1`, partition 1 of the **eMMC** (FAT32, about 6.7 GB), the user's
-//! books and Rosie's data. It is the books root (`ROSIE_BOOKS`, `Paths::books`). It is
-//! not the SD card: the SD slot is not mounted automatically on eros, and nothing mounts
-//! anything at `/mnt/ext2` (that is the stock PocketBook firmware's name for the SD card;
-//! eros has no such mount unless the user or a script makes one). `/mnt/secure` is the
-//! stock firmware's private ext2 partition and is not mounted either.
+//! On eros (init/init.c in the eros repository) the **eMMC** is `/dev/mmcblk2`; its data
+//! partition 1 (FAT32, about 6.7 GB) is mounted at `/mnt/ext1`: the user's books and
+//! Rosie's data. It is the books root (`ROSIE_BOOKS`, `Paths::books`).
 //!
-//! An app that wants to offer "other storage" (an SD card or a USB stick someone mounted
-//! under `/mnt`) asks [`mounts`] and treats the list as possibly empty.
+//! The SD slot is `/dev/mmcblk0`. The daemon `eros-sdmount` mounts its FAT/exFAT
+//! partition at [`SD_MOUNT`] (`/mnt/sd`) at boot and on insert, unmounts it (lazily) on
+//! removal, and writes one line to [`SD_STATE`] (see [`SdState`]). `eros-sdmount eject`
+//! syncs and unmounts, `eros-sdmount mount` mounts again without reinserting. Nothing
+//! mounts anything at `/mnt/sd` (the stock PocketBook firmware's name for the SD card).
+//! `/mnt/secure` is the stock firmware's private ext2 partition and is not mounted either.
+//!
+//! Rosie never keeps its own data on the SD card: only books are read from it.
+//!
+//! An app that wants to offer "other storage" (a USB stick someone mounted under `/mnt`)
+//! asks [`mounts`] and treats the list as possibly empty.
 
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// The internal user partition and the books root on eros.
 pub const INTERNAL: &str = "/mnt/ext1";
-/// Where the stock firmware mounts the SD card. Not mounted by eros; only a convention.
-pub const SD_STOCK: &str = "/mnt/ext2";
+/// Where `eros-sdmount` mounts the SD card's FAT/exFAT partition.
+pub const SD_MOUNT: &str = "/mnt/sd";
+/// The SD card's state file, one line (see [`SdState::parse`]).
+pub const SD_STATE: &str = "/run/eros/sd";
 /// Mounts under this prefix are candidates for [`mounts`].
 pub const ROOT: &str = "/mnt";
 
@@ -34,7 +43,7 @@ pub enum Medium {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
-    /// The device node, e.g. `/dev/mmcblk1p1`.
+    /// The device node, e.g. `/dev/mmcblk0p1` (the SD card).
     pub device: String,
     pub path: PathBuf,
     /// `vfat` or `exfat`.
@@ -98,7 +107,7 @@ fn unescape(s: &str) -> String {
     out
 }
 
-/// The disk a partition node belongs to: `mmcblk1p2` -> `mmcblk1`, `sda1` -> `sda`.
+/// The disk a partition node belongs to: `mmcblk0p2` -> `mmcblk0`, `sda1` -> `sda`.
 fn disk_of(node: &str) -> String {
     if node.starts_with("mmcblk") || node.starts_with("nvme") {
         node.rsplit_once('p').filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())).map_or(node, |(d, _)| d).to_string()
@@ -124,6 +133,130 @@ fn sysfs_medium(sys_block: &Path, device: &str) -> Medium {
     Medium::Other
 }
 
+/// What `eros-sdmount` last wrote to [`SD_STATE`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SdState {
+    /// No card in the slot.
+    #[default]
+    Absent,
+    /// The partition is mounted at [`SD_MOUNT`].
+    Mounted { dev: String, fstype: String },
+    /// The user ejected it in software; the card is still in the slot.
+    Ejected,
+    /// A card is there but cannot be mounted (no known file system, damaged); the reason.
+    Unmountable(String),
+}
+
+impl SdState {
+    /// `absent` | `mounted <dev> <fstype>` | `ejected` | `unmountable <reason>`; the first
+    /// line only. `None` for anything else (empty, garbage): the caller falls back to
+    /// `/proc/mounts`.
+    pub fn parse(text: &str) -> Option<SdState> {
+        let line = text.lines().next()?.trim();
+        let (word, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(w, r)| (w, r.trim()));
+        match word {
+            "absent" => Some(SdState::Absent),
+            "ejected" => Some(SdState::Ejected),
+            "mounted" => {
+                let mut it = rest.split_whitespace();
+                let dev = it.next().unwrap_or("").to_string();
+                let fstype = it.next().unwrap_or("").to_string();
+                Some(SdState::Mounted { dev, fstype })
+            }
+            "unmountable" => Some(SdState::Unmountable(rest.to_string())),
+            _ => None,
+        }
+    }
+
+    pub fn is_mounted(&self) -> bool {
+        matches!(self, SdState::Mounted { .. })
+    }
+
+    /// A short phrase for the Storage screen.
+    pub fn label(&self) -> String {
+        match self {
+            SdState::Absent => "No card".into(),
+            SdState::Mounted { .. } => "Ready".into(),
+            SdState::Ejected => "Ejected".into(),
+            SdState::Unmountable(r) if r.is_empty() => "Cannot be read".into(),
+            SdState::Unmountable(r) => format!("Cannot be read ({r})"),
+        }
+    }
+}
+
+/// The state from the state file's text, else from `/proc/mounts` text: mounted when
+/// `sd_mount` is a mount point, absent otherwise.
+pub fn sd_state_from(state_file: Option<&str>, proc_mounts: &str, sd_mount: &Path) -> SdState {
+    if let Some(s) = state_file.and_then(SdState::parse) {
+        return s;
+    }
+    proc_mounts
+        .lines()
+        .find_map(|l| {
+            let mut w = l.split_whitespace();
+            let (dev, path, fs) = (w.next()?, w.next()?, w.next()?);
+            (Path::new(&unescape(path)) == sd_mount).then(|| SdState::Mounted { dev: dev.into(), fstype: fs.into() })
+        })
+        .unwrap_or(SdState::Absent)
+}
+
+/// What the status light (LED) shows. Stored as one word in `<books>/eros/status-light`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusLight {
+    /// The charging indicator only.
+    #[default]
+    Charging,
+    /// Charging, and blinking on storage (eMMC / SD) activity.
+    ChargingStorage,
+    Off,
+}
+
+impl StatusLight {
+    pub const ALL: [StatusLight; 3] = [StatusLight::Charging, StatusLight::ChargingStorage, StatusLight::Off];
+
+    /// The word in the file.
+    pub fn word(self) -> &'static str {
+        match self {
+            StatusLight::Charging => "charging",
+            StatusLight::ChargingStorage => "charging+storage",
+            StatusLight::Off => "off",
+        }
+    }
+
+    /// The file's text; a missing or unknown word reads as `Charging`.
+    pub fn parse(text: &str) -> StatusLight {
+        match text.trim() {
+            "charging+storage" => StatusLight::ChargingStorage,
+            "off" => StatusLight::Off,
+            _ => StatusLight::Charging,
+        }
+    }
+
+    /// The label on the Status light page.
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusLight::Charging => "Charging",
+            StatusLight::ChargingStorage => "Charging + storage activity",
+            StatusLight::Off => "Off",
+        }
+    }
+}
+
+/// (total, free) bytes of the file system holding `path` (`statvfs`).
+pub fn space(path: &Path) -> Option<(u64, u64)> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zeroed statvfs is a valid out-parameter.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    let bs = s.f_frsize as u64;
+    Some((s.f_blocks as u64 * bs, s.f_bavail as u64 * bs))
+}
+
+/// The message of a refused eject (the card is in use).
+pub const SD_BUSY: &str = "SD card is busy";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,10 +264,10 @@ mod tests {
     const PROC: &str = "\
 rootfs / rootfs rw 0 0
 proc /proc proc rw,nosuid 0 0
-/dev/mmcblk0p1 /mnt/ext1 vfat rw,noatime,nodev,nosuid,fmask=0022 0 0
-/dev/mmcblk1p1 /mnt/ext2 vfat rw,relatime 0 0
+/dev/mmcblk2p1 /mnt/ext1 vfat rw,noatime,nodev,nosuid,fmask=0022 0 0
+/dev/mmcblk0p1 /mnt/sd vfat rw,relatime 0 0
 /dev/sda1 /mnt/usb\\040stick exfat rw 0 0
-/dev/mmcblk0p2 /mnt/system ext4 ro 0 0
+/dev/mmcblk2p2 /mnt/system ext4 ro 0 0
 /dev/sdb1 /media/x vfat rw 0 0
 tmpfs /mnt tmpfs rw 0 0
 ";
@@ -142,13 +275,13 @@ tmpfs /mnt tmpfs rw 0 0
     #[test]
     fn picks_removable_fat_volumes_under_mnt() {
         let m = parse_mounts(PROC, |d| match d {
-            "/dev/mmcblk0p1" => Medium::Internal,
-            "/dev/mmcblk1p1" => Medium::Sd,
+            "/dev/mmcblk2p1" => Medium::Internal,
+            "/dev/mmcblk0p1" => Medium::Sd,
             "/dev/sda1" => Medium::Usb,
             _ => Medium::Other,
         });
         let paths: Vec<_> = m.iter().map(|m| m.path.to_str().unwrap()).collect();
-        assert_eq!(paths, ["/mnt/ext1", "/mnt/ext2", "/mnt/usb stick"]);
+        assert_eq!(paths, ["/mnt/ext1", "/mnt/sd", "/mnt/usb stick"]);
         assert_eq!(m[0].medium, Medium::Internal);
         assert!(!m[0].removable() && m[1].removable() && m[2].removable());
         assert!(m[0].is_books_root(Path::new(INTERNAL)));
@@ -157,8 +290,8 @@ tmpfs /mnt tmpfs rw 0 0
 
     #[test]
     fn disk_names() {
-        assert_eq!(disk_of("mmcblk1p2"), "mmcblk1");
-        assert_eq!(disk_of("mmcblk0"), "mmcblk0");
+        assert_eq!(disk_of("mmcblk0p2"), "mmcblk0");
+        assert_eq!(disk_of("mmcblk2"), "mmcblk2");
         assert_eq!(disk_of("sda12"), "sda");
     }
 
@@ -170,16 +303,59 @@ tmpfs /mnt tmpfs rw 0 0
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, v).unwrap();
         };
-        w("mmcblk0/device/type", "MMC\n");
-        w("mmcblk1/device/type", "SD\n");
+        w("mmcblk2/device/type", "MMC\n");
+        w("mmcblk0/device/type", "SD\n");
         w("sda/removable", "1\n");
         w("sdb/removable", "0\n");
         let m = |d: &str| sysfs_medium(&dir, d);
-        assert_eq!(m("/dev/mmcblk0p1"), Medium::Internal);
-        assert_eq!(m("/dev/mmcblk1p1"), Medium::Sd);
+        assert_eq!(m("/dev/mmcblk2p1"), Medium::Internal);
+        assert_eq!(m("/dev/mmcblk0p1"), Medium::Sd);
         assert_eq!(m("/dev/sda1"), Medium::Usb);
         assert_eq!(m("/dev/sdb1"), Medium::Other);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sd_state_lines() {
+        assert_eq!(SdState::parse("absent\n"), Some(SdState::Absent));
+        assert_eq!(SdState::parse("ejected"), Some(SdState::Ejected));
+        assert_eq!(
+            SdState::parse("mounted /dev/mmcblk0p1 exfat\n"),
+            Some(SdState::Mounted { dev: "/dev/mmcblk0p1".into(), fstype: "exfat".into() })
+        );
+        assert_eq!(SdState::parse("unmountable unknown file system\n"), Some(SdState::Unmountable("unknown file system".into())));
+        assert_eq!(SdState::parse("unmountable"), Some(SdState::Unmountable(String::new())));
+        assert_eq!(SdState::parse(""), None);
+        assert_eq!(SdState::parse("garbage here"), None);
+        // Only the first line counts.
+        assert_eq!(SdState::parse("absent\nmounted a b"), Some(SdState::Absent));
+        assert!(SdState::parse("mounted").unwrap().is_mounted());
+    }
+
+    #[test]
+    fn sd_state_falls_back_to_proc_mounts() {
+        let sd = Path::new("/mnt/sd");
+        assert_eq!(sd_state_from(Some("ejected\n"), PROC, sd), SdState::Ejected);
+        for f in [None, Some(""), Some("???")] {
+            assert_eq!(sd_state_from(f, PROC, sd), SdState::Mounted { dev: "/dev/mmcblk0p1".into(), fstype: "vfat".into() });
+            assert_eq!(sd_state_from(f, "proc /proc proc rw 0 0\n", sd), SdState::Absent);
+        }
+    }
+
+    #[test]
+    fn status_light_words() {
+        assert_eq!(StatusLight::parse(""), StatusLight::Charging);
+        assert_eq!(StatusLight::parse("blink\n"), StatusLight::Charging);
+        for l in StatusLight::ALL {
+            assert_eq!(StatusLight::parse(&format!("{}\n", l.word())), l);
+        }
+    }
+
+    #[test]
+    fn space_of_a_directory() {
+        let (t, f) = space(&std::env::temp_dir()).unwrap();
+        assert!(t > 0 && f <= t);
+        assert!(space(Path::new("/nonexistent-rosie")).is_none());
     }
 
     #[test]

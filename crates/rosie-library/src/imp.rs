@@ -21,6 +21,11 @@ impl From<rusqlite::Error> for Error {
 pub(crate) struct Inner {
     config: Config,
     conn: Connection,
+    /// More folders to scan (a mounted SD card).
+    extra: Vec<PathBuf>,
+    /// Folders whose books are not available now (an ejected SD card): not listed, not
+    /// opened, and not forgotten by a scan.
+    hidden: Vec<PathBuf>,
 }
 
 const COLS: &str = "id, path, title, sort_title, authors, series, series_index, tags, language, format, \
@@ -211,7 +216,7 @@ impl Inner {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch("PRAGMA user_version = 1;")?;
         }
-        Ok(Inner { config, conn })
+        Ok(Inner { config, conn, extra: Vec::new(), hidden: Vec::new() })
     }
 
     /// Merges all metadata sources for one file; returns metadata, failed flag and cover bytes.
@@ -264,11 +269,27 @@ impl Inner {
         Ok(n > 0)
     }
 
+    pub fn set_sources(&mut self, extra: Vec<PathBuf>, hidden: Vec<PathBuf>) {
+        self.extra = extra;
+        self.hidden = hidden;
+    }
+
+    fn is_hidden(&self, p: &Path) -> bool {
+        self.hidden.iter().any(|h| p.starts_with(h))
+    }
+
     pub fn scan(&mut self) -> Result<ScanReport> {
         let mut found = Vec::new();
         let mut skip: Vec<&Path> = self.config.exclude.iter().map(|p| p.as_path()).collect();
         skip.push(&self.config.thumbs_dir);
         walk(&self.config.books_dir, &skip, &mut found)?;
+        // Extra roots: one that cannot be read (a card being removed) keeps its books known.
+        let mut unreadable: Vec<PathBuf> = Vec::new();
+        for root in &self.extra {
+            if walk(root, &skip, &mut found).is_err() {
+                unreadable.push(root.clone());
+            }
+        }
         let mut per_dir: HashMap<PathBuf, usize> = HashMap::new();
         for f in &found {
             *per_dir.entry(f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()).or_default() += 1;
@@ -346,7 +367,8 @@ impl Inner {
             self.conn.execute("UPDATE books SET cover_thumb=?, cover_hero=? WHERE id=?", params![g, h, id])?;
         }
         for (p, (id, _, _)) in &existing {
-            if !seen.contains(p) {
+            let path = Path::new(p);
+            if !seen.contains(p) && !self.is_hidden(path) && !unreadable.iter().any(|u| path.starts_with(u)) {
                 self.conn.execute("DELETE FROM books WHERE id=?", [id])?;
                 cover::remove_thumbs(&self.config.thumbs_dir, *id);
                 rep.removed += 1;
@@ -357,7 +379,8 @@ impl Inner {
 
     fn load_all(&self) -> Result<Vec<Book>> {
         let mut st = self.conn.prepare(&format!("SELECT {COLS} FROM books"))?;
-        let v = st.query_map([], row_book)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut v = st.query_map([], row_book)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        v.retain(|b| !self.is_hidden(&b.path));
         Ok(v)
     }
 
@@ -368,6 +391,7 @@ impl Inner {
                 rusqlite::Error::QueryReturnedNoRows => Error::NotFound(id),
                 e => e.into(),
             })
+            .and_then(|b| if self.is_hidden(&b.path) { Err(Error::NotFound(id)) } else { Ok(b) })
     }
 
     pub fn continue_reading(&self, limit: usize) -> Result<Vec<Book>> {

@@ -24,7 +24,7 @@ fn sort_short(s: Sort) -> &'static str {
 }
 
 fn books_for(app: &App) -> Vec<Book> {
-    app.all(app.sort).iter().filter(|b| app.filter.keeps(b.status)).cloned().collect()
+    app.all(app.sort).iter().filter(|b| app.filter.keeps(b.status) && app.source.keeps(app.sd.on_sd(&b.path))).cloned().collect()
 }
 
 fn empty_note() -> E {
@@ -189,6 +189,11 @@ pub fn view(app: &mut App) -> E {
     let mut top = column(vec![seg.el()]).gap(S).padding((0, MARGIN, 0, MARGIN));
     if matches!(app.view, View::Grid | View::List) {
         top = top.push(controls.el());
+        // Where the books are: only when there is an SD slot and a card to choose.
+        if app.sd.mounted() {
+            let src: Vec<E> = crate::sd::Source::ALL.iter().map(|s| chip(s.name(), app.source == *s, Msg::SetSource(*s)).el()).collect();
+            top = top.push(row(src).gap(S).el());
+        }
     }
 
     let content: E = match app.view {

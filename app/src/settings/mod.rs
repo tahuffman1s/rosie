@@ -5,6 +5,7 @@ mod images;
 pub mod parts;
 mod search;
 mod shots;
+pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -43,6 +44,10 @@ pub enum Page {
     ScreenTest,
     Version,
     DeviceInfo,
+    /// Internal storage and the SD card.
+    Storage,
+    /// What the status light shows.
+    StatusLight,
     /// Look for, download and install a new eros.
     Update,
     /// What the panel shows while the device sleeps (drawn by the power key only).
@@ -59,6 +64,7 @@ pub enum Msg {
     Dev(dev::Msg),
     Update(update::Msg),
     Search(search::Msg),
+    Storage(storage::Msg),
 }
 
 pub struct State {
@@ -175,6 +181,8 @@ pub fn root_view(app: &mut App) -> E {
         ("Apps", crate::apps::settings_rows(app)),
         ("Device", vec![
             section("Device"),
+            nav_row("Storage", storage::row_value(app), open(Page::Storage), false),
+            nav_row("Status light", Some(app.sd.light.label().to_string()), open(Page::StatusLight), false),
             nav_row("Device info", None, open(Page::DeviceInfo), false),
             nav_row("System update", update::row_value(app), open(Page::Update), false),
             nav_row("Developer", None, open(Page::Developer), true),
@@ -233,6 +241,8 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::Version => dev::version_view(app),
         Page::DeviceInfo => dev::info_view(app),
         Page::Update => update::view(app),
+        Page::Storage => storage::storage_view(app),
+        Page::StatusLight => storage::light_view(app),
         Page::Sleeping => sleeping_view(app),
         Page::Search => search::view(app),
     }
@@ -267,6 +277,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Dev(m) => dev::update(app, p, m),
         Msg::Update(m) => update::update(app, p, m),
         Msg::Search(m) => search::update(app, p, m),
+        Msg::Storage(m) => storage::update(app, p, m),
     }
 }
 
@@ -288,6 +299,8 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
             wifi::refresh_status(app, p);
         }
         Page::Update => app.settings.upd.on_open(),
+        Page::Storage => storage::on_open(app, p),
+        Page::StatusLight => app.sd.note = None,
         Page::Search => search::on_open(app),
         Page::Logs => app.settings.dev.load_logs(p),
         Page::Version | Page::DeviceInfo => app.settings.dev.load_info(p),

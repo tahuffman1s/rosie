@@ -200,6 +200,15 @@ impl Library {
         self.inner.scan()
     }
 
+    /// Where else books live, and where they are unavailable now. `extra` folders (a
+    /// mounted SD card) are scanned in addition to `books_dir`; books below a `hidden`
+    /// folder (the card was ejected or removed) are not listed or opened and a scan keeps
+    /// them in the database, so reading state returns with the card. A folder in `extra`
+    /// that cannot be read during a scan is treated like a hidden one for that scan.
+    pub fn set_sources(&mut self, extra: Vec<PathBuf>, hidden: Vec<PathBuf>) {
+        self.inner.set_sources(extra, hidden)
+    }
+
     pub fn book(&self, id: BookId) -> Result<Book> {
         self.inner.book(id)
     }

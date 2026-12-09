@@ -5,14 +5,18 @@
 //! (default `/dev/rtc0`), `EROS_SSH_START_CMD` (default `dropbear -R -B -P {pidfile}`),
 //! `EROS_SSH_PIDFILE` (default `<sys root>/run/dropbear.pid`).
 //!
+//! SD card and status light: `EROS_SD_STATE` (default `<sys root>/run/eros/sd`),
+//! `EROS_SD_MOUNT` (`/mnt/sd`), `EROS_SDMOUNT_CMD` (`eros-sdmount`; called with `eject` or
+//! `mount`), `EROS_LED_CMD` (`eros-led`; called with `apply`). The status light choice is
+//! the word in `<books>/eros/status-light`.
+//!
 //! Persisted next to Rosie's data (`<data>/`): `utc_offset` (seconds, text),
 //! `time_format` (`12` or `24`, for apps) and
 //! `ssh-enabled` (`1` or `0`).
 
+use crate::storage::{self, SdState, StatusLight};
 use crate::{Clock, DeviceInfo, Paths, System};
-use std::ffi::CString;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -154,6 +158,23 @@ pub struct ErosSystem {
     sys: PathBuf,
     pidfile: PathBuf,
     start_cmd: String,
+    sd_state: PathBuf,
+    sd_mount: PathBuf,
+    sdmount_cmd: String,
+    led_cmd: String,
+}
+
+/// Runs `cmd arg`; the trimmed stderr (or the exit status) as the error.
+fn run_tool(cmd: &str, arg: &str) -> io::Result<()> {
+    let out = Command::new(cmd).arg(arg).output().map_err(|e| io::Error::new(e.kind(), format!("{cmd}: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if err.to_lowercase().contains("busy") {
+        return Err(io::Error::other(storage::SD_BUSY));
+    }
+    Err(io::Error::other(if err.is_empty() { format!("{cmd} {arg} failed: {}", out.status) } else { err }))
 }
 
 impl ErosSystem {
@@ -168,12 +189,21 @@ impl ErosSystem {
     }
 
     pub fn new(root: PathBuf, sys: PathBuf, pidfile: PathBuf, start_cmd: String) -> Self {
+        let sd_state = super::env_path("EROS_SD_STATE", &format!("{}{}", sys.display(), storage::SD_STATE));
         ErosSystem {
             root,
             sys,
             pidfile,
             start_cmd,
+            sd_state,
+            sd_mount: super::env_path("EROS_SD_MOUNT", storage::SD_MOUNT),
+            sdmount_cmd: super::env_or("EROS_SDMOUNT_CMD", "eros-sdmount"),
+            led_cmd: super::env_or("EROS_LED_CMD", "eros-led"),
         }
+    }
+
+    fn status_light_file(&self) -> PathBuf {
+        self.root.join("eros/status-light")
     }
 
     fn sys_path(&self, p: &str) -> PathBuf {
@@ -226,16 +256,7 @@ impl ErosSystem {
     }
 }
 
-fn statvfs(path: &Path) -> Option<(u64, u64)> {
-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: zeroed statvfs is a valid out-parameter.
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return None;
-    }
-    let bs = s.f_frsize as u64;
-    Some((s.f_blocks as u64 * bs, s.f_bavail as u64 * bs))
-}
+use storage::space as statvfs;
 
 fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| {
@@ -273,7 +294,12 @@ impl System for ErosSystem {
         let mem = self.read("/proc/meminfo").unwrap_or_default();
         let mut storage = Vec::new();
         if let Some((t, f)) = statvfs(&self.root) {
-            storage.push(("SD card".to_string(), t, f));
+            storage.push(("Internal storage".to_string(), t, f));
+        }
+        if self.sd_state().is_some_and(|s| s.is_mounted()) {
+            if let Some((t, f)) = statvfs(&self.sd_mount) {
+                storage.push(("SD card".to_string(), t, f));
+            }
         }
         if let Some((t, f)) = statvfs(&self.sys_path("/")) {
             storage.push(("System".to_string(), t, f));
@@ -342,6 +368,37 @@ impl System for ErosSystem {
         let dir = self.data();
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("ssh-enabled"), if on { "1\n" } else { "0\n" })
+    }
+
+    fn sd_mount_point(&self) -> Option<PathBuf> {
+        Some(self.sd_mount.clone())
+    }
+
+    fn sd_state(&self) -> Option<SdState> {
+        let file = std::fs::read_to_string(&self.sd_state).ok();
+        let mounts = self.read("/proc/mounts").unwrap_or_default();
+        Some(storage::sd_state_from(file.as_deref(), &mounts, &self.sd_mount))
+    }
+
+    fn sd_eject(&mut self) -> io::Result<()> {
+        run_tool(&self.sdmount_cmd, "eject")
+    }
+
+    fn sd_mount(&mut self) -> io::Result<()> {
+        run_tool(&self.sdmount_cmd, "mount")
+    }
+
+    fn status_light(&self) -> StatusLight {
+        std::fs::read_to_string(self.status_light_file()).map(|t| StatusLight::parse(&t)).unwrap_or_default()
+    }
+
+    fn set_status_light(&mut self, l: StatusLight) -> io::Result<()> {
+        let f = self.status_light_file();
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&f, format!("{}\n", l.word()))?;
+        run_tool(&self.led_cmd, "apply")
     }
 
     fn logs(&self, max: usize) -> Vec<String> {
@@ -486,6 +543,61 @@ mod tests {
         assert_eq!(i.storage.len(), 2);
         assert!(i.storage[0].1 > 0);
         assert_eq!(s.paths().data, d.join("ext1/eros/rosie"));
+    }
+
+    fn script(d: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let f = d.join(name);
+        std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        f.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn sd_state_file_proc_mounts_and_commands() {
+        let (d, mut s) = fake_sys("sd");
+        s.sd_mount = d.join("sd");
+        assert_eq!(s.sd_mount_point(), Some(d.join("sd")));
+        // Neither the state file nor a mount: absent.
+        assert_eq!(s.sd_state(), Some(SdState::Absent));
+        // /proc/mounts alone.
+        put(&d.join("sys"), "/proc/mounts", &format!("/dev/mmcblk0p1 {} vfat rw 0 0\n", d.join("sd").display()));
+        assert!(s.sd_state().unwrap().is_mounted());
+        // The state file wins.
+        put(&d.join("sys"), "/run/eros/sd", "ejected\n");
+        assert_eq!(s.sd_state(), Some(SdState::Ejected));
+        // Eject: success, busy, other failure, missing tool.
+        s.sdmount_cmd = script(&d, "ok", "echo \"$1\" > \"$0.arg\"");
+        s.sd_eject().unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("ok.arg")).unwrap().trim(), "eject");
+        s.sd_mount().unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("ok.arg")).unwrap().trim(), "mount");
+        s.sdmount_cmd = script(&d, "busy", "echo 'umount: Device or resource busy' >&2; exit 1");
+        assert_eq!(s.sd_eject().unwrap_err().to_string(), storage::SD_BUSY);
+        s.sdmount_cmd = script(&d, "bad", "echo 'no card' >&2; exit 2");
+        assert_eq!(s.sd_eject().unwrap_err().to_string(), "no card");
+        s.sdmount_cmd = d.join("missing").to_string_lossy().into_owned();
+        assert!(s.sd_eject().is_err());
+        // The SD card shows in the device info only while mounted.
+        put(&d.join("sys"), "/run/eros/sd", "absent\n");
+        assert!(!s.info().storage.iter().any(|x| x.0 == "SD card"));
+    }
+
+    #[test]
+    fn status_light_file_and_led_command() {
+        let (d, mut s) = fake_sys("led");
+        assert_eq!(s.status_light(), StatusLight::Charging);
+        s.led_cmd = script(&d, "led", "echo \"$1\" > \"$0.arg\"");
+        s.set_status_light(StatusLight::ChargingStorage).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("ext1/eros/status-light")).unwrap(), "charging+storage\n");
+        assert_eq!(std::fs::read_to_string(d.join("led.arg")).unwrap().trim(), "apply");
+        assert_eq!(s.status_light(), StatusLight::ChargingStorage);
+        std::fs::write(d.join("ext1/eros/status-light"), "garbage").unwrap();
+        assert_eq!(s.status_light(), StatusLight::Charging);
+        // The choice is saved even when the LED tool is missing; the error is reported.
+        s.led_cmd = d.join("none").to_string_lossy().into_owned();
+        assert!(s.set_status_light(StatusLight::Off).is_err());
+        assert_eq!(s.status_light(), StatusLight::Off);
     }
 
     #[test]

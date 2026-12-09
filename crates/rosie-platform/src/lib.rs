@@ -8,7 +8,7 @@
 //! This file is the contract between the workstreams: change it only in agreement.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod eros;
@@ -397,6 +397,38 @@ pub trait System {
     fn set_ssh(&mut self, on: bool) -> io::Result<()>;
     /// The last `max` lines of the system log (oldest first).
     fn logs(&self, max: usize) -> Vec<String>;
+
+    /// Where the SD card is mounted when it is (eros: `/mnt/sd`); `None` on a platform
+    /// without an SD slot.
+    fn sd_mount_point(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The SD card's state; `None` on a platform without an SD slot. Cheap: a small file
+    /// read, so it can be polled.
+    fn sd_state(&self) -> Option<storage::SdState> {
+        None
+    }
+    /// Sync and unmount the card (eros: `eros-sdmount eject`). Fails with
+    /// [`storage::SD_BUSY`] when files are still open.
+    fn sd_eject(&mut self) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// Mount the card again after an eject, without reinserting it (`eros-sdmount mount`).
+    fn sd_mount(&mut self) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// (total, free) bytes of the file system at `path`.
+    fn space(&self, path: &Path) -> Option<(u64, u64)> {
+        storage::space(path)
+    }
+    /// What the status light shows (missing or garbage file: `Charging`).
+    fn status_light(&self) -> storage::StatusLight {
+        storage::StatusLight::Charging
+    }
+    /// Save the choice (`<books>/eros/status-light`) and apply it (eros: `eros-led apply`).
+    fn set_status_light(&mut self, _l: storage::StatusLight) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// Everything Rosie talks to, for one run.

@@ -107,6 +107,7 @@ pub enum Msg {
     SeeAll,
     SetView(View),
     SetFilter(Filter),
+    SetSource(crate::sd::Source),
     OpenSort,
     SetSort(Sort),
     ToggleFinished(BookId),
@@ -187,6 +188,8 @@ pub struct App {
     pub paged: rosie_ui::widget::PageSink,
     pub view: View,
     pub filter: Filter,
+    /// Internal storage, the SD card or both (Library).
+    pub source: crate::sd::Source,
     pub sort: Sort,
     pub sort_open: bool,
 
@@ -209,6 +212,7 @@ pub struct App {
     pub cal: crate::cal::State,
     pub apps: crate::apps::State,
     pub readx: crate::readx::State,
+    pub sd: crate::sd::State,
 
     /// Status bar clock, from `Platform::clock` (set on every redraw).
     time: String,
@@ -228,7 +232,7 @@ impl App {
         let (w, h) = p.display.size();
         let (b, wm) = p.light.as_ref().map(|l| l.get()).unwrap_or((60, 40));
         let paths = p.system.paths();
-        let lib = open_library(&paths);
+        let lib = open_library(&paths, crate::sd::initial_sources(p));
         let prefs = if sim { crate::prefs::Prefs::load(&paths.data.join("sim")) } else { crate::prefs::Prefs::load(&paths.data) };
         let mut text = Text::new();
         text.set_scale(crate::typo::saved_ui_scale(&prefs));
@@ -255,6 +259,7 @@ impl App {
             paged: Default::default(),
             view: View::Grid,
             filter: Filter::All,
+            source: crate::sd::Source::All,
             sort: Sort::Recent,
             sort_open: false,
             light_on: b > 0,
@@ -271,6 +276,7 @@ impl App {
             cal: crate::cal::State::new(p, &prefs),
             apps: crate::apps::State::new(p, &prefs),
             readx: crate::readx::State::new(p, &prefs),
+            sd: crate::sd::State::new(p),
             prefs,
             time: clock_text(p),
             now: p.clock.unix(),
@@ -442,12 +448,17 @@ impl App {
     }
 
     /// Leave a book that is open (save the place) before going elsewhere.
-    fn close_book(&mut self) -> bool {
+    pub(crate) fn close_book(&mut self) -> bool {
         let open = matches!(self.screen, Screen::Reader(_) | Screen::Contents(_)) || self.stack.iter().any(|(s, _)| matches!(s, Screen::Reader(_)));
         if open {
             reader::close(self);
         }
         open
+    }
+
+    /// A reader screen is somewhere below the current one.
+    pub(crate) fn on_stack_reader(&self) -> bool {
+        self.stack.iter().any(|(s, _)| matches!(s, Screen::Reader(_)))
     }
 
     /// Show `s` as the only screen (no way back): the sim's pictures, tests.
@@ -469,7 +480,7 @@ impl App {
         }
     }
 
-    fn root(&mut self, t: Tab) {
+    pub(crate) fn root(&mut self, t: Tab) {
         self.stack.clear();
         self.screen = Screen::Root(t);
         self.page = 0;
@@ -577,6 +588,7 @@ impl App {
                 self.root(Tab::Library);
                 self.view = View::Grid;
                 self.filter = Filter::All;
+                self.source = crate::sd::Source::All;
                 self.sort = Sort::Added;
                 Change::Screen
             }
@@ -587,6 +599,11 @@ impl App {
             }
             Msg::SetFilter(f) => {
                 self.filter = f;
+                self.page = 0;
+                Change::Content
+            }
+            Msg::SetSource(s) => {
+                self.source = s;
                 self.page = 0;
                 Change::Content
             }
@@ -728,6 +745,10 @@ impl App {
         if let Some(change) = routed {
             return self.redraw(p, change);
         }
+        if matches!(msg, Msg::Tab(Tab::Home | Tab::Library | Tab::Settings)) {
+            // A card put in or taken out is seen at once when the user comes back here.
+            crate::sd::poll(self, p, true);
+        }
         if msg == Msg::Tab(Tab::Settings) {
             crate::settings::refresh(self, p);
         }
@@ -868,6 +889,10 @@ impl App {
             } else {
                 None
             };
+            let timeout = match (timeout, crate::sd::poll_timeout(self)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.step(p, timeout)?;
             self.tick(p)?;
         }
@@ -887,7 +912,7 @@ impl App {
     /// Let every feature look at its background work; redraw once if any asks.
     pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
         let mut change: Option<Change> = None;
-        for f in [crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick] {
+        for f in [crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick] {
             if let Some(c) = f(self, p)? {
                 change = Some(match change {
                     Some(Change::Screen) | None => c,
@@ -909,7 +934,7 @@ fn clock_text(p: &Platform) -> String {
 
 /// Opens the library under the platform's paths and scans it; if the data folder cannot
 /// be used, falls back to a temporary one (books still show, state is lost at reboot).
-fn open_library(paths: &rosie_platform::Paths) -> Library {
+fn open_library(paths: &rosie_platform::Paths, sources: (Vec<PathBuf>, Vec<PathBuf>)) -> Library {
     let try_open = |data: &Path| -> Option<Library> {
         std::fs::create_dir_all(data).ok()?;
         let cfg = Config {
@@ -917,13 +942,11 @@ fn open_library(paths: &rosie_platform::Paths) -> Library {
             db_path: data.join("library.db"),
             thumbs_dir: data.join("thumbs"),
             thumbs: ThumbSizes { grid: (216, 324), hero: (360, 540) },
-            exclude: {
-                // Installed apps and their data live next to Rosie's data folder (apps::State).
-                let base = paths.data.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.data.clone());
-                vec![paths.data.clone(), paths.logos.clone(), paths.boot_assets.clone(), base.join("apps"), base.join("app-data")]
-            },
+            // Installed apps and their data live next to Rosie's data folder (apps::State).
+            exclude: crate::sd::exclude_list(paths),
         };
         let mut lib = Library::open(cfg).map_err(|e| eprintln!("rosie: library: {e}")).ok()?;
+        lib.set_sources(sources.0.clone(), sources.1.clone());
         match lib.scan() {
             Ok(r) => eprintln!("rosie: library: {} new, {} changed, {} gone, {} unchanged", r.added, r.updated, r.removed, r.unchanged),
             Err(e) => eprintln!("rosie: scan: {e}"),

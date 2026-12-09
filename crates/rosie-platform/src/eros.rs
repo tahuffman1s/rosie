@@ -32,6 +32,8 @@
 //! | `EROS_WIFI_ON_CMD`, `EROS_WIFI_OFF_CMD` | unset: `/usr/sbin/eros-wifi on` / `down` if present, else rfkill `soft` |
 //! | `EROS_DEVMEM` | `/dev/mem`; `reboot_to` writes the RTC flags there (see `power`) |
 //! | `EROS_POWER_STATE`, `EROS_MEM_SLEEP` | `/sys/power/state`, `/sys/power/mem_sleep` |
+//! | `EROS_SD_STATE`, `EROS_SD_MOUNT` | `<sys root>/run/eros/sd`, `/mnt/sd` (the SD card; see `system`) |
+//! | `EROS_SDMOUNT_CMD`, `EROS_LED_CMD` | `eros-sdmount` (`eject` / `mount`), `eros-led` (`apply`) |
 //! | `EROS_DATA_ROOT` | `/mnt/ext1` (books; Rosie's data in `eros/rosie`) |
 //! | `EROS_SYS_ROOT` | empty; prefix for `/proc`, `/sys`, `/etc`, `/var`, `/run` reads |
 //! | `EROS_RTC_DEV` | `/dev/rtc0` |

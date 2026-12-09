@@ -501,19 +501,23 @@ fn tail(lines: &[String]) -> String {
 }
 
 /// Run `eros_update_bin install <manifest> <sig> <img.gz>`. Stdout lines `progress N`
-/// (0-100) go to `progress`. On success the inactive slot is in trial; offer a restart.
+/// (0-100) go to `progress`. With `boot` (the downloaded boot package, when the manifest's
+/// `boot.changed` is true) it adds `--boot <pkg>`: system and boot package install together.
+/// On success the inactive slot is in trial; offer a restart.
 pub fn install(
     eros_update_bin: &Path,
     manifest_path: &Path,
     sig_path: &Path,
     img_path: &Path,
+    boot: Option<&Path>,
     progress: &mut dyn FnMut(u8),
 ) -> Result<()> {
-    let mut child = Command::new(eros_update_bin)
-        .arg("install")
-        .arg(manifest_path)
-        .arg(sig_path)
-        .arg(img_path)
+    let mut cmd = Command::new(eros_update_bin);
+    cmd.arg("install").arg(manifest_path).arg(sig_path).arg(img_path);
+    if let Some(b) = boot {
+        cmd.arg("--boot").arg(b);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -604,10 +608,15 @@ pub fn boot_state(bootctl_bin: &Path) -> Result<BootState> {
     Ok(parse_boot_state(&run_bootctl(bootctl_bin, &["show"])?))
 }
 
-/// Mark the running system good, but only when it is a trial boot. Returns whether
-/// `good` was called. Call after Rosie's first healthy start.
+/// Mark the running system good, but only when it is a trial boot: the system slot
+/// (`show`) or the boot package (`boot-show` `boot_state=trial`; an eros-bootctl without
+/// `boot-show` counts as no boot trial). `good` marks both. Returns whether `good` was
+/// called. Call after Rosie's first healthy start.
 pub fn confirm_boot_good(bootctl_bin: &Path) -> Result<bool> {
-    if !boot_state(bootctl_bin)?.in_trial() {
+    let boot_trial = run_bootctl(bootctl_bin, &["boot-show"])
+        .map(|o| o.lines().any(|l| l.trim() == "boot_state=trial"))
+        .unwrap_or(false);
+    if !boot_state(bootctl_bin)?.in_trial() && !boot_trial {
         return Ok(false);
     }
     run_bootctl(bootctl_bin, &["good"])?;
@@ -921,10 +930,14 @@ mod tests {
         let d = tmp("inst");
         let ok = script(&d, "ok", "echo progress 0; echo hello; echo progress 50; echo progress 100; test \"$1\" = install");
         let mut seen = vec![];
-        install(&ok, Path::new("m"), Path::new("s"), Path::new("i"), &mut |p| seen.push(p)).unwrap();
+        install(&ok, Path::new("m"), Path::new("s"), Path::new("i"), None, &mut |p| seen.push(p)).unwrap();
         assert_eq!(seen, vec![0, 50, 100]);
+        // with a boot package the arguments end in `--boot PKG`
+        let argv = script(&d, "argv", "echo progress 1; test \"$5 $6\" = \"--boot b.pkg\"");
+        install(&argv, Path::new("m"), Path::new("s"), Path::new("i"), Some(Path::new("b.pkg")), &mut |_| {}).unwrap();
+        assert!(install(&argv, Path::new("m"), Path::new("s"), Path::new("i"), None, &mut |_| {}).is_err());
         let bad = script(&d, "bad", "echo progress 10; echo 'slot busy' >&2; exit 3");
-        match install(&bad, Path::new("m"), Path::new("s"), Path::new("i"), &mut |_| {}) {
+        match install(&bad, Path::new("m"), Path::new("s"), Path::new("i"), None, &mut |_| {}) {
             Err(SystemError::Install(m)) => assert!(m.contains("exit 3") && m.contains("slot busy"), "{m}"),
             o => panic!("{o:?}"),
         }
@@ -943,6 +956,10 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join("called")).unwrap().trim(), "good");
         let good = script(&d, "good", "if [ \"$1\" = show ]; then printf 'valid=1\\nstate=good\\n'; else exit 9; fi");
         assert!(!confirm_boot_good(&good).unwrap());
+        // system good, boot package on trial (boot-only update): good is called too
+        let bt = script(&d, "bt", &format!("case \"$1\" in show) printf 'valid=1\\nstate=good\\n';; boot-show) printf 'boot_valid=1\\nboot_state=trial\\n';; *) echo \"$@\" > {}/called2;; esac", d.display()));
+        assert!(confirm_boot_good(&bt).unwrap());
+        assert_eq!(fs::read_to_string(d.join("called2")).unwrap().trim(), "good");
         reboot(&trial).unwrap();
         assert_eq!(fs::read_to_string(d.join("called")).unwrap().trim(), "reboot normal");
     }
