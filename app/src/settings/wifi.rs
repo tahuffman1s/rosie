@@ -42,6 +42,8 @@ pub struct Model {
     /// Waiting for the radio after a switch, scan or connect: what, and until when
     /// `tick` keeps reading the status and results (once a second).
     pub busy: Option<(Busy, Instant)>,
+    /// When the status was last re-read by `poll`.
+    pub polled: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +84,7 @@ impl Model {
             kb: KeyboardState::default(),
             pw_err: None,
             busy: None,
+            polled: None,
         }
     }
 
@@ -219,6 +222,10 @@ pub fn set_enabled(app: &mut App, p: &mut Platform, on: bool) {
         return;
     }
     let r = p.wifi.as_mut().map(|w| w.set_enabled(on));
+    // Airplane mode switching the radio off is not the user's own choice: keep that saved.
+    if !app.quick.airplane && r.as_ref().is_some_and(Result::is_ok) {
+        app.prefs.set("wifi.on", on);
+    }
     reload(app, p);
     app.settings.wifi.busy = None;
     match r {
@@ -242,6 +249,30 @@ pub fn set_enabled(app: &mut App, p: &mut Platform, on: bool) {
     }
     app.page = 0;
     sync_icon(app);
+}
+
+/// How often `poll` re-reads the status from the platform.
+pub const POLL: Duration = Duration::from_secs(30);
+
+/// Re-read the Wi-Fi status (and the Developer page's address) from the platform, for when
+/// it changed behind Rosie's back (the radio came up outside Rosie, a resume from sleep).
+/// `true` when something shown changed.
+pub fn refresh_status(app: &mut App, p: &mut Platform) -> bool {
+    let before = (app.settings.wifi.status.clone(), app.settings.wifi.enabled, app.wifi_on, app.settings.dev.ip.clone());
+    app.settings.wifi.read(p);
+    sync_icon(app);
+    app.settings.dev.ip = app.settings.wifi.status.as_ref().and_then(|s| s.ip.clone());
+    app.settings.wifi.polled = Some(Instant::now());
+    before != (app.settings.wifi.status.clone(), app.settings.wifi.enabled, app.wifi_on, app.settings.dev.ip.clone())
+}
+
+/// Every `POLL` (cheap status read): `true` when the screen should be redrawn.
+pub fn poll(app: &mut App, p: &mut Platform) -> bool {
+    let m = &app.settings.wifi;
+    if m.busy.is_some() || m.polled.is_some_and(|t| t.elapsed() < POLL) {
+        return false;
+    }
+    refresh_status(app, p)
 }
 
 /// Something is in progress (`tick` wanted).

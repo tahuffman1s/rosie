@@ -74,14 +74,30 @@ impl State {
 }
 
 /// Background work of the settings pages (Wi-Fi waiting for the radio).
+pub use wifi::POLL as WIFI_POLL;
+
 pub fn wants_tick(app: &App) -> bool {
+    // Fast ticks only while Wi-Fi is changing; the slow status poll is App::run's idle timeout.
     wifi::busy(app)
 }
 
 pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
-    Ok(wifi::tick(app, p).then_some(Change::Content))
+    let busy = wifi::tick(app, p);
+    let polled = wifi::poll(app, p);
+    Ok((busy || polled).then_some(Change::Content))
 }
 
+/// Applies the saved Wi-Fi on/off (`wifi.on`; airplane mode wins); once before the first redraw.
+pub fn start(app: &mut App, p: &mut Platform) {
+    if app.quick.airplane {
+        return;
+    }
+    if let Some(on) = app.prefs.str("wifi.on").and_then(|v| v.parse::<bool>().ok()) {
+        if p.wifi.as_ref().is_some_and(|w| w.enabled() != on) {
+            wifi_set_enabled(app, p, on);
+        }
+    }
+}
 /// Switch Wi-Fi on or off (for quick settings and airplane mode).
 pub fn wifi_set_enabled(app: &mut App, p: &mut Platform, on: bool) {
     wifi::set_enabled(app, p, on)
@@ -258,7 +274,10 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
             return Ok(Change::Screen);
         }
         Page::Images(k) => app.settings.img.open(*k),
-        Page::Developer => app.settings.dev.load_developer(p),
+        Page::Developer => {
+            app.settings.dev.load_developer(p);
+            wifi::refresh_status(app, p);
+        }
         Page::Logs => app.settings.dev.load_logs(p),
         Page::Version | Page::DeviceInfo => app.settings.dev.load_info(p),
         Page::ScreenTest => change = Change::LeaveBook,
@@ -288,6 +307,8 @@ pub fn power_key(app: &mut App, p: &mut Platform) -> io::Result<()> {
             Some(pw) => {
                 let r = pw.suspend();
                 app.last_wake = Some(std::time::Instant::now());
+                // The network may have come or gone while asleep.
+                wifi::refresh_status(app, p);
                 r
             }
             None => Err(io::Error::from(io::ErrorKind::Unsupported)),

@@ -8,6 +8,7 @@ use rosie_ui::refresh::Change;
 use rosie_ui::widget::KeyPress;
 use rosie_ui::Rect;
 use std::path::PathBuf;
+use std::time::Instant;
 
 struct Rig {
     p: Platform,
@@ -399,4 +400,63 @@ fn suspend_retries_ebusy_three_times() {
 fn boot_assets_folder_is_created_at_start() {
     let r = Rig::new();
     assert!(r.paths().boot_assets.is_dir());
+}
+
+#[test]
+fn wifi_on_off_is_remembered_across_restarts() {
+    let mut r = Rig::new();
+    assert!(r.p.wifi.as_ref().unwrap().enabled());
+    super::wifi_set_enabled(&mut r.app, &mut r.p, false);
+    assert_eq!(r.app.prefs.str("wifi.on"), Some("false"));
+    // New App (reboot) with the radio up again: the saved "off" is applied at start.
+    r.p.wifi.as_mut().unwrap().set_enabled(true).unwrap();
+    let mut app2 = App::new(&r.p, true);
+    super::start(&mut app2, &mut r.p);
+    assert!(!r.p.wifi.as_ref().unwrap().enabled());
+    // Switched on: remembered as on.
+    super::wifi_set_enabled(&mut app2, &mut r.p, true);
+    r.p.wifi.as_mut().unwrap().set_enabled(false).unwrap();
+    let mut app3 = App::new(&r.p, true);
+    super::start(&mut app3, &mut r.p);
+    assert!(r.p.wifi.as_ref().unwrap().enabled());
+    // Airplane mode wins and does not overwrite the saved choice.
+    app3.quick.airplane = true;
+    crate::quick::start(&mut app3, &mut r.p);
+    assert!(!r.p.wifi.as_ref().unwrap().enabled());
+    assert_eq!(app3.prefs.str("wifi.on"), Some("true"));
+}
+
+#[test]
+fn wifi_status_and_ssh_address_follow_the_platform() {
+    let mut r = Rig::new();
+    wifi::reload(&mut r.app, &mut r.p);
+    assert!(r.app.wifi_on);
+    r.open(Page::Developer);
+    assert_eq!(r.app.settings.dev.ip.as_deref(), Some("192.168.1.42"));
+    // Wi-Fi drops and comes back with another address outside Rosie: the periodic poll sees it.
+    r.st.borrow_mut().wifi.state = WifiState::Disconnected;
+    r.app.settings.wifi.polled = Some(Instant::now() - wifi::POLL);
+    assert!(wifi::poll(&mut r.app, &mut r.p));
+    assert!(!r.app.wifi_on);
+    assert_eq!(r.app.settings.dev.ip, None);
+    // Not yet due: no read.
+    r.st.borrow_mut().wifi.state = WifiState::Connected;
+    r.st.borrow_mut().wifi.ip = "10.0.0.7".into();
+    assert!(!wifi::poll(&mut r.app, &mut r.p));
+    assert!(!r.app.wifi_on);
+    r.app.settings.wifi.polled = Some(Instant::now() - wifi::POLL);
+    assert!(r.app.tick(&mut r.p).is_ok());
+    assert!(r.app.wifi_on);
+    assert_eq!(r.app.settings.dev.ip.as_deref(), Some("10.0.0.7"));
+    // After a sleep.
+    r.st.borrow_mut().wifi.state = WifiState::Disconnected;
+    r.key(Key::Power);
+    assert!(!r.app.wifi_on);
+    // Opening the Developer page reads it fresh.
+    r.st.borrow_mut().wifi.state = WifiState::Connected;
+    r.st.borrow_mut().wifi.ip = "10.0.0.8".into();
+    r.key(Key::Back);
+    r.open(Page::Developer);
+    assert_eq!(r.app.settings.dev.ip.as_deref(), Some("10.0.0.8"));
+    assert!(r.app.wifi_on);
 }

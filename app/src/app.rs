@@ -838,9 +838,18 @@ impl App {
     pub fn run(&mut self, p: &mut Platform) -> io::Result<()> {
         crate::settings::refresh(self, p);
         crate::quick::start(self, p);
+        crate::settings::start(self, p);
         self.redraw(p, Change::Screen)?;
         loop {
-            let timeout = self.wants_tick().then_some(TICK);
+            // Wake every second only while something is busy; otherwise wake rarely (the Wi-Fi
+            // status poll) or not at all, so an idle reader keeps the CPU asleep.
+            let timeout = if self.wants_tick() {
+                Some(TICK)
+            } else if self.settings.wifi.available {
+                Some(crate::settings::WIFI_POLL)
+            } else {
+                None
+            };
             self.step(p, timeout)?;
             self.tick(p)?;
         }
