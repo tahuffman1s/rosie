@@ -1,7 +1,10 @@
 //! The computer standing in for the device: a screen kept in memory (written out as
 //! PNG on request), and input from a script. Used by tests and by `rosie --sim`.
 
-use crate::{Display, Event, Frame, Input, Platform, Refresh};
+use crate::{
+    Battery, BatteryState, BootTarget, Display, Event, Frame, Input, Light, Platform, Power,
+    Refresh, Wifi, WifiNetwork, WifiState, WifiStatus,
+};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
@@ -17,6 +20,11 @@ pub const DPI: u32 = 150;
 /// What a test can look at and drive while the app runs.
 #[derive(Default)]
 pub struct SimState {
+    /// What the sim's power control was asked to do, in order ("power_off", "reboot",
+    /// "reboot_to Fel", "suspend", ...).
+    pub power_log: Vec<String>,
+    /// The sim's Wi-Fi radio and world; tests may change it between steps.
+    pub wifi: SimWifiState,
     /// The screen as the panel would show it after every update so far.
     pub screen: Vec<u8>,
     pub width: u32,
@@ -78,8 +86,14 @@ impl Input for SimInput {
     }
 }
 
-/// A headless device: white screen, no light, battery or power control.
+/// A headless device: white screen, light (60, 40), battery 76 %, recording power
+/// control, Wi-Fi, and files under the system temp dir (`rosie-sim`).
 pub fn headless() -> (Platform, SimHandle) {
+    headless_in(&std::env::temp_dir().join("rosie-sim"))
+}
+
+/// `headless`, with books, data, logos and boot assets under `root` (see `SimSystem`).
+pub fn headless_in(root: &Path) -> (Platform, SimHandle) {
     let state = Rc::new(RefCell::new(SimState {
         screen: vec![255; (WIDTH * HEIGHT) as usize],
         width: WIDTH,
@@ -90,9 +104,456 @@ pub fn headless() -> (Platform, SimHandle) {
         name: "sim",
         display: Box::new(SimDisplay(state.clone())),
         input: Box::new(SimInput(state.clone())),
-        light: None,
-        battery: None,
-        power: None,
+        light: Some(Box::new(SimLight { value: (60, 40) })),
+        battery: Some(Box::new(SimBattery {
+            state: BatteryState {
+                percent: 76,
+                charging: false,
+            },
+        })),
+        power: Some(Box::new(SimPower(state.clone()))),
+        clock: Box::new(SimClock {
+            unix: SIM_UNIX,
+            offset: 0,
+        }),
+        wifi: Some(Box::new(SimWifi(state.clone()))),
+        system: Box::new(SimSystem {
+            root: root.to_path_buf(),
+            ssh: false,
+        }),
     };
     (platform, state)
+}
+
+/// 2026-12-08 09:41 UTC: the sim's clock stands still so pictures are deterministic.
+pub const SIM_UNIX: i64 = 1_796_722_860;
+
+pub struct SimClock {
+    pub unix: i64,
+    pub offset: i32,
+}
+
+impl crate::Clock for SimClock {
+    fn unix(&self) -> i64 {
+        self.unix
+    }
+    fn utc_offset(&self) -> i32 {
+        self.offset
+    }
+    fn set_unix(&mut self, secs: i64) -> io::Result<()> {
+        self.unix = secs;
+        Ok(())
+    }
+    fn set_utc_offset(&mut self, offset_s: i32) -> io::Result<()> {
+        self.offset = offset_s;
+        Ok(())
+    }
+}
+
+pub struct SimLight {
+    pub value: (u8, u8),
+}
+
+impl Light for SimLight {
+    fn set(&mut self, brightness: u8, warmth: u8) -> io::Result<()> {
+        self.value = (brightness.min(100), warmth.min(100));
+        Ok(())
+    }
+    fn get(&self) -> (u8, u8) {
+        self.value
+    }
+}
+
+pub struct SimBattery {
+    pub state: BatteryState,
+}
+
+impl Battery for SimBattery {
+    fn state(&self) -> Option<BatteryState> {
+        Some(self.state)
+    }
+}
+
+/// Records what it was asked into `SimState::power_log`; never stops anything.
+pub struct SimPower(pub SimHandle);
+
+impl Power for SimPower {
+    fn power_off(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().power_log.push("power_off".into());
+        Ok(())
+    }
+    fn reboot(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().power_log.push("reboot".into());
+        Ok(())
+    }
+    fn reboot_to(&mut self, target: BootTarget) -> io::Result<()> {
+        let line = match target {
+            BootTarget::Normal => "reboot".to_string(),
+            t => format!("reboot_to {t:?}"),
+        };
+        self.0.borrow_mut().power_log.push(line);
+        Ok(())
+    }
+    fn suspend(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().power_log.push("suspend".into());
+        Ok(())
+    }
+}
+
+/// The sim's Wi-Fi world.
+#[derive(Clone, Debug)]
+pub struct SimWifiState {
+    pub enabled: bool,
+    pub state: WifiState,
+    /// SSID joined (or being joined, or last failed).
+    pub current: Option<String>,
+    /// What a scan finds (all of it, strongest first).
+    pub networks: Vec<WifiNetwork>,
+    /// Saved SSIDs.
+    pub saved: Vec<String>,
+    /// The passphrase every secured network accepts.
+    pub password: String,
+    pub ip: String,
+    pub mac: String,
+    /// Scans asked for.
+    pub scans: u32,
+}
+
+impl Default for SimWifiState {
+    fn default() -> Self {
+        let net = |ssid: &str, signal, secured| WifiNetwork {
+            ssid: ssid.into(),
+            signal,
+            secured,
+            saved: false,
+        };
+        let mut s = SimWifiState {
+            enabled: true,
+            state: WifiState::Connected,
+            current: Some("Hearth".into()),
+            networks: vec![
+                net("Hearth", 80, true),
+                net("Library Guest", 64, false),
+                net("Meridian 5G", 45, true),
+                net("Corner Cafe", 30, true),
+            ],
+            saved: vec!["Hearth".into(), "Corner Cafe".into()],
+            password: "password".into(),
+            ip: "192.168.1.42".into(),
+            mac: SIM_MAC.into(),
+            scans: 0,
+        };
+        s.mark_saved();
+        s
+    }
+}
+
+pub const SIM_MAC: &str = "02:0a:3b:4c:5d:6e";
+
+impl SimWifiState {
+    fn mark_saved(&mut self) {
+        let saved = self.saved.clone();
+        for n in &mut self.networks {
+            n.saved = saved.contains(&n.ssid);
+        }
+    }
+}
+
+pub struct SimWifi(pub SimHandle);
+
+impl Wifi for SimWifi {
+    fn enabled(&self) -> bool {
+        self.0.borrow().wifi.enabled
+    }
+    fn set_enabled(&mut self, on: bool) -> io::Result<()> {
+        let w = &mut self.0.borrow_mut().wifi;
+        w.enabled = on;
+        if on {
+            // Auto-join the strongest saved network in range.
+            let best = w
+                .networks
+                .iter()
+                .find(|n| w.saved.contains(&n.ssid))
+                .map(|n| n.ssid.clone());
+            w.state = if best.is_some() {
+                WifiState::Connected
+            } else {
+                WifiState::Disconnected
+            };
+            w.current = best;
+        } else {
+            w.state = WifiState::Off;
+            w.current = None;
+        }
+        Ok(())
+    }
+    fn scan(&mut self) -> io::Result<()> {
+        let w = &mut self.0.borrow_mut().wifi;
+        if !w.enabled {
+            return Err(io::Error::other("Wi-Fi is off"));
+        }
+        w.scans += 1;
+        Ok(())
+    }
+    fn results(&mut self) -> io::Result<Vec<WifiNetwork>> {
+        let w = &mut self.0.borrow_mut().wifi;
+        if !w.enabled {
+            return Ok(Vec::new());
+        }
+        w.mark_saved();
+        let mut v = w.networks.clone();
+        v.sort_by(|a, b| b.signal.cmp(&a.signal));
+        Ok(v)
+    }
+    fn status(&mut self) -> io::Result<WifiStatus> {
+        let st = self.0.borrow();
+        let w = &st.wifi;
+        let connected = w.state == WifiState::Connected;
+        let signal = w
+            .current
+            .as_ref()
+            .filter(|_| connected)
+            .and_then(|c| w.networks.iter().find(|n| &n.ssid == c))
+            .map(|n| n.signal);
+        Ok(WifiStatus {
+            state: w.state.clone(),
+            ssid: w.current.clone().filter(|_| connected),
+            ip: connected.then(|| w.ip.clone()),
+            mac: w.enabled.then(|| w.mac.clone()),
+            signal,
+        })
+    }
+    fn saved(&mut self) -> io::Result<Vec<String>> {
+        Ok(self.0.borrow().wifi.saved.clone())
+    }
+    fn connect(&mut self, ssid: &str, psk: Option<&str>) -> io::Result<()> {
+        let w = &mut self.0.borrow_mut().wifi;
+        if !w.enabled {
+            return Err(io::Error::other("Wi-Fi is off"));
+        }
+        let Some(net) = w.networks.iter().find(|n| n.ssid == ssid).cloned() else {
+            w.state = WifiState::Failed("Network not found".into());
+            w.current = None;
+            return Ok(());
+        };
+        let known = w.saved.iter().any(|s| s == ssid);
+        let ok = match (net.secured, psk) {
+            (false, _) => true,
+            (true, Some(p)) => p == w.password,
+            (true, None) => known,
+        };
+        if ok {
+            if !known {
+                w.saved.push(ssid.to_string());
+            }
+            w.state = WifiState::Connected;
+            w.current = Some(ssid.to_string());
+        } else {
+            w.state = WifiState::Failed(
+                if psk.is_some() {
+                    "Wrong password"
+                } else {
+                    "Password needed"
+                }
+                .into(),
+            );
+            w.current = None;
+        }
+        w.mark_saved();
+        Ok(())
+    }
+    fn forget(&mut self, ssid: &str) -> io::Result<()> {
+        let w = &mut self.0.borrow_mut().wifi;
+        w.saved.retain(|s| s != ssid);
+        if w.current.as_deref() == Some(ssid) && w.state == WifiState::Connected {
+            w.current = None;
+            w.state = if w.enabled {
+                WifiState::Disconnected
+            } else {
+                WifiState::Off
+            };
+        }
+        w.mark_saved();
+        Ok(())
+    }
+    fn disconnect(&mut self) -> io::Result<()> {
+        let w = &mut self.0.borrow_mut().wifi;
+        if w.enabled {
+            w.state = WifiState::Disconnected;
+            w.current = None;
+        }
+        Ok(())
+    }
+}
+
+/// Fixed uptime for the Device info screen.
+pub const SIM_UPTIME_S: u64 = 3 * 3600 + 25 * 60 + 12;
+
+/// Paths under `root`; fixed device facts.
+pub struct SimSystem {
+    pub root: std::path::PathBuf,
+    pub ssh: bool,
+}
+
+impl crate::System for SimSystem {
+    fn paths(&self) -> crate::Paths {
+        crate::Paths {
+            books: self.root.join("books"),
+            data: self.root.join("data"),
+            logos: self.root.join("logos"),
+            boot_assets: self.root.join("boot-assets"),
+        }
+    }
+    fn info(&self) -> crate::DeviceInfo {
+        const GB: u64 = 1024 * 1024 * 1024;
+        crate::DeviceInfo {
+            model: "PocketBook InkPad Lite (PB970)".into(),
+            soc: "Allwinner B288".into(),
+            cpu: "2 x Cortex-A7, 1.0 GHz".into(),
+            ram_total_kb: Some(512 * 1024),
+            ram_free_kb: Some(231_412),
+            storage: vec![
+                ("SD card".into(), 29 * GB + GB / 2, 21 * GB + GB / 4),
+                ("System".into(), 96 * 1024 * 1024, 41 * 1024 * 1024),
+            ],
+            screen: "825 x 1200, 150 dpi, 16 greys".into(),
+            wifi_mac: Some(SIM_MAC.into()),
+            os: "eros 0.1".into(),
+            kernel: "7.4.0-eros #12 SMP PREEMPT Mon Dec 7 21:08:44 UTC 2026".into(),
+            uptime_s: Some(SIM_UPTIME_S),
+            serial: Some("B288-0000-1337".into()),
+        }
+    }
+    fn ssh_enabled(&self) -> bool {
+        self.ssh
+    }
+    fn set_ssh(&mut self, on: bool) -> io::Result<()> {
+        self.ssh = on;
+        Ok(())
+    }
+    fn logs(&self, max: usize) -> Vec<String> {
+        let all = sim_logs();
+        let skip = all.len().saturating_sub(max);
+        all[skip..].to_vec()
+    }
+}
+
+fn sim_logs() -> Vec<String> {
+    const L: &[&str] = &[
+        "[    0.000000] Booting Linux on physical CPU 0x0",
+        "[    0.000000] Linux version 7.4.0-eros (eros@build) #12 SMP PREEMPT",
+        "[    0.000000] CPU: ARMv7 Processor [410fc075] revision 5 (ARMv7), cr=10c5387d",
+        "[    0.000000] Machine model: PocketBook InkPad Lite (PB970)",
+        "[    0.000000] Memory: 497204K/524288K available",
+        "[    0.103312] smp: Brought up 1 node, 2 CPUs",
+        "[    0.241907] sunxi-mmc 1c0f000.mmc: initialized, max. request size: 16384 KB",
+        "[    0.318440] mmc0: new high speed SDHC card at address aaaa",
+        "[    0.320118] mmcblk0: mmc0:aaaa SD32G 29.7 GiB",
+        "[    0.402251] axp20x-i2c 0-0034: AXP221 found",
+        "[    0.512887] input: axp20x-pek as /devices/axp20x-pek/input/input0",
+        "[    0.690012] eros-eink: panel 1200x825, waveform loaded (EWF)",
+        "[    0.771204] input: ft5x06 as /devices/soc/1c2ac00.i2c/input/input1",
+        "[    0.880391] gpio-keys: 2 keys registered",
+        "[    1.002277] usb0: eros gadget ready, 192.168.7.2",
+        "[    1.204910] EXT4-fs (mmcblk0p2): mounted filesystem, readonly",
+        "[    1.250311] init: mounted /mnt/ext1",
+        "[    1.301118] init: dropbear started",
+        "[    1.512006] init: starting rosie",
+        "[    2.114503] eros-eink: first update, full GC16",
+        "[    3.440912] xradio: firmware loaded",
+        "[    3.612387] wlan0: link up",
+        "[   12.043110] wlan0: associated with Hearth",
+        "[   12.610443] wlan0: DHCP lease 192.168.1.42",
+        "[  240.118820] rosie: opened book, page 1",
+        "[  911.402271] rosie: frontlight 60/40",
+        "[ 3120.771902] PM: suspend entry (s2idle)",
+        "[ 3121.203318] PM: suspend exit",
+        "[ 3121.480006] wlan0: link up",
+        "[ 3122.017654] rosie: woke by power key",
+    ];
+    L.iter().map(|s| s.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_fills_everything() {
+        let (mut p, st) = headless_in(&std::env::temp_dir().join("rosie-sim-test"));
+        assert_eq!(p.light.as_ref().unwrap().get(), (60, 40));
+        assert_eq!(
+            p.battery.as_ref().unwrap().state(),
+            Some(BatteryState {
+                percent: 76,
+                charging: false
+            })
+        );
+        p.power
+            .as_mut()
+            .unwrap()
+            .reboot_to(BootTarget::Fel)
+            .unwrap();
+        p.power.as_mut().unwrap().suspend().unwrap();
+        assert_eq!(st.borrow().power_log, ["reboot_to Fel", "suspend"]);
+        assert_eq!(p.clock.local().hour, 9);
+        assert_eq!(p.system.logs(5).len(), 5);
+        assert!(p.system.logs(1000).len() >= 30);
+        assert!(!p.system.ssh_enabled());
+        p.system.set_ssh(true).unwrap();
+        assert!(p.system.ssh_enabled());
+        assert_eq!(p.system.info().ram_total_kb, Some(524288));
+    }
+
+    #[test]
+    fn wifi_flow() {
+        let (mut p, st) = headless();
+        let w = p.wifi.as_mut().unwrap();
+        let s = w.status().unwrap();
+        assert_eq!(
+            (s.state, s.ssid.as_deref(), s.ip.as_deref(), s.signal),
+            (
+                WifiState::Connected,
+                Some("Hearth"),
+                Some("192.168.1.42"),
+                Some(80)
+            )
+        );
+        let r = w.results().unwrap();
+        assert_eq!(
+            r.iter().map(|n| n.ssid.as_str()).collect::<Vec<_>>(),
+            ["Hearth", "Library Guest", "Meridian 5G", "Corner Cafe"]
+        );
+        assert_eq!(
+            r.iter().map(|n| n.saved).collect::<Vec<_>>(),
+            [true, false, false, true]
+        );
+        w.connect("Meridian 5G", Some("nope")).unwrap();
+        assert_eq!(
+            w.status().unwrap().state,
+            WifiState::Failed("Wrong password".into())
+        );
+        w.connect("Meridian 5G", Some("password")).unwrap();
+        assert_eq!(w.status().unwrap().ssid.as_deref(), Some("Meridian 5G"));
+        assert!(w.saved().unwrap().contains(&"Meridian 5G".to_string()));
+        w.connect("Library Guest", None).unwrap();
+        assert_eq!(w.status().unwrap().state, WifiState::Connected);
+        w.forget("Library Guest").unwrap();
+        assert_eq!(w.status().unwrap().state, WifiState::Disconnected);
+        w.connect("Corner Cafe", None).unwrap();
+        assert_eq!(w.status().unwrap().signal, Some(30));
+        w.set_enabled(false).unwrap();
+        assert_eq!(w.status().unwrap().state, WifiState::Off);
+        assert!(w.results().unwrap().is_empty());
+        w.set_enabled(true).unwrap();
+        assert_eq!(w.status().unwrap().ssid.as_deref(), Some("Hearth"));
+        assert_eq!(st.borrow().wifi.scans, 0);
+    }
+
+    #[test]
+    fn clock_is_settable() {
+        let (mut p, _) = headless();
+        p.clock.set_utc_offset(3600).unwrap();
+        assert_eq!(p.clock.local().hour, 10);
+    }
 }

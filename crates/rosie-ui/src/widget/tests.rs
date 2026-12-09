@@ -240,3 +240,145 @@ fn render_demo_png() {
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().unwrap().write_image_data(&c.pixels).unwrap();
 }
+
+// ---------------------------------------------------------------- keyboard
+
+#[test]
+fn keyboard_state_apply() {
+    let mut st = KeyboardState::default();
+    let mut s = String::new();
+    st.apply(KeyPress::Char('a'), &mut s);
+    st.apply(KeyPress::Shift, &mut s);
+    st.apply(KeyPress::Char('b'), &mut s);
+    st.apply(KeyPress::Char('c'), &mut s);
+    assert_eq!(s, "aBc");
+    assert!(!st.shift);
+    st.apply(KeyPress::Shift, &mut s);
+    st.apply(KeyPress::Shift, &mut s);
+    assert!(st.caps);
+    st.apply(KeyPress::Char('d'), &mut s);
+    st.apply(KeyPress::Char('e'), &mut s);
+    assert_eq!(s, "aBcDE");
+    st.apply(KeyPress::Shift, &mut s);
+    assert!(!st.caps && !st.shift);
+    st.apply(KeyPress::Space, &mut s);
+    st.apply(KeyPress::Backspace, &mut s);
+    st.apply(KeyPress::Backspace, &mut s);
+    assert_eq!(s, "aBcD");
+    st.apply(KeyPress::Symbols, &mut s);
+    assert!(st.symbols);
+    st.apply(KeyPress::Letters, &mut s);
+    assert!(!st.symbols);
+    assert_eq!(st.apply(KeyPress::Enter, &mut s), Some(KeyPress::Enter));
+    assert_eq!(st.apply(KeyPress::Hide, &mut s), Some(KeyPress::Hide));
+    assert_eq!(s, "aBcD");
+    let mut e = String::new();
+    st.apply(KeyPress::Backspace, &mut e);
+    assert_eq!(e, "");
+}
+
+fn kb_taps(state: KeyboardState) -> (Vec<(KeyPress, Rect)>, Vec<KeyPress>) {
+    let mut t = Text::new();
+    let mut cx = ctx(&mut t);
+    let mut kb = keyboard::<KeyPress>(state, |k| k);
+    let (_, h) = Widget::<KeyPress>::measure(&mut kb, &mut cx, 825, 1200);
+    assert!((380..=420).contains(&h), "height {h}");
+    kb.layout(&mut cx, Rect::new(0, 700, 825, h));
+    let mut seen: Vec<(KeyPress, Rect)> = vec![];
+    for y in 700..(700 + h as i32) {
+        for x in 0..825 {
+            if let Some((k, r)) = Widget::<KeyPress>::tap(&kb, x, y) {
+                if !seen.iter().any(|(_, q)| *q == r) {
+                    seen.push((k, r));
+                }
+            }
+        }
+    }
+    let all = seen.iter().map(|s| s.0).collect();
+    (seen, all)
+}
+
+#[test]
+fn keyboard_hit_testing() {
+    let (seen, all) = kb_taps(KeyboardState::default());
+    for (k, r) in &seen {
+        assert!(r.h >= 72 && r.w >= 56, "{k:?} {r:?}");
+    }
+    for c in "1234567890qwertyuiopasdfghjklzxcvbnm,.".chars() {
+        assert!(all.contains(&KeyPress::Char(c)), "missing {c}");
+    }
+    for k in [KeyPress::Shift, KeyPress::Symbols, KeyPress::Space, KeyPress::Backspace, KeyPress::Enter, KeyPress::Hide] {
+        assert!(all.contains(&k), "missing {k:?}");
+    }
+    // Key centres return their own key.
+    let mut t = Text::new();
+    let mut cx = ctx(&mut t);
+    let mut kb = keyboard::<KeyPress>(KeyboardState::default(), |k| k);
+    kb.layout(&mut cx, Rect::new(0, 700, 825, 408));
+    for (k, r) in &seen {
+        let (cxp, cyp) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+        assert_eq!(Widget::<KeyPress>::tap(&kb, cxp, cyp), Some((*k, *r)));
+    }
+    assert!(Widget::<KeyPress>::tap(&kb, 10, 600).is_none());
+    // Shifted and symbol pages.
+    let (_, up) = kb_taps(KeyboardState { shift: true, ..Default::default() });
+    assert!(up.contains(&KeyPress::Char('Q')) && !up.contains(&KeyPress::Char('q')));
+    let (_, sym) = kb_taps(KeyboardState { symbols: true, ..Default::default() });
+    for c in "@-_/:;!?#$%&*()'\"+=,.".chars() {
+        assert!(sym.contains(&KeyPress::Char(c)), "symbols missing {c}");
+    }
+    assert!(sym.contains(&KeyPress::Letters));
+}
+
+#[test]
+fn text_field_taps() {
+    let mut t = Text::new();
+    let mut cx = ctx(&mut t);
+    let mut f = text_field::<Msg>("hi", "x").on_tap(Msg::A).trailing_icon(Icon::Eye, Msg::B);
+    f.layout(&mut cx, Rect::new(40, 100, 745, 64));
+    assert_eq!(Widget::<Msg>::tap(&f, 100, 130).map(|m| m.0), Some(Msg::A));
+    assert_eq!(Widget::<Msg>::tap(&f, 760, 130).map(|m| m.0), Some(Msg::B));
+    assert!(Widget::<Msg>::tap(&f, 10, 130).is_none());
+}
+
+#[test]
+fn render_keyboard_png() {
+    let mut text = Text::new();
+    let mut c = Canvas::new(825, 1600);
+    c.fill(PAPER);
+    let long = "a very long line of text that must scroll so that the end shows";
+    let fields = column::<Msg>(vec![
+        text_field::<Msg>("", "Network name").on_tap(Msg::A).el(),
+        text_field::<Msg>("home-wifi", "Network name").on_tap(Msg::A).focused(true).trailing_icon(Icon::Close, Msg::B).el(),
+        text_field::<Msg>("hunter2", "Password").masked(true).trailing_icon(Icon::EyeOff, Msg::B).el(),
+        text_field::<Msg>(long, "Search").focused(true).el(),
+    ])
+    .gap(12);
+    let mut y = 0;
+    let place = |e: El<Msg>, h: u32, y0: &mut i32, text: &mut Text, c: &mut Canvas| {
+        let mut e = e;
+        let mut cx = Ctx { text };
+        e.layout(&mut cx, Rect::new(0, *y0, 825, h));
+        e.draw(&mut cx, c);
+        *y0 += h as i32 + 10;
+    };
+    let pad = |e: El<Msg>| padding((0, MARGIN, 0, MARGIN), e).el();
+    place(pad(fields.el()), 64 * 4 + 36, &mut y, &mut text, &mut c);
+    let ent = |s: KeyboardState, label: Option<&str>| {
+        let mut k = keyboard::<Msg>(s, |_| Msg::A);
+        if let Some(l) = label {
+            k = k.enter_label(l);
+        }
+        k.el()
+    };
+    place(ent(KeyboardState::default(), None), 408, &mut y, &mut text, &mut c);
+    place(ent(KeyboardState { shift: true, ..Default::default() }, None), 408, &mut y, &mut text, &mut c);
+    place(ent(KeyboardState { symbols: true, ..Default::default() }, Some("Connect")), 408, &mut y, &mut text, &mut c);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/B2/k");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = std::fs::File::create(dir.join("keyboard.png")).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), c.width, c.height);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&c.pixels).unwrap();
+}

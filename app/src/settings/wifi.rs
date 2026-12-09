@@ -1,0 +1,446 @@
+//! Wi-Fi: switch, status, scan, network list, password entry, network details.
+use super::parts::*;
+use super::{Msg as SMsg, Page, E};
+use crate::app::{App, Msg as AppMsg, Screen};
+use rosie_platform::{Platform, WifiNetwork, WifiState, WifiStatus};
+use rosie_ui::icons::Icon;
+use rosie_ui::refresh::Change;
+use rosie_ui::theme::*;
+use rosie_ui::widget::*;
+use std::io;
+
+const PER_PAGE: usize = 6;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    Toggle,
+    Scan,
+    /// Read status and scan results again.
+    Refresh,
+    /// A network row was tapped.
+    Tap(String),
+    /// Long press on a row: its detail page.
+    Detail(String),
+    Key(KeyPress),
+    ToggleMask,
+    Connect(String),
+    Forget(String),
+    Disconnect,
+}
+
+pub struct Model {
+    pub available: bool,
+    pub enabled: bool,
+    pub status: Option<WifiStatus>,
+    pub nets: Vec<WifiNetwork>,
+    pub err: Option<String>,
+    pub pw: String,
+    pub masked: bool,
+    pub kb: KeyboardState,
+    pub pw_err: Option<String>,
+}
+
+impl Model {
+    pub fn new(p: &Platform) -> Model {
+        let enabled = p.wifi.as_ref().is_some_and(|w| w.enabled());
+        Model {
+            available: p.wifi.is_some(),
+            enabled,
+            status: None,
+            nets: vec![],
+            err: None,
+            pw: String::new(),
+            masked: true,
+            kb: KeyboardState::default(),
+            pw_err: None,
+        }
+    }
+
+    /// Re-read everything from the platform.
+    pub fn reload(&mut self, p: &mut Platform) {
+        self.err = None;
+        let Some(w) = p.wifi.as_mut() else {
+            self.available = false;
+            self.enabled = false;
+            return;
+        };
+        self.enabled = w.enabled();
+        if !self.enabled {
+            self.status = None;
+            self.nets.clear();
+            return;
+        }
+        match w.status() {
+            Ok(s) => self.status = Some(s),
+            Err(e) => self.err = Some(e.to_string()),
+        }
+        match w.results() {
+            Ok(n) => self.nets = n,
+            Err(e) => self.err = Some(e.to_string()),
+        }
+    }
+
+    pub fn connected(&self) -> Option<&str> {
+        let s = self.status.as_ref()?;
+        (s.state == WifiState::Connected)
+            .then(|| s.ssid.as_deref())
+            .flatten()
+    }
+
+    /// For the Settings tab: the network name, "On" or "Off".
+    pub fn summary(&self) -> String {
+        if !self.enabled {
+            "Off".into()
+        } else {
+            self.connected()
+                .map(str::to_string)
+                .unwrap_or_else(|| "On".into())
+        }
+    }
+
+    fn status_line(&self) -> String {
+        if let Some(e) = &self.err {
+            return format!("Failed: {e}");
+        }
+        let Some(s) = &self.status else {
+            return "Not connected".into();
+        };
+        match &s.state {
+            WifiState::Off => "Off".into(),
+            WifiState::Disconnected => "Not connected".into(),
+            WifiState::Scanning => "Scanning\u{2026}".into(),
+            WifiState::Connecting => "Connecting\u{2026}".into(),
+            WifiState::Connected => format!(
+                "Connected to {} \u{b7} {}",
+                s.ssid.as_deref().unwrap_or("?"),
+                s.ip.as_deref().unwrap_or("no address yet")
+            ),
+            WifiState::Failed(e) => format!("Failed: {e}"),
+        }
+    }
+}
+
+fn sync_icon(app: &mut App) {
+    app.wifi_on = app.settings.wifi.connected().is_some();
+}
+
+/// Reload and tell the status bar.
+pub fn reload(app: &mut App, p: &mut Platform) {
+    app.settings.wifi.reload(p);
+    sync_icon(app);
+}
+
+pub fn open_password(app: &mut App, ssid: String) {
+    let m = &mut app.settings.wifi;
+    m.pw.clear();
+    m.masked = true;
+    m.kb = KeyboardState::default();
+    m.pw_err = None;
+    app.push(Screen::Setting(Page::WifiPassword(ssid)));
+}
+
+/// Back out of the current page, then refresh the list.
+fn back(app: &mut App, p: &mut Platform) -> Change {
+    let c = app.update(AppMsg::Back);
+    reload(app, p);
+    c
+}
+
+fn connect(app: &mut App, p: &mut Platform, ssid: &str, psk: Option<&str>) {
+    let r = p
+        .wifi
+        .as_mut()
+        .map(|w| w.connect(ssid, psk).and_then(|_| w.status()));
+    match r {
+        Some(Ok(s)) => {
+            app.settings.wifi.status = Some(s);
+            app.settings.wifi.err = None;
+        }
+        Some(Err(e)) => app.settings.wifi.err = Some(e.to_string()),
+        None => app.settings.wifi.err = Some("No Wi-Fi on this device".into()),
+    }
+    if let Some(w) = p.wifi.as_mut() {
+        if let Ok(n) = w.results() {
+            app.settings.wifi.nets = n;
+        }
+    }
+    sync_icon(app);
+}
+
+pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
+    match msg {
+        Msg::Toggle => {
+            let on = !app.settings.wifi.enabled;
+            let r = p.wifi.as_mut().map(|w| w.set_enabled(on));
+            reload(app, p);
+            if let Some(Err(e)) = r {
+                app.settings.wifi.err = Some(e.to_string());
+            }
+            app.page = 0;
+            Ok(Change::Content)
+        }
+        Msg::Scan => {
+            let r = p.wifi.as_mut().map(|w| w.scan());
+            reload(app, p);
+            if let Some(Err(e)) = r {
+                app.settings.wifi.err = Some(e.to_string());
+            }
+            app.page = 0;
+            Ok(Change::Content)
+        }
+        Msg::Refresh => {
+            reload(app, p);
+            Ok(Change::Content)
+        }
+        Msg::Tap(ssid) => {
+            let m = &app.settings.wifi;
+            let net = m.nets.iter().find(|n| n.ssid == ssid).cloned();
+            if m.connected() == Some(ssid.as_str()) {
+                app.push(Screen::Setting(Page::WifiNetwork(ssid)));
+                return Ok(Change::Screen);
+            }
+            match net {
+                Some(n) if n.secured && !n.saved => {
+                    open_password(app, ssid);
+                    Ok(Change::Screen)
+                }
+                _ => {
+                    connect(app, p, &ssid, None);
+                    Ok(Change::Content)
+                }
+            }
+        }
+        Msg::Detail(ssid) => {
+            app.push(Screen::Setting(Page::WifiNetwork(ssid)));
+            Ok(Change::Screen)
+        }
+        Msg::Key(k) => {
+            let Screen::Setting(Page::WifiPassword(ssid)) = app.screen.clone() else {
+                return Ok(Change::Content);
+            };
+            let m = &mut app.settings.wifi;
+            m.pw_err = None;
+            match m.kb.apply(k, &mut m.pw) {
+                Some(KeyPress::Enter) => return update(app, p, Msg::Connect(ssid)),
+                _ => Ok(Change::Content),
+            }
+        }
+        Msg::ToggleMask => {
+            app.settings.wifi.masked = !app.settings.wifi.masked;
+            Ok(Change::Content)
+        }
+        Msg::Connect(ssid) => {
+            let pw = app.settings.wifi.pw.clone();
+            if pw.is_empty() {
+                app.settings.wifi.pw_err = Some("Enter the password first".into());
+                return Ok(Change::Content);
+            }
+            connect(app, p, &ssid, Some(&pw));
+            let failed = match app.settings.wifi.status.as_ref().map(|s| s.state.clone()) {
+                Some(WifiState::Failed(e)) => Some(e),
+                _ => app.settings.wifi.err.clone(),
+            };
+            match failed {
+                Some(e) => {
+                    app.settings.wifi.pw_err = Some(e);
+                    Ok(Change::Content)
+                }
+                None => {
+                    app.settings.wifi.pw.clear();
+                    Ok(back(app, p))
+                }
+            }
+        }
+        Msg::Forget(ssid) => {
+            let r = p.wifi.as_mut().map(|w| w.forget(&ssid));
+            let c = back(app, p);
+            if let Some(Err(e)) = r {
+                app.settings.wifi.err = Some(e.to_string());
+            }
+            Ok(c)
+        }
+        Msg::Disconnect => {
+            let r = p.wifi.as_mut().map(|w| w.disconnect());
+            let c = back(app, p);
+            if let Some(Err(e)) = r {
+                app.settings.wifi.err = Some(e.to_string());
+            }
+            Ok(c)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- views
+
+fn w(m: Msg) -> AppMsg {
+    set(SMsg::Wifi(m))
+}
+
+fn net_row(m: &Model, n: &WifiNetwork, last: bool) -> E {
+    let connected = m.connected() == Some(n.ssid.as_str());
+    let sub = if connected {
+        "Connected"
+    } else if n.saved {
+        "Saved"
+    } else if n.secured {
+        "Secured"
+    } else {
+        "Open"
+    };
+    let mut items: Vec<E> = vec![];
+    if n.secured {
+        items.push(lock().el());
+    }
+    items.push(bars(n.signal).el());
+    if connected {
+        items.push(icon(Icon::Check).size(32).el());
+    }
+    let mut r = list_row(n.ssid.clone())
+        .subtitle(sub)
+        .leading(icon(Icon::Wifi).el())
+        .trailing(Trailing::El(row(items).gap(M).el()))
+        .on_tap(w(Msg::Tap(n.ssid.clone())));
+    if last {
+        r = r.no_divider();
+    }
+    tappable(r.el(), w(Msg::Tap(n.ssid.clone())))
+        .on_long(w(Msg::Detail(n.ssid.clone())))
+        .el()
+}
+
+pub fn view(app: &mut App) -> E {
+    let m = &app.settings.wifi;
+    let mut col = column(vec![
+        header("Wi-Fi").back(AppMsg::Back).el(),
+        gap(S as u32),
+        list_row("Wi-Fi")
+            .trailing(Trailing::Toggle(m.enabled))
+            .on_tap(w(Msg::Toggle))
+            .el(),
+    ]);
+    if !m.available {
+        col = col.push(note("This device has no Wi-Fi.", BODY.color(INK_2)));
+        let body = col.el();
+        return crate::screens::frame(app, body, None, false);
+    }
+    let mut pages = 1;
+    if m.enabled {
+        col = col.push(note(m.status_line(), BODY.color(INK_2)));
+        let btns = row(vec![])
+            .gap(M)
+            .flex(1, secondary("Scan", w(Msg::Scan)).icon(Icon::Search).el())
+            .flex(1, secondary("Refresh", w(Msg::Refresh)).el());
+        col = col.push(padding((S, MARGIN, 0, MARGIN), btns.el()).el());
+        col = col.push(section("Networks"));
+        let (range, n_pages) = page_range(m.nets.len(), PER_PAGE, app.page);
+        pages = n_pages;
+        let nets = &m.nets[range.clone()];
+        if nets.is_empty() {
+            col = col.push(note("No networks found. Tap Scan.", BODY.color(INK_2)));
+        }
+        for (i, n) in nets.iter().enumerate() {
+            col = col.push(net_row(m, n, i + 1 == nets.len()));
+        }
+    }
+    app.pages = pages;
+    app.page = app.page.min(pages - 1);
+    let mut body = column(vec![]).flex(1, col.el());
+    if pages > 1 {
+        body = body.push(
+            padding(
+                (0, MARGIN, S, MARGIN),
+                pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el(),
+            )
+            .el(),
+        );
+    }
+    crate::screens::frame(app, body.el(), None, false)
+}
+
+pub fn password_view(app: &mut App, ssid: &str) -> E {
+    let m = &app.settings.wifi;
+    let eye = if m.masked { Icon::Eye } else { Icon::EyeOff };
+    let field = text_field(&m.pw, "Password")
+        .masked(m.masked)
+        .focused(true)
+        .trailing_icon(eye, w(Msg::ToggleMask));
+    let err = m
+        .pw_err
+        .as_ref()
+        .map(|e| format!("Failed: {e}"))
+        .unwrap_or_default();
+    let col = column(vec![
+        header(format!("Join {ssid}")).back(AppMsg::Back).el(),
+        gap(S as u32),
+        note(format!("Enter the password for {ssid}."), BODY.color(INK_2)),
+        padding((S, MARGIN, S, MARGIN), field.el()).el(),
+        note(err, BODY),
+    ])
+    .flex(1, spacer_el())
+    .push(
+        keyboard(m.kb, |k| w(Msg::Key(k)))
+            .enter_label("Connect")
+            .el(),
+    );
+    crate::screens::frame(app, col.el(), None, false)
+}
+
+pub fn detail_view(app: &mut App, ssid: &str) -> E {
+    let m = &app.settings.wifi;
+    let net = m.nets.iter().find(|n| n.ssid == ssid);
+    let connected = m.connected() == Some(ssid);
+    let saved = net.is_some_and(|n| n.saved) || connected;
+    let mut col = column(vec![
+        header(ssid.to_string()).back(AppMsg::Back).el(),
+        gap(S as u32),
+    ]);
+    let state = if connected {
+        "Connected".to_string()
+    } else if saved {
+        "Saved".to_string()
+    } else {
+        "Not saved".to_string()
+    };
+    col = col.push(kv("Status", &state));
+    if let Some(n) = net {
+        col = col.push(kv("Signal", &format!("{} %", n.signal)));
+        col = col.push(kv(
+            "Security",
+            if n.secured {
+                "Password protected"
+            } else {
+                "Open"
+            },
+        ));
+    }
+    if connected {
+        if let Some(ip) = m.status.as_ref().and_then(|s| s.ip.clone()) {
+            col = col.push(kv("Address", &ip));
+        }
+    }
+    col = col.push(gap(M as u32));
+    if connected {
+        col = col.push(
+            list_row("Disconnect")
+                .subtitle("Stay saved, but leave the network")
+                .on_tap(w(Msg::Disconnect))
+                .el(),
+        );
+    } else if saved {
+        col = col.push(
+            list_row("Connect")
+                .on_tap(w(Msg::Tap(ssid.to_string())))
+                .el(),
+        );
+    }
+    if saved {
+        col = col.push(
+            list_row("Forget this network")
+                .subtitle("Removes the saved password")
+                .on_tap(w(Msg::Forget(ssid.to_string())))
+                .no_divider()
+                .el(),
+        );
+    }
+    crate::screens::frame(app, col.el(), None, false)
+}

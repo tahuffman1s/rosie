@@ -8,9 +8,11 @@
 
 mod controls;
 mod layout;
+pub mod keyboard;
 
 pub use controls::*;
 pub use layout::*;
+pub use keyboard::*;
 
 use crate::canvas::Canvas;
 use crate::text::Text;

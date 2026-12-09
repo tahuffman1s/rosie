@@ -1,0 +1,468 @@
+//! Developer tools, logs, screen test, version and device info.
+use super::parts::*;
+use super::{Msg as SMsg, Page, E};
+use crate::app::{App, Msg as AppMsg};
+use rosie_platform::{BootTarget, DeviceInfo, Platform};
+use rosie_ui::canvas::{dither16, Canvas};
+use rosie_ui::refresh::Change;
+use rosie_ui::theme::*;
+use rosie_ui::widget::*;
+use rosie_ui::Rect;
+use std::io;
+
+const LOG_LINES: usize = 22;
+const INFO_ROWS: usize = 9;
+pub const TEST_PAGES: usize = 5;
+// Pattern order: steps, black, checkerboard, white, text. A tap shows the pressed
+// (inverted) screen first, so no pattern may follow its own inverse.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    /// Ask before rebooting into `target` (opens the confirm sheet).
+    Ask(BootTarget),
+    /// The sheet's confirm button.
+    Reboot,
+    ToggleSsh,
+    /// Next screen-test pattern.
+    TestNext,
+}
+
+pub struct Model {
+    pub confirm: Option<BootTarget>,
+    pub ssh: bool,
+    pub ip: Option<String>,
+    pub note: Option<String>,
+    pub logs: Vec<String>,
+    pub info: DeviceInfo,
+    pub battery: Option<rosie_platform::BatteryState>,
+}
+
+impl Model {
+    pub fn new(p: &Platform) -> Model {
+        Model {
+            confirm: None,
+            ssh: p.system.ssh_enabled(),
+            ip: None,
+            note: None,
+            logs: vec![],
+            info: DeviceInfo::default(),
+            battery: None,
+        }
+    }
+
+    pub fn load_developer(&mut self, p: &mut Platform) {
+        self.ssh = p.system.ssh_enabled();
+        self.ip = p
+            .wifi
+            .as_mut()
+            .and_then(|w| w.status().ok())
+            .and_then(|s| s.ip);
+        self.note = None;
+    }
+
+    pub fn load_logs(&mut self, p: &Platform) {
+        self.logs = p.system.logs(400);
+    }
+
+    pub fn load_info(&mut self, p: &Platform) {
+        self.info = p.system.info();
+        self.battery = p.battery.as_ref().and_then(|b| b.state());
+    }
+}
+
+fn target_name(t: BootTarget) -> &'static str {
+    match t {
+        BootTarget::Normal => "Restart",
+        BootTarget::Recovery => "recovery",
+        BootTarget::Fel => "USB download mode",
+    }
+}
+
+pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
+    match msg {
+        Msg::Ask(t) => {
+            app.settings.dev.confirm = Some(t);
+            app.sort_open = true;
+            Ok(Change::Content)
+        }
+        Msg::Reboot => {
+            app.sort_open = false;
+            let Some(t) = app.settings.dev.confirm.take() else {
+                return Ok(Change::Content);
+            };
+            let r = match p.power.as_mut() {
+                Some(pw) => pw.reboot_to(t),
+                None => Err(io::Error::from(io::ErrorKind::Unsupported)),
+            };
+            app.settings.dev.note = Some(match r {
+                Ok(()) => format!("Rebooting into {}\u{2026}", target_name(t)),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => match t {
+                    // TODO(A2): the boot stage still has to define the recovery flag.
+                    BootTarget::Recovery => {
+                        "Not available yet: the boot stage does not start recovery on request."
+                            .to_string()
+                    }
+                    _ => "This device cannot do that from here.".to_string(),
+                },
+                Err(e) => format!("Could not reboot: {e}"),
+            });
+            Ok(Change::Content)
+        }
+        Msg::ToggleSsh => {
+            let on = !app.settings.dev.ssh;
+            let r = p.system.set_ssh(on);
+            app.settings.dev.load_developer(p);
+            if let Err(e) = r {
+                app.settings.dev.note = Some(format!("Could not change SSH: {e}"));
+            }
+            Ok(Change::Content)
+        }
+        Msg::TestNext => {
+            app.page = (app.page + 1) % TEST_PAGES;
+            // Every pattern is drawn with a full GC16 refresh.
+            Ok(Change::LeaveBook)
+        }
+    }
+}
+
+fn d(m: Msg) -> AppMsg {
+    set(SMsg::Dev(m))
+}
+
+// ---------------------------------------------------------------- developer
+
+pub fn developer_view(app: &mut App) -> E {
+    let m = &app.settings.dev;
+    let ssh_sub = if !m.ssh {
+        "Off".to_string()
+    } else {
+        match &m.ip {
+            Some(ip) => format!("On \u{b7} ssh root@{ip}"),
+            None => "On \u{b7} no network address yet".to_string(),
+        }
+    };
+    let mut col = column(vec![
+        header("Developer").back(AppMsg::Back).el(),
+        section("Restart"),
+        list_row("Reboot to recovery")
+            .subtitle("Starts the recovery system")
+            .trailing(Trailing::Chevron)
+            .on_tap(d(Msg::Ask(BootTarget::Recovery)))
+            .el(),
+        list_row("Reboot to USB download mode")
+            .subtitle("FEL: for sunxi-fel on a computer")
+            .trailing(Trailing::Chevron)
+            .on_tap(d(Msg::Ask(BootTarget::Fel)))
+            .no_divider()
+            .el(),
+    ]);
+    if let Some(n) = &m.note {
+        col = col.push(note(n.clone(), BODY));
+    }
+    col = col.push(section("Remote access"));
+    col = col.push(
+        list_row("SSH")
+            .subtitle(ssh_sub)
+            .trailing(Trailing::Toggle(m.ssh))
+            .on_tap(d(Msg::ToggleSsh))
+            .no_divider()
+            .el(),
+    );
+    col = col.push(section("Tools"));
+    col = col.push(nav_row(
+        "Show logs",
+        None,
+        set(SMsg::Open(Page::Logs)),
+        false,
+    ));
+    col = col.push(nav_row(
+        "Screen test",
+        None,
+        set(SMsg::Open(Page::ScreenTest)),
+        false,
+    ));
+    col = col.push(nav_row(
+        "Version info",
+        None,
+        set(SMsg::Open(Page::Version)),
+        true,
+    ));
+    let page = crate::screens::frame(app, col.el(), None, false);
+    match app.settings.dev.confirm {
+        Some(t) if app.sort_open => with_confirm(page, t),
+        _ => page,
+    }
+}
+
+/// The confirm sheet over the lower part of the screen; tapping outside closes it.
+fn with_confirm(page: E, t: BootTarget) -> E {
+    let (title, text, go) = match t {
+        BootTarget::Recovery => (
+            "Reboot to recovery?",
+            "The device restarts into the recovery system, which can repair or reinstall eros. Rosie closes. Unsaved settings are kept.",
+            "Reboot",
+        ),
+        BootTarget::Fel => (
+            "Reboot to USB download mode?",
+            "The device restarts into the SoC's USB download mode (FEL) and stays there, with a blank screen, until a computer running sunxi-fel talks to it.",
+            "Reboot",
+        ),
+        BootTarget::Normal => ("Restart?", "The device restarts.", "Restart"),
+    };
+    let btns = row(vec![])
+        .gap(M)
+        .flex(1, secondary("Cancel", AppMsg::Dismiss).el())
+        .flex(1, primary(go, d(Msg::Reboot)).el());
+    let body = column(vec![
+        label(title, TITLE).el(),
+        label(text, BODY).el(),
+        btns.el(),
+    ])
+    .gap(M)
+    .padding((L, MARGIN, L, MARGIN));
+    let sheet = crate::widgets::panel(body.el(), AppMsg::Swallow).el();
+    let backdrop = column(vec![])
+        .flex(1, tappable(spacer_el(), AppMsg::Dismiss).el())
+        .push(sheet)
+        .el();
+    overlay(vec![page, backdrop]).el()
+}
+
+// ---------------------------------------------------------------- logs
+
+pub fn logs_view(app: &mut App) -> E {
+    let page = app.page;
+    let m = &app.settings.dev;
+    let (range, pages) = page_range(m.logs.len(), LOG_LINES, page);
+    let mut col = column(vec![header("Logs").back(AppMsg::Back).el(), gap(S as u32)]);
+    if m.logs.is_empty() {
+        col = col.push(note("The log is empty.", BODY.color(INK_2)));
+    }
+    for line in &m.logs[range] {
+        col = col.push(
+            padding(
+                (0, MARGIN, 0, MARGIN),
+                sized(
+                    None,
+                    Some(36),
+                    label(line.clone(), CAPTION.color(INK)).lines(1).el(),
+                )
+                .el(),
+            )
+            .el(),
+        );
+    }
+    app.pages = pages;
+    app.page = page.min(pages - 1);
+    let body = column(vec![]).flex(1, col.el()).push(
+        padding(
+            (0, MARGIN, S, MARGIN),
+            pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el(),
+        )
+        .el(),
+    );
+    crate::screens::frame(app, body.el(), None, false)
+}
+
+// ---------------------------------------------------------------- screen test
+
+struct Pattern {
+    n: usize,
+    r: Rect,
+}
+
+impl<M> Widget<M> for Pattern {
+    fn measure(&mut self, _: &mut Ctx, max_w: u32, max_h: u32) -> (u32, u32) {
+        (max_w, max_h)
+    }
+    fn layout(&mut self, _: &mut Ctx, r: Rect) {
+        self.r = r;
+    }
+    fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
+        let r = self.r;
+        match self.n {
+            0 => {
+                // 16 steps, black at the top, with the level in each band.
+                let bh = r.h / 16;
+                for i in 0..16u32 {
+                    let g = (i * 17) as u8;
+                    let band = Rect::new(r.x, r.y + (i * bh) as i32, r.w, bh);
+                    c.fill_rect(band, g);
+                    let ink = if g < 120 { PAPER } else { INK };
+                    cx.text.draw(
+                        c,
+                        &format!("{i:2}  ({g})"),
+                        &CAPTION.color(ink),
+                        Rect::new(r.x + 24, band.y + 12, 200, bh.saturating_sub(12)),
+                        rosie_ui::widget::TextAlign::Left,
+                        Some(1),
+                    );
+                }
+            }
+            1 => c.fill_rect(r, INK),
+            3 => c.fill_rect(r, PAPER),
+            2 => {
+                // 16 px checkerboard.
+                for y in 0..r.h as i32 {
+                    for x in 0..r.w as i32 {
+                        let on = ((x / 16) + (y / 16)) % 2 == 0;
+                        c.pixels[((r.y + y) as usize) * c.width as usize + (r.x + x) as usize] =
+                            if on { INK } else { PAPER };
+                    }
+                }
+            }
+            _ => {
+                // A ramp, dithered the way images are.
+                for y in 0..r.h as i32 {
+                    for x in 0..r.w as i32 {
+                        let v = (x * 255 / (r.w as i32 - 1).max(1)) as u8;
+                        c.pixels[((r.y + y) as usize) * c.width as usize + (r.x + x) as usize] =
+                            dither16(v, x as u32, y as u32);
+                    }
+                }
+            }
+        }
+    }
+    fn rect(&self) -> Rect {
+        self.r
+    }
+}
+
+pub fn test_view(app: &mut App) -> E {
+    app.pages = TEST_PAGES;
+    app.page = app.page.min(TEST_PAGES - 1);
+    let n = app.page;
+    let content: E = if n == 4 {
+        let line = |t: &str, st: TextStyle| -> E {
+            sized(
+                None,
+                Some((st.px() * 1.5) as u32),
+                label(t, st).lines(1).el(),
+            )
+            .el()
+        };
+        let fox = "The quick brown fox jumps over";
+        let sample = column(vec![
+            gap(XXL as u32),
+            line("Screen test", DISPLAY),
+            line("Inter and Literata at reading sizes", BODY),
+            line(fox, HEADLINE),
+            line(fox, BOOK_TITLE),
+            line(fox, BODY_SERIF),
+            line(fox, BODY),
+            line(fox, CAPTION),
+            line(
+                "0123456789 \u{201c}quotes\u{201d} \u{2014} \u{2026} \u{e9}\u{e8}\u{fc}\u{f1}",
+                BODY,
+            ),
+            line("Secondary text (68)", BODY.color(INK_2)),
+            line("Disabled text (119)", BODY.color(INK_3)),
+            line("Rule (170)", BODY.color(LINE)),
+        ])
+        .gap(S)
+        .padding((0, MARGIN, 0, MARGIN));
+        column(vec![sample.el()])
+            .flex(1, spacer_el())
+            .push(
+                sized(
+                    None,
+                    Some(300),
+                    Pattern {
+                        n: 4,
+                        r: Rect::default(),
+                    }
+                    .el(),
+                )
+                .el(),
+            )
+            .el()
+    } else {
+        Pattern {
+            n,
+            r: Rect::default(),
+        }
+        .el()
+    };
+    tappable(content, d(Msg::TestNext)).el()
+}
+
+// ---------------------------------------------------------------- version and device info
+
+pub fn version_view(app: &mut App) -> E {
+    let i = app.settings.dev.info.clone();
+    let col = column(vec![
+        header("Version info").back(AppMsg::Back).el(),
+        gap(S as u32),
+        kv("Rosie", env!("CARGO_PKG_VERSION")),
+        kv("eros", &i.os),
+        kv("Kernel", &i.kernel),
+        kv("Licence", "AGPL-3.0-or-later"),
+    ]);
+    crate::screens::frame(app, col.el(), None, false)
+}
+
+pub fn info_view(app: &mut App) -> E {
+    let page = app.page;
+    let m = &app.settings.dev;
+    let i = &m.info;
+    let mut rows: Vec<(String, String)> = vec![
+        ("Model".into(), i.model.clone()),
+        ("SoC".into(), i.soc.clone()),
+        ("CPU".into(), i.cpu.clone()),
+    ];
+    if let Some(t) = i.ram_total_kb {
+        let free = i
+            .ram_free_kb
+            .map(|f| format!(", {} free", size(f * 1024)))
+            .unwrap_or_default();
+        rows.push(("Memory".into(), format!("{}{free}", size(t * 1024))));
+    }
+    for (name, total, free) in &i.storage {
+        rows.push((
+            name.clone(),
+            format!("{} free of {}", size(*free), size(*total)),
+        ));
+    }
+    rows.push(("Screen".into(), i.screen.clone()));
+    if let Some(mac) = &i.wifi_mac {
+        rows.push(("Wi-Fi address".into(), mac.clone()));
+    }
+    rows.push(("eros".into(), i.os.clone()));
+    rows.push(("Kernel".into(), i.kernel.clone()));
+    if let Some(u) = i.uptime_s {
+        rows.push(("Uptime".into(), duration(u)));
+    }
+    if let Some(b) = m.battery {
+        rows.push((
+            "Battery".into(),
+            format!(
+                "{} %{}",
+                b.percent,
+                if b.charging { ", charging" } else { "" }
+            ),
+        ));
+    }
+    rows.push(("Rosie".into(), env!("CARGO_PKG_VERSION").into()));
+    if let Some(s) = &i.serial {
+        rows.push(("Serial".into(), s.clone()));
+    }
+    rows.retain(|r| !r.1.is_empty());
+    let (range, pages) = page_range(rows.len(), INFO_ROWS, page);
+    let mut col = column(vec![
+        header("Device info").back(AppMsg::Back).el(),
+        gap(S as u32),
+    ]);
+    for (k, v) in &rows[range] {
+        col = col.push(kv(k, v));
+    }
+    app.pages = pages;
+    app.page = page.min(pages - 1);
+    let body = column(vec![]).flex(1, col.el()).push(
+        padding(
+            (0, MARGIN, S, MARGIN),
+            pager(app.page, pages, AppMsg::PagePrev, AppMsg::PageNext).el(),
+        )
+        .el(),
+    );
+    crate::screens::frame(app, body.el(), None, false)
+}

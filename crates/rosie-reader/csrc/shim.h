@@ -6,7 +6,11 @@ typedef struct rr_doc rr_doc;
 
 /* Every function that can fail returns 0 on success (or NULL / negative), and leaves a
  * message retrievable with rr_error. rr_open writes its error to err instead. */
-rr_doc *rr_open(const char *path, char *err, size_t errlen);
+rr_doc *rr_open(const char *path, const char *magic, char *err, size_t errlen);
+/* From memory (copied); magic is an extension such as "html" or "fb2". */
+rr_doc *rr_open_mem(const unsigned char *data, size_t len, const char *magic, char *err, size_t errlen);
+/* The first entry of the zip at path whose name ends in suffix (FBZ: ".fb2"). */
+rr_doc *rr_open_zip_entry(const char *path, const char *suffix, const char *magic, char *err, size_t errlen);
 void rr_close(rr_doc *d);
 const char *rr_error(const rr_doc *d);
 
@@ -30,5 +34,9 @@ int rr_search(rr_doc *d, int page, const char *needle, unsigned w, unsigned h, i
 
 /* Returns the length written (0 if absent). */
 int rr_metadata(rr_doc *d, const char *key, char *buf, size_t size);
+
+/* One zip entry into malloc'd memory (0 ok, -1 missing); release with rr_free. */
+int rr_zip_read(const char *path, const char *name, unsigned char **out, size_t *len);
+void rr_free(void *p);
 
 #endif

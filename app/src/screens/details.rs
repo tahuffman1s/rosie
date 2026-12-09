@@ -1,36 +1,33 @@
-//! Book details, and the reader placeholder.
+//! Book details.
 use super::*;
-use crate::mock::Status;
+use rosie_library::{BookId, Format};
 
 const COVER_W: u32 = 280;
 const COVER_H: u32 = 420;
 
-fn size_text(kb: u32) -> String {
+fn size_text(bytes: u64) -> String {
+    let kb = bytes / 1000;
     if kb >= 1000 { format!("{:.1} MB", kb as f32 / 1000.0) } else { format!("{kb} KB") }
 }
 
-fn ago(days: u32) -> String {
-    match days {
-        0 => "Today".to_string(),
-        1 => "Yesterday".to_string(),
-        2..=13 => format!("{days} days ago"),
-        14..=59 => format!("{} weeks ago", days / 7),
-        _ => format!("{} months ago", days / 30),
-    }
+fn format_name(f: Format) -> String {
+    format!("{f:?}").to_uppercase()
 }
 
-pub fn view(app: &mut App, id: u32) -> E {
-    let Some(b) = app.lib.get(id).cloned() else {
+pub fn view(app: &mut App, id: BookId) -> E {
+    let Some(b) = app.book(id) else {
         return frame(app, column(vec![header("Details").back(Msg::Back).el()]).el(), None, false);
     };
-    let (st, prog) = app.effective(&b);
+    let (st, prog) = (b.status, b.progress);
     let cover = app.cover(&b, COVER_W, COVER_H);
 
-    let mut info = column(vec![label(&b.title, HEADLINE).lines(3).el(), gap(S as u32), label(&b.author, BODY.color(INK_2)).el()]);
-    if let Some((s, i)) = &b.series {
-        info = info.push(gap(XS as u32)).push(label(format!("{s} \u{b7} Book {}", index(*i)), CAPTION).el());
+    let mut info = column(vec![label(&b.title, HEADLINE).lines(3).el(), gap(S as u32), label(author(&b), BODY.color(INK_2)).lines(2).el()]);
+    if let Some(s) = &b.series {
+        let book = s.index.map(|i| format!(" \u{b7} Book {}", index(i))).unwrap_or_default();
+        info = info.push(gap(XS as u32)).push(label(format!("{}{book}", s.name), CAPTION).el());
     }
-    info = info.push(gap(S as u32)).push(label(format!("{} \u{b7} {} \u{b7} {} pages", b.format, size_text(b.size_kb), b.pages), CAPTION).el());
+    let size = std::fs::metadata(&b.path).map(|m| m.len()).unwrap_or(0);
+    info = info.push(gap(S as u32)).push(label(format!("{} \u{b7} {}", format_name(b.format), size_text(size)), CAPTION).el());
     if st == Status::Reading {
         info = info.push(gap(M as u32)).push(progress(prog).label(percent(prog)).el());
     }
@@ -45,18 +42,24 @@ pub fn view(app: &mut App, id: u32) -> E {
         .gap(XL)
         .flex(1, info.el());
 
-    let top = column(vec![gap(L as u32), hero.el(), gap(XXL as u32 - 4), label(&b.description, BODY_SERIF).el(), gap(XL as u32 + 8)])
-        .padding((0, MARGIN, 0, MARGIN));
-    let mut meta = column(vec![list_row("Added").trailing(Trailing::Text(ago(b.added_days_ago))).el()]);
-    meta = meta.push(list_row("Tags").subtitle(b.tags.join(", ")).el());
-    meta = meta.push(list_row("Format").trailing(Trailing::Text(b.format.to_string())).no_divider().el());
+    let top = column(vec![gap(L as u32), hero.el(), gap(XXL as u32)]).padding((0, MARGIN, 0, MARGIN));
+    let status = match st {
+        Status::New => "Not started".to_string(),
+        Status::Reading => format!("Reading \u{b7} {}", percent(prog)),
+        Status::Finished => "Finished".to_string(),
+    };
+    let mut meta = column(vec![list_row("Status").trailing(Trailing::Text(status)).el()]);
+    meta = meta.push(list_row("Added").trailing(Trailing::Text(ago(app.now, b.added))).el());
+    if let Some(t) = b.last_read {
+        meta = meta.push(list_row("Last read").trailing(Trailing::Text(ago(app.now, t))).el());
+    }
+    if !b.tags.is_empty() {
+        meta = meta.push(list_row("Tags").subtitle(b.tags.join(", ")).el());
+    }
+    if let Some(l) = &b.language {
+        meta = meta.push(list_row("Language").trailing(Trailing::Text(l.clone())).el());
+    }
+    meta = meta.push(list_row("Format").trailing(Trailing::Text(format_name(b.format))).no_divider().el());
     let body = column(vec![header("Details").back(Msg::Back).el(), top.el(), meta.el()]);
-    frame(app, body.el(), None, false)
-}
-
-pub fn reader_view(app: &mut App, id: u32) -> E {
-    let title = app.lib.get(id).map(|b| b.title.clone()).unwrap_or_default();
-    let body = column(vec![header(title).back(Msg::Back).el()])
-        .flex(1, center(label("The reader arrives in M3.", HEADLINE).center().el()).el());
     frame(app, body.el(), None, false)
 }

@@ -2,6 +2,8 @@
 
 mod cover;
 mod meta;
+mod more;
+mod render;
 
 use crate::*;
 use meta::Meta;
@@ -58,7 +60,16 @@ fn format_str(f: Format) -> &'static str {
         Format::Pdf => "pdf",
         Format::Cbz => "cbz",
         Format::Fb2 => "fb2",
+        Format::Fbz => "fbz",
         Format::Mobi => "mobi",
+        Format::Azw3 => "azw3",
+        Format::Cbr => "cbr",
+        Format::Txt => "txt",
+        Format::Html => "html",
+        Format::Rtf => "rtf",
+        Format::Docx => "docx",
+        Format::Odt => "odt",
+        Format::Djvu => "djvu",
     }
 }
 
@@ -68,6 +79,15 @@ fn format_from(s: &str) -> Format {
         "pdf" => Format::Pdf,
         "cbz" => Format::Cbz,
         "fb2" => Format::Fb2,
+        "fbz" => Format::Fbz,
+        "azw3" => Format::Azw3,
+        "cbr" => Format::Cbr,
+        "txt" => Format::Txt,
+        "html" => Format::Html,
+        "rtf" => Format::Rtf,
+        "docx" => Format::Docx,
+        "odt" => Format::Odt,
+        "djvu" => Format::Djvu,
         _ => Format::Mobi,
     }
 }
@@ -148,7 +168,7 @@ struct Found {
     size: i64,
 }
 
-fn walk(dir: &Path, skip: &Path, out: &mut Vec<Found>) -> std::io::Result<()> {
+fn walk(dir: &Path, skip: &[&Path], out: &mut Vec<Found>) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let Ok(e) = e else { continue };
         let name = e.file_name();
@@ -158,7 +178,7 @@ fn walk(dir: &Path, skip: &Path, out: &mut Vec<Found>) -> std::io::Result<()> {
         let path = e.path();
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
-            if path != skip {
+            if !skip.iter().any(|s| path == *s) {
                 let _ = walk(&path, skip, out);
             }
         } else if let Some(format) = Format::from_path(&path) {
@@ -225,7 +245,9 @@ impl Inner {
 
     pub fn scan(&mut self) -> Result<ScanReport> {
         let mut found = Vec::new();
-        walk(&self.config.books_dir, &self.config.thumbs_dir, &mut found)?;
+        let mut skip: Vec<&Path> = self.config.exclude.iter().map(|p| p.as_path()).collect();
+        skip.push(&self.config.thumbs_dir);
+        walk(&self.config.books_dir, &skip, &mut found)?;
         let mut per_dir: HashMap<PathBuf, usize> = HashMap::new();
         for f in &found {
             *per_dir.entry(f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()).or_default() += 1;
@@ -282,8 +304,14 @@ impl Inner {
                 }
             };
             cover::remove_thumbs(&self.config.thumbs_dir, id);
+            let c = &self.config;
             let thumbs = cover_bytes
-                .and_then(|b| cover::make_thumbs(&b, &self.config.thumbs_dir, id, self.config.thumbs));
+                .and_then(|b| cover::make_thumbs(&b, &c.thumbs_dir, id, c.thumbs))
+                .or_else(|| {
+                    // No usable embedded cover: render the first page.
+                    let b = render::first_page(&f.path, f.format)?;
+                    cover::make_thumbs(&b, &c.thumbs_dir, id, c.thumbs)
+                });
             let (g, h) = match thumbs {
                 Some((g, h)) => (Some(g.to_string_lossy().into_owned()), Some(h.to_string_lossy().into_owned())),
                 None => (None, None),

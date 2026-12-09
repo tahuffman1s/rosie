@@ -7,3 +7,11 @@ license.workspace = true
 [dependencies]
 rosie-platform.workspace = true
 rosie-ui.workspace = true
+rosie-library.workspace = true
+rosie-reader.workspace = true
+png = "0.18.1"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,20 @@
+[package]
+name = "rosie-djvu"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+build = "build.rs"
+exclude = [".cache"]
+description = "DjVu document reader built on djvulibre (GPL-2.0-or-later), statically linked"
+
+[features]
+# Fixture generator for tests of this and other crates (host builds only).
+testing = []
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+rosie-djvu = { path = ".", features = ["testing"] }

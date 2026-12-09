@@ -9,15 +9,33 @@ use std::process::Command;
 
 const VERSION: &str = "1.26.7";
 const SHA256: &str = "52014fcecac48ae3ead947eb90572ff7da9acf9550711675872944e8ef8c4966";
+// libarchive (BSD-2-Clause) gives MuPDF its RAR reader (CBR). Read side only, RAR4 and
+// RAR5 only, no zlib/bz2/lzma/crypto/iconv/xml.
+const LA_VERSION: &str = "3.8.1";
+const LA_SHA256: &str = "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=csrc");
     println!("cargo:rerun-if-env-changed=ROSIE_MUPDF_TARBALL");
+    println!("cargo:rerun-if-env-changed=ROSIE_LIBARCHIVE_TARBALL");
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let tarball = fetch(&manifest.join(".cache"));
+    let tarball = fetch(
+        &manifest.join(".cache"),
+        "ROSIE_MUPDF_TARBALL",
+        &format!("mupdf-{VERSION}-source.tar.gz"),
+        &format!("https://mupdf.com/downloads/archive/mupdf-{VERSION}-source.tar.gz"),
+        SHA256,
+    );
+    let la_tarball = fetch(
+        &manifest.join(".cache"),
+        "ROSIE_LIBARCHIVE_TARBALL",
+        &format!("libarchive-{LA_VERSION}.tar.gz"),
+        &format!("https://github.com/libarchive/libarchive/releases/download/v{LA_VERSION}/libarchive-{LA_VERSION}.tar.gz"),
+        LA_SHA256,
+    );
 
     let src = out.join(format!("mupdf-{VERSION}-source"));
     let marker = out.join("extracted");
@@ -40,6 +58,33 @@ fn main() {
     };
     let ar_cmd = ar.get_program().to_string_lossy().into_owned();
 
+    let la_src = out.join(format!("libarchive-{LA_VERSION}"));
+    let la_build = out.join("libarchive-build");
+    if !la_build.join(".libs/libarchive.a").exists() {
+        let _ = fs::remove_dir_all(&la_src);
+        let _ = fs::remove_dir_all(&la_build);
+        run(Command::new("tar").arg("xzf").arg(&la_tarball).arg("-C").arg(&out));
+        fs::create_dir_all(&la_build).unwrap();
+        let mut cfg = Command::new(la_src.join("configure"));
+        cfg.current_dir(&la_build)
+            .env("CC", join(&cc))
+            .env("AR", &ar_cmd)
+            .env("RANLIB", ranlib_cmd(&ar_cmd))
+            .env("CFLAGS", "-O2 -ffunction-sections -fdata-sections")
+            .args(["--disable-shared", "--enable-static", "--disable-bsdtar", "--disable-bsdcat"])
+            .args(["--disable-bsdcpio", "--disable-bsdunzip", "--disable-xattr", "--disable-acl"])
+            .args(["--disable-largefile", "--without-zlib", "--without-bz2lib", "--without-libb2"])
+            .args(["--without-iconv", "--without-lz4", "--without-zstd", "--without-lzma"])
+            .args(["--without-openssl", "--without-xml2", "--without-expat", "--without-nettle"])
+            .arg("--without-mbedtls");
+        if env::var("TARGET").unwrap() != env::var("HOST").unwrap() {
+            cfg.arg("--host=arm-linux");
+        }
+        run(&mut cfg);
+        run(Command::new("make").current_dir(&la_build).arg(format!("-j{}", env::var("NUM_JOBS").unwrap_or_else(|_| "4".into()))).arg("libarchive.la"));
+    }
+    let la_inc = la_src.join("libarchive");
+
     let build_dir = out.join("mupdf-build");
     let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
     let mut make = Command::new("make");
@@ -56,19 +101,30 @@ fn main() {
         // No JavaScript, XPS, SVG, brotli (WOFF2), docx output; no CJK/Noto/symbol/emoji
         // fonts. The Latin base fonts stay.
         .args(["mujs=no", "xps=no", "svg=no", "brotli=no", "extract=no", "tofu_cjk=yes"])
-        .arg("XCFLAGS=-DTOFU_NOTO -DTOFU_SYMBOL -DTOFU_EMOJI -DTOFU_HISTORIC -DTOFU_SIL -DTOFU_CJK -DFZ_ENABLE_JS=0 -DFZ_ENABLE_XPS=0 -DFZ_ENABLE_SVG=0 -DFZ_ENABLE_BROTLI=0")
+        // MuPDF's libarchive glue, with the "all formats" call narrowed to RAR (shim.c).
+        .arg(format!(
+            "XCFLAGS=-DHAVE_LIBARCHIVE -I{} -Darchive_read_support_format_all=rosie_la_formats \
+             -Darchive_read_support_filter_all=archive_read_support_filter_none \
+             -DTOFU_NOTO -DTOFU_SYMBOL -DTOFU_EMOJI -DTOFU_HISTORIC -DTOFU_SIL -DTOFU_CJK \
+             -DFZ_ENABLE_JS=0 -DFZ_ENABLE_XPS=0 -DFZ_ENABLE_SVG=0 -DFZ_ENABLE_BROTLI=0",
+            la_inc.display()
+        ))
         .env("PKG_CONFIG", "false");
     run(&mut make);
 
     cc::Build::new()
         .file("csrc/shim.c")
         .include(src.join("include"))
+        .include(&la_inc)
+        .define("ROSIE_LIBARCHIVE", None)
         .warnings(true)
         .compile("rosie_shim");
 
     println!("cargo:rustc-link-search=native={}", build_dir.display());
     println!("cargo:rustc-link-lib=static=mupdf");
     println!("cargo:rustc-link-lib=static=mupdf-third");
+    println!("cargo:rustc-link-search=native={}", la_build.join(".libs").display());
+    println!("cargo:rustc-link-lib=static=archive");
     // MuPDF's harfbuzz is C++.
     let cxx_path = cxx.path().to_path_buf();
     if let Ok(o) = Command::new(&cxx_path).args(cxx.args()).arg("-print-file-name=libstdc++.a").output() {
@@ -81,6 +137,13 @@ fn main() {
     println!("cargo:rustc-link-lib=m");
 }
 
+fn ranlib_cmd(ar: &str) -> String {
+    match ar.strip_suffix("-ar") {
+        Some(prefix) => format!("{prefix}-ranlib"),
+        None => "ranlib".into(),
+    }
+}
+
 fn run(cmd: &mut Command) {
     let st = cmd.status().unwrap_or_else(|e| panic!("cannot run {:?}: {e}", cmd.get_program()));
     if !st.success() {
@@ -89,33 +152,32 @@ fn run(cmd: &mut Command) {
 }
 
 /// Returns the path of the verified tarball, downloading it if needed.
-fn fetch(cache: &Path) -> PathBuf {
-    if let Ok(p) = env::var("ROSIE_MUPDF_TARBALL") {
+fn fetch(cache: &Path, env_name: &str, name: &str, url: &str, sha: &str) -> PathBuf {
+    if let Ok(p) = env::var(env_name) {
         let p = PathBuf::from(p);
-        verify(&p);
+        verify(&p, sha);
         return p;
     }
     fs::create_dir_all(cache).unwrap();
-    let file = cache.join(format!("mupdf-{VERSION}-source.tar.gz"));
-    if file.exists() && sha256_hex(&fs::read(&file).unwrap()) == SHA256 {
+    let file = cache.join(name);
+    if file.exists() && sha256_hex(&fs::read(&file).unwrap()) == sha {
         return file;
     }
-    let url = format!("https://mupdf.com/downloads/archive/mupdf-{VERSION}-source.tar.gz");
-    let part = cache.join("download.part");
-    let ok = Command::new("curl").args(["-fsSL", "-o"]).arg(&part).arg(&url).status().map(|s| s.success()).unwrap_or(false)
-        || Command::new("wget").arg("-q").arg("-O").arg(&part).arg(&url).status().map(|s| s.success()).unwrap_or(false);
+    let part = cache.join(format!("{name}.part"));
+    let ok = Command::new("curl").args(["-fsSL", "-o"]).arg(&part).arg(url).status().map(|s| s.success()).unwrap_or(false)
+        || Command::new("wget").arg("-q").arg("-O").arg(&part).arg(url).status().map(|s| s.success()).unwrap_or(false);
     if !ok {
-        panic!("could not download {url} (needs curl or wget); or set ROSIE_MUPDF_TARBALL to a local copy");
+        panic!("could not download {url} (needs curl or wget); or set {env_name} to a local copy");
     }
-    verify(&part);
+    verify(&part, sha);
     fs::rename(&part, &file).unwrap();
     file
 }
 
-fn verify(p: &Path) {
+fn verify(p: &Path, sha: &str) {
     let got = sha256_hex(&fs::read(p).unwrap());
-    if got != SHA256 {
-        panic!("{}: sha256 {got}, expected {SHA256}", p.display());
+    if got != sha {
+        panic!("{}: sha256 {got}, expected {sha}", p.display());
     }
 }
 

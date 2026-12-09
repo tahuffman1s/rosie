@@ -1,7 +1,7 @@
 //! Library (grid, list, authors, series), the sort sheet, and the author and series screens.
 use super::*;
-use crate::app::View;
-use crate::mock::{Filter, Sort};
+use crate::app::{Filter, View};
+use rosie_library::{Group, Sort};
 use crate::widgets::{chip, fan, panel, status_cover, CoverState};
 use rosie_ui::canvas::GreyImage;
 use rosie_ui::icons::Icon;
@@ -27,20 +27,7 @@ fn sort_short(s: Sort) -> &'static str {
 }
 
 fn books_for(app: &App) -> Vec<Book> {
-    app.lib
-        .sorted(app.sort, Filter::All)
-        .into_iter()
-        .filter(|b| {
-            let st = app.effective(b).0;
-            match app.filter {
-                Filter::All => true,
-                Filter::Unread => st == Status::New,
-                Filter::Reading => st == Status::Reading,
-                Filter::Finished => st == Status::Finished,
-            }
-        })
-        .cloned()
-        .collect()
+    app.all(app.sort).iter().filter(|b| app.filter.keeps(b.status)).cloned().collect()
 }
 
 fn empty_note() -> E {
@@ -61,7 +48,7 @@ fn book_grid(app: &mut App, books: &[Book], cw: u32) -> E {
         let mut cells: Vec<E> = chunk
             .iter()
             .map(|b| {
-                let (st, prog) = app.effective(b);
+                let (st, prog) = (b.status, b.progress);
                 let img = app.cover(b, cw, ch);
                 let cs = match st {
                     Status::Reading => CoverState::Reading(prog),
@@ -72,7 +59,7 @@ fn book_grid(app: &mut App, books: &[Book], cw: u32) -> E {
                     status_cover(image(img), cs).el(),
                     gap(S as u32 - 2),
                     label(&b.title, BOOK_TITLE).lines(2).el(),
-                    label(&b.author, CAPTION).lines(1).el(),
+                    label(author(b), CAPTION).lines(1).el(),
                 ]);
                 sized(Some(cw), None, tappable(col.el(), Msg::Open(b.id)).on_long(Msg::Open(b.id)).el()).el()
             })
@@ -93,10 +80,10 @@ fn book_list(app: &mut App, books: &[Book], numbered: bool) -> E {
     let mut col = column(vec![]);
     let n = books.len();
     for (k, b) in books.iter().enumerate() {
-        let (st, prog) = app.effective(b);
+        let (st, prog) = (b.status, b.progress);
         let t = thumb(app, b, 64, 96);
         let leading = if numbered {
-            let idx = b.series.as_ref().map(|s| index(s.1)).unwrap_or_default();
+            let idx = b.series.as_ref().and_then(|s| s.index).map(index).unwrap_or_default();
             row(vec![sized(Some(56), None, label(idx, DISPLAY).el()).el(), t]).gap(S).el()
         } else {
             t
@@ -125,10 +112,9 @@ fn book_list(app: &mut App, books: &[Book], numbered: bool) -> E {
     col.el()
 }
 
-fn author_rows(app: &mut App, names: &[(String, usize)]) -> E {
+fn author_rows(names: &[Group]) -> E {
     let mut col = column(vec![]);
-    let _ = app;
-    for (k, (name, n)) in names.iter().enumerate() {
+    for (k, Group { name, count: n }) in names.iter().enumerate() {
         let mut r = list_row(name)
             .subtitle(format!("{n} {}", if *n == 1 { "book" } else { "books" }))
             .trailing(Trailing::Chevron)
@@ -141,10 +127,12 @@ fn author_rows(app: &mut App, names: &[(String, usize)]) -> E {
     col.el()
 }
 
-fn series_rows(app: &mut App, list: &[(String, String, usize)]) -> E {
+fn series_rows(app: &mut App, list: &[Group]) -> E {
     let mut col = column(vec![]);
-    for (k, (name, author, n)) in list.iter().enumerate() {
-        let firsts: Vec<Book> = app.lib.in_series(name).into_iter().take(3).cloned().collect();
+    for (k, Group { name, count: n }) in list.iter().enumerate() {
+        let in_series = app.lib.by_series(name).unwrap_or_default();
+        let author = in_series.first().map(author).unwrap_or_default();
+        let firsts: Vec<Book> = in_series.into_iter().take(3).collect();
         let imgs: Vec<rosie_ui::widget::Image> = firsts
             .iter()
             .map(|b| {
@@ -167,12 +155,8 @@ fn series_rows(app: &mut App, list: &[(String, String, usize)]) -> E {
     col.el()
 }
 
-fn pager_row(app: &App, pages: usize) -> E {
-    padding((0, MARGIN, 0, MARGIN), pager(app.page, pages, Msg::PagePrev, Msg::PageNext).el()).el()
-}
-
 pub fn view(app: &mut App) -> E {
-    let hdr = header("Library").action(Icon::Sort, Msg::OpenSort).action(Icon::Search, Msg::Noop).el();
+    let hdr = header("Library").action(Icon::Sort, Msg::OpenSort).action(Icon::Search, Msg::OpenSearch).el();
     let seg = segmented(VIEW_NAMES.iter().map(|s| s.to_string()).collect(), app.view as usize, |i| Msg::SetView(View::ALL[i.min(3)]));
 
     let mut filters: Vec<E> = FILTERS.iter().map(|(n, f)| chip(*n, app.filter == *f, Msg::SetFilter(*f)).el()).collect();
@@ -201,12 +185,12 @@ pub fn view(app: &mut App) -> E {
             (c, pages)
         }
         View::Authors => {
-            let all = app.lib.authors();
+            let all = app.authors();
             let (range, pages) = page_range(all.len(), GROUP_PER_PAGE, app.page);
-            (author_rows(app, &all[range]), pages)
+            (author_rows(&all[range]), pages)
         }
         View::Series => {
-            let all = app.lib.series();
+            let all = app.series();
             let (range, pages) = page_range(all.len(), GROUP_PER_PAGE, app.page);
             (series_rows(app, &all[range]), pages)
         }
@@ -219,7 +203,7 @@ pub fn view(app: &mut App) -> E {
 }
 
 pub fn author_view(app: &mut App, name: &str) -> E {
-    let books: Vec<Book> = app.lib.by_author(name).into_iter().cloned().collect();
+    let books: Vec<Book> = app.lib.by_author(name).unwrap_or_default();
     let (range, pages) = page_range(books.len(), GRID_PER_PAGE, app.page);
     app.pages = pages;
     app.page = app.page.min(pages - 1);
@@ -229,7 +213,7 @@ pub fn author_view(app: &mut App, name: &str) -> E {
 }
 
 pub fn series_view(app: &mut App, name: &str) -> E {
-    let books: Vec<Book> = app.lib.in_series(name).into_iter().cloned().collect();
+    let books: Vec<Book> = app.lib.by_series(name).unwrap_or_default();
     let (range, pages) = page_range(books.len(), 7, app.page);
     app.pages = pages;
     app.page = app.page.min(pages - 1);

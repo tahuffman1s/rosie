@@ -1,10 +1,34 @@
+//! Power off, restart, restart into FEL or recovery, and sleep.
+//!
 //! Power off and restart: a configured command, else the reboot syscall.
-use std::io;
+//!
+//! `reboot_to` leaves a request in an RTC general-purpose register (they survive reset,
+//! `docs/fel.md`) by writing physical memory through `/dev/mem` (`EROS_DEVMEM`), then
+//! restarts:
+//! - FEL: GP2 (`0x01c20508`) = `0x5aa5a55a`, which boot0 and our SPL check (`boot/spl/main.c`).
+//! - Recovery: GP5 (`0x01c20514`) = `0x52435652` ("RCVR"), the request stage 2's menu
+//!   makes for the kernel's early init (`boot/stage2/main.c`).
+//!
+//! `suspend` writes `freeze` to `/sys/power/state` (`EROS_POWER_STATE`; `mem` when only
+//! that is offered and `/sys/power/mem_sleep` (`EROS_MEM_SLEEP`) selects `s2idle`).
+use std::io::{self, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
 use std::process::Command;
+
+use crate::BootTarget;
+
+pub const RTC_GP2: u64 = 0x01c2_0508;
+pub const FEL_FLAG: u32 = 0x5aa5_a55a;
+pub const RTC_GP5: u64 = 0x01c2_0514;
+pub const RECOVERY_MAGIC: u32 = 0x5243_5652;
 
 pub struct ErosPower {
     poweroff: Option<String>,
     reboot: Option<String>,
+    devmem: PathBuf,
+    state: PathBuf,
+    mem_sleep: PathBuf,
 }
 
 impl ErosPower {
@@ -15,8 +39,49 @@ impl ErosPower {
     }
 
     pub fn with_commands(poweroff: Option<String>, reboot: Option<String>) -> Self {
-        ErosPower { poweroff, reboot }
+        ErosPower {
+            poweroff,
+            reboot,
+            devmem: crate::eros::env_path("EROS_DEVMEM", "/dev/mem"),
+            state: crate::eros::env_path("EROS_POWER_STATE", "/sys/power/state"),
+            mem_sleep: crate::eros::env_path("EROS_MEM_SLEEP", "/sys/power/mem_sleep"),
+        }
     }
+
+    /// Point the physical-memory device, `state` and `mem_sleep` files elsewhere.
+    pub fn with_files(mut self, devmem: PathBuf, state: PathBuf, mem_sleep: PathBuf) -> Self {
+        self.devmem = devmem;
+        self.state = state;
+        self.mem_sleep = mem_sleep;
+        self
+    }
+}
+
+/// Write one 32-bit register at physical address `phys` through the mapping of `path`.
+fn write_phys(path: &std::path::Path, phys: u64, value: u32) -> io::Result<()> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let base = phys & !0xfff;
+    let off = (phys & 0xfff) as usize;
+    // SAFETY: maps one page of the device and writes one aligned word inside it.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            0x1000,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            base as libc::off_t,
+        );
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        std::ptr::write_volatile((p as *mut u8).add(off) as *mut u32, value);
+        libc::munmap(p, 0x1000);
+    }
+    Ok(())
 }
 
 fn run(cmd: &str) -> io::Result<()> {
@@ -53,6 +118,38 @@ impl crate::Power for ErosPower {
             None => syscall(libc::LINUX_REBOOT_CMD_RESTART),
         }
     }
+
+    fn reboot_to(&mut self, target: BootTarget) -> io::Result<()> {
+        let (reg, val) = match target {
+            BootTarget::Normal => return self.reboot(),
+            BootTarget::Fel => (RTC_GP2, FEL_FLAG),
+            BootTarget::Recovery => (RTC_GP5, RECOVERY_MAGIC),
+        };
+        unsafe { libc::sync() };
+        write_phys(&self.devmem, reg, val)?;
+        self.reboot()
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        unsafe { libc::sync() };
+        let offered = std::fs::read_to_string(&self.state)?;
+        let word = if offered.split_whitespace().any(|w| w == "freeze") {
+            "freeze"
+        } else if offered.split_whitespace().any(|w| w == "mem")
+            && std::fs::read_to_string(&self.mem_sleep)
+                .map(|s| s.contains("[s2idle]"))
+                .unwrap_or(false)
+        {
+            "mem"
+        } else {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        };
+        // Blocks until the device has woken again.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.state)?
+            .write_all(word.as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -75,6 +172,71 @@ mod tests {
         assert!(b.exists());
         let _ = std::fs::remove_file(a);
         let _ = std::fs::remove_file(b);
+    }
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rosie-power-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn word_at(path: &std::path::Path, phys: u64) -> u32 {
+        let b = std::fs::read(path).unwrap();
+        let o = phys as usize;
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+
+    #[test]
+    fn reboot_to_writes_the_rtc_flags() {
+        let d = tmpdir("rto");
+        let mem = d.join("mem");
+        std::fs::File::create(&mem)
+            .unwrap()
+            .set_len(0x01c2_1000)
+            .unwrap();
+        let marker = d.join("rebooted");
+        let mut p = ErosPower::with_commands(None, Some(format!("touch {}", marker.display())))
+            .with_files(mem.clone(), d.join("state"), d.join("mem_sleep"));
+        p.reboot_to(BootTarget::Fel).unwrap();
+        assert_eq!(word_at(&mem, RTC_GP2), 0x5aa5_a55a);
+        assert!(marker.exists());
+        assert_eq!(word_at(&mem, RTC_GP5), 0);
+        p.reboot_to(BootTarget::Recovery).unwrap();
+        assert_eq!(word_at(&mem, RTC_GP5), 0x5243_5652);
+        // A missing device must not reboot.
+        let _ = std::fs::remove_file(&marker);
+        let mut q = ErosPower::with_commands(None, Some(format!("touch {}", marker.display())))
+            .with_files(d.join("none"), d.join("state"), d.join("mem_sleep"));
+        assert!(q.reboot_to(BootTarget::Fel).is_err());
+        assert!(!marker.exists());
+        // Normal is a plain reboot.
+        q.reboot_to(BootTarget::Normal).unwrap();
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn suspend_writes_state() {
+        let d = tmpdir("susp");
+        let state = d.join("state");
+        std::fs::write(&state, "freeze mem disk").unwrap();
+        let mut p = ErosPower::with_commands(None, None).with_files(
+            d.join("m"),
+            state.clone(),
+            d.join("ms"),
+        );
+        p.suspend().unwrap();
+        assert!(std::fs::read_to_string(&state)
+            .unwrap()
+            .starts_with("freeze"));
+        // Only `mem` offered: needs s2idle selected.
+        std::fs::write(&state, "mem").unwrap();
+        assert!(p.suspend().is_err());
+        std::fs::write(d.join("ms"), "[s2idle] deep").unwrap();
+        p.suspend().unwrap();
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "mem");
+        std::fs::write(&state, "disk").unwrap();
+        assert_eq!(p.suspend().unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

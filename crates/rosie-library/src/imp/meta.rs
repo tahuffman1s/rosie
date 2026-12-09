@@ -1,5 +1,6 @@
 //! Metadata readers: Calibre JSON / OPF sidecars, EPUB, FB2, plus the cover bytes.
 
+use super::more;
 use crate::Format;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;
@@ -62,17 +63,17 @@ pub fn derive_sort_title(title: &str) -> String {
     t.to_string()
 }
 
-fn clean(s: &str) -> Option<String> {
+pub(super) fn clean(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
 }
 
-fn parse_xml(xml: &str) -> Option<Document<'_>> {
+pub(super) fn parse_xml(xml: &str) -> Option<Document<'_>> {
     let opts = ParsingOptions { allow_dtd: true, ..Default::default() };
     Document::parse_with_options(xml, opts).ok()
 }
 
-fn name_is(n: &Node, name: &str) -> bool {
+pub(super) fn name_is(n: &Node, name: &str) -> bool {
     n.is_element() && n.tag_name().name() == name
 }
 
@@ -80,7 +81,7 @@ fn child<'a, 'b>(n: Node<'a, 'b>, name: &str) -> Option<Node<'a, 'b>> {
     n.children().find(|c| name_is(c, name))
 }
 
-fn text(n: Node) -> Option<String> {
+pub(super) fn text(n: Node) -> Option<String> {
     let t: String = n.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect();
     clean(&t)
 }
@@ -208,7 +209,7 @@ pub fn parse_opf(xml: &str) -> Option<Opf> {
 
 // ---- helpers for zip ----
 
-fn read_entry<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
+pub(super) fn read_entry<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
     let f = z.by_name(name).ok()?;
     let mut buf = Vec::new();
     f.take(64 << 20).read_to_end(&mut buf).ok()?;
@@ -256,7 +257,16 @@ pub fn read_book(path: &Path, format: Format) -> Extracted {
         Format::Epub => read_epub(path),
         Format::Cbz => read_cbz(path),
         Format::Fb2 => read_fb2(path),
-        Format::Pdf | Format::Mobi => Some(Extracted { meta: Some(Meta::default()), cover: None }),
+        Format::Fbz => read_fbz(path),
+        Format::Mobi | Format::Azw3 => more::read_mobi(path),
+        Format::Docx => more::read_docx(path),
+        Format::Odt => more::read_odt(path),
+        Format::Html => more::read_html(path),
+        Format::Rtf => more::read_rtf(path),
+        Format::Txt | Format::Cbr | Format::Djvu => {
+            Some(Extracted { meta: Some(more::from_file_name(path)), cover: None })
+        }
+        Format::Pdf => Some(Extracted { meta: Some(Meta::default()), cover: None }),
     };
     r.unwrap_or(Extracted { meta: None, cover: None })
 }
@@ -280,7 +290,7 @@ fn read_epub(path: &Path) -> Option<Extracted> {
 
 fn is_image_name(n: &str) -> bool {
     let l = n.to_ascii_lowercase();
-    l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png")
+    [".jpg", ".jpeg", ".png", ".gif", ".webp"].iter().any(|e| l.ends_with(e))
 }
 
 fn read_cbz(path: &Path) -> Option<Extracted> {
@@ -293,12 +303,26 @@ fn read_cbz(path: &Path) -> Option<Extracted> {
         .collect();
     names.sort_by_key(|n| n.to_ascii_lowercase());
     let cover = names.first().and_then(|n| read_entry(&mut z, n));
-    Some(Extracted { meta: Some(Meta::default()), cover })
+    let info = z.file_names().filter_map(|n| n.ok()).find(|n| n.eq_ignore_ascii_case("ComicInfo.xml")).map(|n| n.to_string());
+    let meta = info
+        .and_then(|n| read_entry(&mut z, &n))
+        .and_then(|b| more::comic_info(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+    Some(Extracted { meta: Some(meta), cover })
 }
 
 fn read_fb2(path: &Path) -> Option<Extracted> {
-    let xml = String::from_utf8(std::fs::read(path).ok()?).ok()?;
-    let doc = parse_xml(&xml)?;
+    parse_fb2(&String::from_utf8(std::fs::read(path).ok()?).ok()?)
+}
+
+fn read_fbz(path: &Path) -> Option<Extracted> {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+    let name = z.file_names().filter_map(|n| n.ok()).find(|n| n.to_ascii_lowercase().ends_with(".fb2"))?.to_string();
+    parse_fb2(&String::from_utf8(read_entry(&mut z, &name)?).ok()?)
+}
+
+fn parse_fb2(xml: &str) -> Option<Extracted> {
+    let doc = parse_xml(xml)?;
     let desc = doc.descendants().find(|n| name_is(n, "description"))?;
     let ti = child(desc, "title-info")?;
     let mut m = Meta::default();

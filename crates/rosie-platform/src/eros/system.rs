@@ -1,0 +1,522 @@
+//! Clock and System on eros.
+//!
+//! Environment: `EROS_DATA_ROOT` (SD card, default `/mnt/ext1`), `EROS_SYS_ROOT` (prefix
+//! for `/proc`, `/sys`, `/etc`, `/var` and `/run`, default empty), `EROS_RTC_DEV`
+//! (default `/dev/rtc0`), `EROS_SSH_START_CMD` (default `dropbear -R -B -P {pidfile}`),
+//! `EROS_SSH_PIDFILE` (default `<sys root>/run/dropbear.pid`).
+//!
+//! Persisted next to Rosie's data (`<data>/`): `utc_offset` (seconds, text) and
+//! `ssh-enabled` (`1` or `0`).
+
+use crate::{Clock, DeviceInfo, Paths, System};
+use std::ffi::CString;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn data_dir_of(root: &Path) -> PathBuf {
+    root.join("eros/rosie")
+}
+
+fn data_root() -> PathBuf {
+    super::env_path("EROS_DATA_ROOT", "/mnt/ext1")
+}
+
+pub struct ErosClock {
+    offset: i32,
+    file: PathBuf,
+    rtc: PathBuf,
+}
+
+impl ErosClock {
+    pub fn from_env() -> Self {
+        Self::new(
+            &data_dir_of(&data_root()),
+            super::env_path("EROS_RTC_DEV", "/dev/rtc0"),
+        )
+    }
+
+    /// `data`: Rosie's data directory (holds `utc_offset`); `rtc`: the RTC device.
+    pub fn new(data: &Path, rtc: PathBuf) -> Self {
+        let file = data.join("utc_offset");
+        let offset = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        ErosClock { offset, file, rtc }
+    }
+}
+
+/// `struct rtc_time` of `linux/rtc.h`.
+#[repr(C)]
+#[derive(Default, Debug, PartialEq, Eq)]
+struct RtcTime {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+}
+
+/// `_IOW('p', 0x0a, struct rtc_time)`
+const RTC_SET_TIME: libc::c_ulong = 0x4024_700a;
+
+fn rtc_time(unix: i64) -> RtcTime {
+    let t = crate::LocalTime::from_unix(unix, 0);
+    let leap = t.year % 4 == 0 && (t.year % 100 != 0 || t.year % 400 == 0);
+    const CUM: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let yday = CUM[t.month as usize - 1] + t.day as i32 - 1 + (leap && t.month > 2) as i32;
+    RtcTime {
+        tm_sec: t.second as i32,
+        tm_min: t.minute as i32,
+        tm_hour: t.hour as i32,
+        tm_mday: t.day as i32,
+        tm_mon: t.month as i32 - 1,
+        tm_year: t.year - 1900,
+        tm_wday: (t.weekday as i32 + 1) % 7, // Sunday = 0
+        tm_yday: yday,
+        tm_isdst: 0,
+    }
+}
+
+fn write_rtc(path: &Path, unix: i64) -> io::Result<()> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let tm = rtc_time(unix);
+    // SAFETY: RTC_SET_TIME reads one rtc_time from the pointer.
+    if unsafe { libc::ioctl(f.as_raw_fd(), RTC_SET_TIME as _, &tm as *const RtcTime) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl Clock for ErosClock {
+    fn unix(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+    fn utc_offset(&self) -> i32 {
+        self.offset
+    }
+    fn set_unix(&mut self, secs: i64) -> io::Result<()> {
+        let ts = libc::timespec {
+            tv_sec: secs as _,
+            tv_nsec: 0,
+        };
+        // SAFETY: plain system call with a valid timespec.
+        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        match write_rtc(&self.rtc, secs) {
+            // No RTC device: the system clock is set, which is what can be done.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+    fn set_utc_offset(&mut self, offset_s: i32) -> io::Result<()> {
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&self.file, format!("{offset_s}\n"))?;
+        self.offset = offset_s;
+        Ok(())
+    }
+}
+
+pub struct ErosSystem {
+    root: PathBuf,
+    sys: PathBuf,
+    pidfile: PathBuf,
+    start_cmd: String,
+}
+
+impl ErosSystem {
+    pub fn from_env() -> Self {
+        let sys = PathBuf::from(super::env_or("EROS_SYS_ROOT", ""));
+        let pidfile = super::env_path(
+            "EROS_SSH_PIDFILE",
+            &format!("{}/run/dropbear.pid", sys.display()),
+        );
+        let start_cmd = super::env_or("EROS_SSH_START_CMD", "dropbear -R -B -P {pidfile}");
+        Self::new(data_root(), sys, pidfile, start_cmd)
+    }
+
+    pub fn new(root: PathBuf, sys: PathBuf, pidfile: PathBuf, start_cmd: String) -> Self {
+        ErosSystem {
+            root,
+            sys,
+            pidfile,
+            start_cmd,
+        }
+    }
+
+    fn sys_path(&self, p: &str) -> PathBuf {
+        PathBuf::from(format!("{}{}", self.sys.display(), p))
+    }
+
+    fn read(&self, p: &str) -> Option<String> {
+        std::fs::read_to_string(self.sys_path(p)).ok()
+    }
+
+    fn data(&self) -> PathBuf {
+        data_dir_of(&self.root)
+    }
+
+    fn running_pid(&self) -> Option<i32> {
+        let pid: i32 = std::fs::read_to_string(&self.pidfile)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        // SAFETY: signal 0 only checks that the process exists.
+        (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
+    }
+
+    /// Start dropbear if the user chose it (`<data>/ssh-enabled` holds `1`). Call at
+    /// start-up; failures are ignored.
+    pub fn restore_ssh(&mut self) {
+        let want = std::fs::read_to_string(self.data().join("ssh-enabled"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        if want && !self.ssh_enabled() {
+            let _ = self.start_ssh();
+        }
+    }
+
+    fn start_ssh(&mut self) -> io::Result<()> {
+        if let Some(dir) = self.pidfile.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let cmd = self
+            .start_cmd
+            .replace("{pidfile}", &self.pidfile.to_string_lossy());
+        // dropbear forks into the background itself, so this returns at once.
+        let st = Command::new("sh").arg("-c").arg(&cmd).status()?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("`{cmd}` failed: {st}")))
+        }
+    }
+}
+
+fn statvfs(path: &Path) -> Option<(u64, u64)> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: zeroed statvfs is a valid out-parameter.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    let bs = s.f_frsize as u64;
+    Some((s.f_blocks as u64 * bs, s.f_bavail as u64 * bs))
+}
+
+fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(':').or_else(|| l.split_once('='))?;
+        (k.trim() == key).then(|| v.trim())
+    })
+}
+
+fn kb(meminfo: &str, key: &str) -> Option<u64> {
+    field(meminfo, key)?.split_whitespace().next()?.parse().ok()
+}
+
+impl System for ErosSystem {
+    fn paths(&self) -> Paths {
+        Paths {
+            books: self.root.clone(),
+            data: self.data(),
+            logos: self.root.join("eros/logos"),
+            boot_assets: self.root.join("boot-assets"),
+        }
+    }
+
+    fn info(&self) -> DeviceInfo {
+        let cpuinfo = self.read("/proc/cpuinfo").unwrap_or_default();
+        let cores = cpuinfo
+            .lines()
+            .filter(|l| l.starts_with("processor"))
+            .count();
+        let name = field(&cpuinfo, "model name").unwrap_or("ARM").to_string();
+        let mhz = self
+            .read("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|khz| format!(", {:.1} GHz", khz as f64 / 1e6));
+        let cpu = format!("{} x {}{}", cores.max(1), name, mhz.unwrap_or_default());
+        let mem = self.read("/proc/meminfo").unwrap_or_default();
+        let mut storage = Vec::new();
+        if let Some((t, f)) = statvfs(&self.root) {
+            storage.push(("SD card".to_string(), t, f));
+        }
+        if let Some((t, f)) = statvfs(&self.sys_path("/")) {
+            storage.push(("System".to_string(), t, f));
+        }
+        let osr = self.read("/etc/os-release").unwrap_or_default();
+        let os = field(&osr, "PRETTY_NAME")
+            .or_else(|| field(&osr, "NAME"))
+            .unwrap_or("eros")
+            .trim_matches('"')
+            .to_string();
+        let ver = self.read("/proc/version").unwrap_or_default();
+        let release = ver.split_whitespace().nth(2).unwrap_or("").to_string();
+        let build = ver.rsplit_once(") ").map(|(_, b)| b.trim()).unwrap_or("");
+        let kernel = format!("{release} {build}").trim().to_string();
+        let uptime_s = self
+            .read("/proc/uptime")
+            .and_then(|s| {
+                s.split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
+            .map(|v| v as u64);
+        let model = self
+            .read("/proc/device-tree/model")
+            .map(|s| {
+                s.trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "PocketBook InkPad Lite (PB970)".into());
+        DeviceInfo {
+            model,
+            soc: "Allwinner B288".into(),
+            cpu,
+            ram_total_kb: kb(&mem, "MemTotal"),
+            ram_free_kb: kb(&mem, "MemAvailable").or_else(|| kb(&mem, "MemFree")),
+            storage,
+            screen: "825 x 1200, 150 dpi, 16 greys".into(),
+            wifi_mac: self
+                .read("/sys/class/net/wlan0/address")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            os,
+            kernel,
+            uptime_s,
+            serial: field(&cpuinfo, "Serial")
+                .map(str::to_string)
+                .filter(|s| !s.is_empty() && s.chars().any(|c| c != '0')),
+        }
+    }
+
+    fn ssh_enabled(&self) -> bool {
+        self.running_pid().is_some()
+    }
+
+    fn set_ssh(&mut self, on: bool) -> io::Result<()> {
+        if on {
+            if !self.ssh_enabled() {
+                self.start_ssh()?;
+            }
+        } else if let Some(pid) = self.running_pid() {
+            // SAFETY: plain signal to the daemon named in our pidfile.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let _ = std::fs::remove_file(&self.pidfile);
+        }
+        let dir = self.data();
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("ssh-enabled"), if on { "1\n" } else { "0\n" })
+    }
+
+    fn logs(&self, max: usize) -> Vec<String> {
+        let text = match self.read("/var/log/messages") {
+            Some(t) => t,
+            None => klog(),
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(max)..]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+}
+
+/// The kernel ring buffer (`klogctl` READ_ALL).
+fn klog() -> String {
+    // SAFETY: SYSLOG_ACTION_SIZE_BUFFER (10) and READ_ALL (3) with a buffer of that size.
+    unsafe {
+        let n = libc::klogctl(10, std::ptr::null_mut(), 0);
+        if n <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; n as usize];
+        let got = libc::klogctl(3, buf.as_mut_ptr() as *mut libc::c_char, n);
+        if got <= 0 {
+            return String::new();
+        }
+        buf.truncate(got as usize);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rosie-sys-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn put(root: &Path, p: &str, text: &str) {
+        let f = root.join(p.trim_start_matches('/'));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+
+    #[test]
+    fn utc_offset_persists() {
+        let d = tmp("clock");
+        let mut c = ErosClock::new(&d.join("data"), d.join("rtc"));
+        assert_eq!(c.utc_offset(), 0);
+        c.set_utc_offset(-18000).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("data/utc_offset"))
+                .unwrap()
+                .trim(),
+            "-18000"
+        );
+        let c2 = ErosClock::new(&d.join("data"), d.join("rtc"));
+        assert_eq!(c2.utc_offset(), -18000);
+        assert_eq!(
+            c2.local().hour,
+            ((c2.unix() - 18000).rem_euclid(86400) / 3600) as u8
+        );
+    }
+
+    #[test]
+    fn rtc_time_fields() {
+        // 2026-12-08 09:41:05 UTC, a Tuesday, day 342 of the year (0-based 341).
+        let t = rtc_time(1_796_722_865);
+        assert_eq!(
+            (t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec),
+            (126, 11, 8, 9, 41, 5)
+        );
+        assert_eq!((t.tm_wday, t.tm_yday), (2, 341));
+        // Leap day 2024-02-29 is yday 59, a Thursday.
+        let t = rtc_time(1_709_164_800);
+        assert_eq!((t.tm_mon, t.tm_mday, t.tm_yday, t.tm_wday), (1, 29, 59, 4));
+        assert_eq!(std::mem::size_of::<RtcTime>(), 36);
+    }
+
+    #[test]
+    fn missing_rtc_is_not_an_error_for_write() {
+        let d = tmp("rtcmissing");
+        assert_eq!(
+            write_rtc(&d.join("none"), 0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    fn fake_sys(name: &str) -> (PathBuf, ErosSystem) {
+        let d = tmp(name);
+        let sys = d.join("sys");
+        put(&sys, "/proc/cpuinfo", "processor\t: 0\nmodel name\t: ARMv7 Processor rev 5 (v7l)\nprocessor\t: 1\nmodel name\t: ARMv7 Processor rev 5 (v7l)\nSerial\t\t: 0000000000000000\n");
+        put(&sys, "/proc/meminfo", "MemTotal:         504000 kB\nMemFree:          100000 kB\nMemAvailable:     231412 kB\n");
+        put(
+            &sys,
+            "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+            "1008000\n",
+        );
+        put(&sys, "/sys/class/net/wlan0/address", "02:0a:3b:4c:5d:6e\n");
+        put(
+            &sys,
+            "/etc/os-release",
+            "NAME=eros\nPRETTY_NAME=\"eros 0.1\"\n",
+        );
+        put(&sys, "/proc/version", "Linux version 7.4.0-eros (eros@build) (arm-gcc 13) #12 SMP PREEMPT Mon Dec 7 21:08:44 UTC 2026\n");
+        put(&sys, "/proc/uptime", "12312.55 20000.00\n");
+        put(&sys, "/proc/device-tree/model", "PocketBook PB970\0");
+        let s = ErosSystem::new(
+            d.join("ext1"),
+            sys.clone(),
+            d.join("dropbear.pid"),
+            "sleep 60 & echo $! > {pidfile}".into(),
+        );
+        std::fs::create_dir_all(d.join("ext1")).unwrap();
+        (d, s)
+    }
+
+    #[test]
+    fn info_from_fake_proc() {
+        let (d, s) = fake_sys("info");
+        let i = s.info();
+        assert_eq!(i.model, "PocketBook PB970");
+        assert_eq!(i.cpu, "2 x ARMv7 Processor rev 5 (v7l), 1.0 GHz");
+        assert_eq!(
+            (i.ram_total_kb, i.ram_free_kb),
+            (Some(504000), Some(231412))
+        );
+        assert_eq!(i.wifi_mac.as_deref(), Some("02:0a:3b:4c:5d:6e"));
+        assert_eq!(i.os, "eros 0.1");
+        assert_eq!(
+            i.kernel,
+            "7.4.0-eros #12 SMP PREEMPT Mon Dec 7 21:08:44 UTC 2026"
+        );
+        assert_eq!(i.uptime_s, Some(12312));
+        assert_eq!(i.serial, None);
+        assert_eq!(i.storage.len(), 2);
+        assert!(i.storage[0].1 > 0);
+        assert_eq!(s.paths().data, d.join("ext1/eros/rosie"));
+    }
+
+    #[test]
+    fn logs_tail_of_messages() {
+        let (d, s) = fake_sys("logs");
+        put(&d.join("sys"), "/var/log/messages", "a\nb\nc\nd\n");
+        assert_eq!(s.logs(2), ["c", "d"]);
+        assert_eq!(s.logs(10).len(), 4);
+    }
+
+    #[test]
+    fn ssh_start_stop_and_persist() {
+        let (d, mut s) = fake_sys("ssh");
+        assert!(!s.ssh_enabled());
+        s.set_ssh(true).unwrap();
+        assert!(s.ssh_enabled());
+        assert_eq!(
+            std::fs::read_to_string(d.join("ext1/eros/rosie/ssh-enabled"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        let pid: i32 = std::fs::read_to_string(d.join("dropbear.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        s.set_ssh(false).unwrap();
+        assert!(!s.ssh_enabled());
+        assert_eq!(
+            std::fs::read_to_string(d.join("ext1/eros/rosie/ssh-enabled"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        // The daemon is not our child: init reaps it; wait for it to go.
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        // restore_ssh follows the saved choice.
+        std::fs::write(d.join("ext1/eros/rosie/ssh-enabled"), "1\n").unwrap();
+        s.restore_ssh();
+        assert!(s.ssh_enabled());
+        s.set_ssh(false).unwrap();
+    }
+}

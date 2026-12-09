@@ -11,6 +11,7 @@ pub enum Icon {
     /// Battery outline filled to the given percent.
     Battery(u8),
     Charging, Check, Bookmark, Book, Plus, Minus,
+    Backspace, Shift, ShiftLock, Enter, Eye, EyeOff, ChevronDown,
 }
 
 /// Path builder in 24-unit icon coordinates.
@@ -278,6 +279,43 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, grey: u8) {
             c.line(ox + 12.0 * s, oy + 5.0 * s, ox + 12.0 * s, oy + 19.0 * s, sw, grey);
             c.line(ox + 5.0 * s, oy + 12.0 * s, ox + 19.0 * s, oy + 12.0 * s, sw, grey);
         }
+        Icon::Backspace => {
+            stroke(c, &|b| {
+                b.poly(&[(9.0, 5.0), (21.0, 5.0), (21.0, 19.0), (9.0, 19.0), (2.5, 12.0)], true);
+            });
+            c.line(ox + 12.5 * s, oy + 9.0 * s, ox + 17.5 * s, oy + 15.0 * s, sw, grey);
+            c.line(ox + 17.5 * s, oy + 9.0 * s, ox + 12.5 * s, oy + 15.0 * s, sw, grey);
+        }
+        Icon::Shift => stroke(c, &|b| {
+            b.poly(&[(12.0, 3.5), (21.0, 12.5), (15.5, 12.5), (15.5, 20.5), (8.5, 20.5), (8.5, 12.5), (3.0, 12.5)], true);
+        }),
+        Icon::ShiftLock => {
+            stroke(c, &|b| {
+                b.poly(&[(12.0, 2.5), (21.0, 11.5), (15.5, 11.5), (15.5, 17.0), (8.5, 17.0), (8.5, 11.5), (3.0, 11.5)], true);
+            });
+            c.line(ox + 8.5 * s, oy + 21.0 * s, ox + 15.5 * s, oy + 21.0 * s, sw, grey);
+        }
+        Icon::Enter => stroke(c, &|b| {
+            b.poly(&[(20.5, 5.0), (20.5, 14.0), (4.5, 14.0)], false);
+            b.poly(&[(10.0, 8.5), (4.5, 14.0), (10.0, 19.5)], false);
+        }),
+        Icon::Eye | Icon::EyeOff => {
+            stroke(c, &|b| {
+                b.m(2.0, 12.0);
+                b.c(5.0, 6.5, 8.5, 5.0, 12.0, 5.0);
+                b.c(15.5, 5.0, 19.0, 6.5, 22.0, 12.0);
+                b.c(19.0, 17.5, 15.5, 19.0, 12.0, 19.0);
+                b.c(8.5, 19.0, 5.0, 17.5, 2.0, 12.0);
+                b.z();
+            });
+            c.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 3.2 * s, sw, grey);
+            if icon == Icon::EyeOff {
+                c.line(ox + 4.0 * s, oy + 3.5 * s, ox + 20.0 * s, oy + 20.5 * s, sw, grey);
+            }
+        }
+        Icon::ChevronDown => stroke(c, &|b| {
+            b.poly(&[(5.0, 9.0), (12.0, 16.0), (19.0, 9.0)], false);
+        }),
         Icon::Minus => c.line(ox + 5.0 * s, oy + 12.0 * s, ox + 19.0 * s, oy + 12.0 * s, sw, grey),
     }
 }
@@ -291,7 +329,8 @@ mod tests {
         vec![
             Home, Library, Settings, Search, Back, Forward, ChevronRight, Close, More, Sort, Filter,
             Grid, List, Author, Series, Sun, Warmth, Wifi, WifiOff, Battery(0), Battery(35),
-            Battery(100), Charging, Check, Bookmark, Book, Plus, Minus,
+            Battery(100), Charging, Check, Bookmark, Book, Plus, Minus, Backspace, Shift, ShiftLock,
+            Enter, Eye, EyeOff, ChevronDown,
         ]
     }
 

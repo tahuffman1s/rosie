@@ -3,12 +3,12 @@
 //! coordinates, named keys, and small traits for the light, battery, power and clock.
 //!
 //! Implementations: `eros` (the PocketBook InkPad Lite running eros) and `sim` (the
-//! computer: headless PNG frames and scripted events). Wi-Fi and storage are added by
-//! the platform workstream in their own modules, following the same pattern.
+//! computer: headless PNG frames and scripted events).
 //!
 //! This file is the contract between the workstreams: change it only in agreement.
 
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub mod eros;
@@ -158,9 +158,188 @@ pub trait Battery {
     fn state(&self) -> Option<BatteryState>;
 }
 
+/// What to start after a reboot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootTarget {
+    /// eros, as usual.
+    Normal,
+    /// The recovery system (flag defined by the boot stage, see eros `docs/boot-own.md`).
+    Recovery,
+    /// The SoC's USB download mode (FEL), for `sunxi-fel` on a computer.
+    Fel,
+}
+
 pub trait Power {
     fn power_off(&mut self) -> io::Result<()>;
     fn reboot(&mut self) -> io::Result<()>;
+    /// Reboot into `target`. `Unsupported` where the platform cannot.
+    fn reboot_to(&mut self, target: BootTarget) -> io::Result<()> {
+        match target {
+            BootTarget::Normal => self.reboot(),
+            _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        }
+    }
+    /// Sleep (eros: s2idle) until a key wakes the device; returns after waking. The
+    /// caller draws the sleep image first and waits for the panel to finish.
+    fn suspend(&mut self) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Local wall-clock time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LocalTime {
+    pub year: i32,
+    /// 1..=12
+    pub month: u8,
+    /// 1..=31
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    /// 0 = Monday .. 6 = Sunday
+    pub weekday: u8,
+}
+
+impl LocalTime {
+    /// Break `unix + offset` seconds into a calendar date (proleptic Gregorian).
+    pub fn from_unix(unix: i64, offset_s: i32) -> LocalTime {
+        let t = unix + offset_s as i64;
+        let days = t.div_euclid(86_400);
+        let secs = t.rem_euclid(86_400);
+        // Howard Hinnant's civil_from_days.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+        let year = (yoe + era * 400 + if month <= 2 { 1 } else { 0 }) as i32;
+        LocalTime {
+            year,
+            month,
+            day,
+            hour: (secs / 3600) as u8,
+            minute: (secs / 60 % 60) as u8,
+            second: (secs % 60) as u8,
+            weekday: (days + 3).rem_euclid(7) as u8,
+        }
+    }
+}
+
+pub trait Clock {
+    /// Seconds since the Unix epoch, UTC.
+    fn unix(&self) -> i64;
+    /// Local time minus UTC, in seconds (eros: from `TZ` or Rosie's setting).
+    fn utc_offset(&self) -> i32;
+    fn local(&self) -> LocalTime {
+        LocalTime::from_unix(self.unix(), self.utc_offset())
+    }
+    /// Set the system clock (and the RTC where there is one).
+    fn set_unix(&mut self, _secs: i64) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    fn set_utc_offset(&mut self, offset_s: i32) -> io::Result<()>;
+}
+
+/// One network seen by a scan, best signal per SSID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// 0..=100
+    pub signal: u8,
+    pub secured: bool,
+    /// Rosie has its password (or it is open and was joined before).
+    pub saved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WifiState {
+    /// The radio is off.
+    Off,
+    Disconnected,
+    Scanning,
+    /// Associating, authenticating or waiting for an address.
+    Connecting,
+    Connected,
+    /// The last connect failed (wrong password, no answer, ...).
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiStatus {
+    pub state: WifiState,
+    pub ssid: Option<String>,
+    pub ip: Option<String>,
+    pub mac: Option<String>,
+    /// 0..=100 for the current network.
+    pub signal: Option<u8>,
+}
+
+pub trait Wifi {
+    fn enabled(&self) -> bool;
+    /// Radio and supplicant on or off.
+    fn set_enabled(&mut self, on: bool) -> io::Result<()>;
+    /// Start a scan; results arrive in `results` a few seconds later.
+    fn scan(&mut self) -> io::Result<()>;
+    /// What the last scan found, strongest first, one entry per SSID.
+    fn results(&mut self) -> io::Result<Vec<WifiNetwork>>;
+    fn status(&mut self) -> io::Result<WifiStatus>;
+    /// SSIDs of saved networks.
+    fn saved(&mut self) -> io::Result<Vec<String>>;
+    /// Join `ssid` (saving it). `psk: None` for an open or an already saved network.
+    /// Returns at once; follow progress with `status`.
+    fn connect(&mut self, ssid: &str, psk: Option<&str>) -> io::Result<()>;
+    fn forget(&mut self, ssid: &str) -> io::Result<()>;
+    fn disconnect(&mut self) -> io::Result<()>;
+}
+
+/// Where things live on this platform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    /// Root of the books (eros: `/mnt/ext1`, the SD card's FAT partition).
+    pub books: PathBuf,
+    /// Rosie's own data: database, thumbnails, settings (eros: `/mnt/ext1/eros/rosie`).
+    pub data: PathBuf,
+    /// Images the user put there for the boot logo and sleep screen
+    /// (eros: `/mnt/ext1/eros/logos`).
+    pub logos: PathBuf,
+    /// Read by the boot stage and by Rosie on sleep (eros: `/mnt/ext1/boot-assets`;
+    /// format in `docs/boot-assets.md`).
+    pub boot_assets: PathBuf,
+}
+
+/// Static facts about the device and system, for the Device info screen. `None` or
+/// empty where unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub model: String,
+    pub soc: String,
+    pub cpu: String,
+    pub ram_total_kb: Option<u64>,
+    pub ram_free_kb: Option<u64>,
+    /// (label, total bytes, free bytes) per mounted storage.
+    pub storage: Vec<(String, u64, u64)>,
+    pub screen: String,
+    pub wifi_mac: Option<String>,
+    /// `PRETTY_NAME` / `VERSION` from `/etc/os-release`.
+    pub os: String,
+    /// `uname -r` and build string.
+    pub kernel: String,
+    pub uptime_s: Option<u64>,
+    pub serial: Option<String>,
+}
+
+pub trait System {
+    fn paths(&self) -> Paths;
+    fn info(&self) -> DeviceInfo;
+    fn ssh_enabled(&self) -> bool;
+    /// Start or stop the SSH server (eros: dropbear), and keep the choice across boots.
+    fn set_ssh(&mut self, on: bool) -> io::Result<()>;
+    /// The last `max` lines of the system log (oldest first).
+    fn logs(&self, max: usize) -> Vec<String>;
 }
 
 /// Everything Rosie talks to, for one run.
@@ -171,6 +350,9 @@ pub struct Platform {
     pub light: Option<Box<dyn Light>>,
     pub battery: Option<Box<dyn Battery>>,
     pub power: Option<Box<dyn Power>>,
+    pub clock: Box<dyn Clock>,
+    pub wifi: Option<Box<dyn Wifi>>,
+    pub system: Box<dyn System>,
 }
 
 #[cfg(test)]
@@ -185,5 +367,14 @@ mod tests {
         assert_eq!(a.intersect(&b), Rect::new(5, 5, 5, 5));
         assert!(a.intersect(&Rect::new(20, 20, 1, 1)).is_empty());
         assert_eq!(Rect::default().union(&b), b);
+    }
+
+    #[test]
+    fn local_time_from_unix() {
+        // 2026-12-08 09:41:05 UTC was a Tuesday.
+        let t = LocalTime::from_unix(1_796_722_865, 0);
+        assert_eq!((t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday), (2026, 12, 8, 9, 41, 5, 1));
+        let t = LocalTime::from_unix(0, -3600);
+        assert_eq!((t.year, t.month, t.day, t.hour), (1969, 12, 31, 23));
     }
 }

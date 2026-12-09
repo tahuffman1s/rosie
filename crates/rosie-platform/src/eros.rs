@@ -28,6 +28,14 @@
 //! | `EROS_POWER_SUPPLY_DIR` | `/sys/class/power_supply` |
 //! | `EROS_POWEROFF_CMD`, `EROS_REBOOT_CMD` | unset: sync and the reboot system call |
 //! | `EROS_WPA_CTRL` | `/var/run/wpa_supplicant/wlan0` (see `wifi`) |
+//! | `EROS_WIFI_IFACE`, `EROS_NET_DIR`, `EROS_RFKILL_DIR` | `wlan0`, `/sys/class/net`, `/sys/class/rfkill` (see `wifi_adapter`) |
+//! | `EROS_WIFI_ON_CMD`, `EROS_WIFI_OFF_CMD` | unset: switch the radio by rfkill `soft` |
+//! | `EROS_DEVMEM` | `/dev/mem`; `reboot_to` writes the RTC flags there (see `power`) |
+//! | `EROS_POWER_STATE`, `EROS_MEM_SLEEP` | `/sys/power/state`, `/sys/power/mem_sleep` |
+//! | `EROS_DATA_ROOT` | `/mnt/ext1` (books; Rosie's data in `eros/rosie`) |
+//! | `EROS_SYS_ROOT` | empty; prefix for `/proc`, `/sys`, `/etc`, `/var`, `/run` reads |
+//! | `EROS_RTC_DEV` | `/dev/rtc0` |
+//! | `EROS_SSH_START_CMD`, `EROS_SSH_PIDFILE` | `dropbear -R -B -P {pidfile}`, `/run/dropbear.pid` |
 
 use crate::Platform;
 use std::io;
@@ -39,7 +47,9 @@ pub mod input;
 pub mod ioctl;
 pub mod light;
 pub mod power;
+pub mod system;
 pub mod wifi;
+pub mod wifi_adapter;
 
 /// `name` from the environment if set and not empty, else `default`.
 pub(crate) fn env_or(name: &str, default: &str) -> String {
@@ -66,5 +76,17 @@ pub fn open() -> io::Result<Platform> {
     let battery = battery::ErosBattery::open(&env_path("EROS_POWER_SUPPLY_DIR", "/sys/class/power_supply"))
         .map(|b| Box::new(b) as Box<dyn crate::Battery>);
     let power = Some(Box::new(power::ErosPower::from_env()) as Box<dyn crate::Power>);
-    Ok(Platform { name: "eros", display: Box::new(display), input: Box::new(input), light, battery, power })
+    let mut system = system::ErosSystem::from_env();
+    system.restore_ssh();
+    Ok(Platform {
+        name: "eros",
+        display: Box::new(display),
+        input: Box::new(input),
+        light,
+        battery,
+        power,
+        clock: Box::new(system::ErosClock::from_env()),
+        wifi: wifi_adapter::ErosWifi::open().map(|w| Box::new(w) as Box<dyn crate::Wifi>),
+        system: Box::new(system),
+    })
 }

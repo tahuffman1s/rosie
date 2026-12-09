@@ -1,10 +1,15 @@
 //! Drives the app through scripted touch and key events on the simulated panel.
 use crate::app::{App, Msg, Screen, Tab, View};
+use crate::mock;
+use rosie_library::{BookId, Sort, Status};
 use rosie_platform::sim::{self, SimHandle};
 use rosie_platform::{Event, Key, Platform, Rect, TouchPhase, Waveform};
 use rosie_ui::refresh::Change;
+use rosie_ui::widget::KeyPress;
 
 struct Rig {
+    /// Each rig has its own platform root, so tests can run in parallel.
+    _root: mock::TempRoot,
     p: Platform,
     st: SimHandle,
     app: App,
@@ -17,10 +22,14 @@ fn touch(phase: TouchPhase, x: i32, y: i32, t: u64) -> Event {
 
 impl Rig {
     fn new() -> Rig {
-        let (mut p, st) = sim::headless();
+        let root = mock::TempRoot::new("test");
+        let (mut p, st) = sim::headless_in(root.path());
+        mock::write_demo_library(&p.system.paths().books).unwrap();
         let mut app = App::new(&p, true);
+        mock::apply_demo_state(&mut app.lib, false).unwrap();
+        app.changed();
         app.redraw(&mut p, Change::Screen).unwrap();
-        Rig { p, st, app, t: 1000 }
+        Rig { _root: root, p, st, app, t: 1000 }
     }
     fn run(&mut self) {
         while self.app.step(&mut self.p, None).unwrap() {}
@@ -59,6 +68,24 @@ impl Rig {
     }
     fn last(&self) -> rosie_platform::Refresh {
         *self.st.borrow().refreshes.last().unwrap()
+    }
+    /// The page of the open book.
+    fn page(&self) -> usize {
+        self.app.reader.as_ref().expect("a book is open").page
+    }
+    /// Every message on the screen that `pred` accepts, with its press rect.
+    fn find_all(&self, pred: impl Fn(&Msg) -> bool) -> Vec<(Msg, Rect)> {
+        let mut out: Vec<(Msg, Rect)> = Vec::new();
+        for y in (0..1200).step_by(4) {
+            for x in (0..825).step_by(4) {
+                if let Some((m, r)) = self.app.hit(x, y) {
+                    if pred(&m) && !out.iter().any(|(m2, _)| *m2 == m) {
+                        out.push((m, r));
+                    }
+                }
+            }
+        }
+        out
     }
     /// Press rect of the first control (scanning the screen) that sends `want`.
     fn find(&self, want: &Msg) -> Rect {
@@ -131,7 +158,7 @@ fn flow() {
 #[test]
 fn pressed_feedback_comes_first() {
     let mut r = Rig::new();
-    let id = r.app.lib.current().unwrap().id;
+    let id = r.app.current().unwrap().id;
     let btn = r.find(&Msg::Read(id));
     let n = r.refreshes();
     r.down(btn.x + 20, btn.y + 20);
@@ -154,7 +181,7 @@ fn pressed_feedback_comes_first() {
 #[test]
 fn cancelled_press_is_restored() {
     let mut r = Rig::new();
-    let id = r.app.lib.current().unwrap().id;
+    let id = r.app.current().unwrap().id;
     let btn = r.find(&Msg::Read(id));
     let before = r.st.borrow().screen.clone();
     r.down(btn.x + 20, btn.y + 20);
@@ -174,6 +201,7 @@ fn settings_slider_and_toggle() {
     let mut r = Rig::new();
     r.tap(700, 1150);
     assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    r.tap_msg(&Msg::Set(crate::settings::Msg::Open(crate::settings::Page::Frontlight)));
     assert_eq!(r.app.brightness, 60);
     let n = r.refreshes();
     r.tap_msg(&Msg::Brightness(65));
@@ -190,7 +218,8 @@ fn settings_slider_and_toggle() {
     r.tap_msg(&Msg::ToggleLight);
     assert!(r.app.light_on);
 
-    // Refresh interval cycles 8 -> 16 -> never -> 4 -> 8.
+    // Refresh interval (on the tab) cycles 8 -> 16 -> never -> 4 -> 8.
+    r.key(Key::Back);
     assert_eq!(r.app.full_every(), 8);
     r.tap_msg(&Msg::CycleFull);
     assert_eq!(r.app.full_every(), 16);
@@ -202,20 +231,22 @@ fn library_sort_sheet_and_mark_finished() {
     r.tap(412, 1150);
     r.tap_msg(&Msg::OpenSort);
     assert!(r.app.sort_open);
-    r.tap_msg(&Msg::SetSort(crate::mock::Sort::Title));
+    r.tap_msg(&Msg::SetSort(Sort::Title));
     assert!(!r.app.sort_open);
-    assert_eq!(r.app.sort, crate::mock::Sort::Title);
+    assert_eq!(r.app.sort, Sort::Title);
     // Tapping outside closes without a selection.
     r.tap_msg(&Msg::OpenSort);
     r.tap(400, 150);
     assert!(!r.app.sort_open);
-    assert_eq!(r.app.sort, crate::mock::Sort::Title);
+    assert_eq!(r.app.sort, Sort::Title);
 
     // Details: mark as finished toggles.
     r.tap(100, 400);
     let Screen::Details(id) = r.app.screen.clone() else { panic!("{:?}", r.app.screen) };
     r.tap_msg(&Msg::ToggleFinished(id));
-    assert_eq!(r.app.status.get(&id), Some(&crate::mock::Status::Finished));
+    assert_eq!(r.app.lib.book(id).unwrap().status, Status::Finished, "stored in the library");
+    r.tap_msg(&Msg::ToggleFinished(id));
+    assert_eq!(r.app.lib.book(id).unwrap().status, Status::New);
 }
 
 #[test]
@@ -249,4 +280,200 @@ fn long_press_with_virtual_time() {
     r.st.borrow_mut().script.push_back(vec![touch(TouchPhase::Down, 100, 400, t)]);
     r.run();
     assert!(matches!(r.app.screen, Screen::Details(_)), "{:?}", r.app.screen);
+}
+
+fn open_current(r: &mut Rig) -> BookId {
+    let id = r.app.current().expect("a book is being read").id;
+    // The cover on Home opens Details; its Continue button opens the book.
+    r.tap_msg(&Msg::Open(id));
+    assert_eq!(r.app.screen, Screen::Details(id));
+    r.tap_msg(&Msg::Read(id));
+    assert_eq!(r.app.screen, Screen::Reader(id));
+    id
+}
+
+#[test]
+fn status_bar_uses_the_platform_clock() {
+    let r = Rig::new();
+    assert_eq!(r.app.time(), "9:41");
+}
+
+#[test]
+fn demo_library_is_loaded() {
+    let r = Rig::new();
+    assert_eq!(r.app.all(Sort::Title).len(), 36);
+    assert!(r.app.current().is_some());
+    assert_eq!(r.app.recently_added(4).len(), 4);
+}
+
+#[test]
+fn reader_pages_progress_and_reopen() {
+    let mut r = Rig::new();
+    let id = open_current(&mut r);
+    let start = r.page();
+    let pages = r.app.reader.as_ref().unwrap().pages;
+    assert!(pages >= 5, "{pages} pages");
+    assert!(start > 0 && start < pages - 3, "demo state puts the reader mid-book: {start}");
+    assert!(r.st.borrow().screen.iter().any(|&v| v == 0), "page text is drawn");
+
+    // A page key: next page, a page-turn refresh.
+    let n = r.refreshes();
+    r.key(Key::PageForward);
+    assert_eq!(r.page(), start + 1);
+    assert!(r.refreshes() > n);
+    assert!(matches!(r.last().waveform, Waveform::Gl16 | Waveform::Gc16), "{:?}", r.last());
+    // A tap on the right two thirds: next; on the left third: back.
+    r.tap(700, 700);
+    assert_eq!(r.page(), start + 2);
+    r.tap(100, 700);
+    assert_eq!(r.page(), start + 1);
+    r.swipe_left();
+    assert_eq!(r.page(), start + 2);
+    r.key(Key::PageBack);
+    r.key(Key::PageBack);
+    assert_eq!(r.page(), start);
+    r.key(Key::PageForward);
+    r.key(Key::PageForward);
+    let at = r.page();
+    assert_eq!(at, start + 2);
+
+    // The place is in the library after each turn.
+    let b = r.app.lib.book(id).unwrap();
+    assert!((b.progress - (at + 1) as f32 / pages as f32).abs() < 1e-4, "{} at page {at}", b.progress);
+    assert!(r.app.lib.location(id).unwrap().is_some());
+
+    // Leaving: GC16, back on Details; reopening returns to the same page.
+    r.key(Key::Back);
+    assert_eq!(r.last().waveform, Waveform::Gc16);
+    assert_eq!(r.app.screen, Screen::Details(id));
+    assert!(r.app.reader.is_none());
+    r.tap_msg(&Msg::Read(id));
+    assert_eq!(r.page(), at);
+}
+
+#[test]
+fn reader_first_page_and_last_page_clamp() {
+    let mut r = Rig::new();
+    // A book not started opens on its first page; going back stays there.
+    let b = r.app.all(Sort::Title).iter().find(|b| b.status == Status::New).unwrap().id;
+    r.app.update(Msg::Open(b));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    r.tap_msg(&Msg::Read(b));
+    assert_eq!(r.page(), 0);
+    r.key(Key::PageBack);
+    assert_eq!(r.page(), 0);
+    // Leaving without turning does not start the book.
+    r.key(Key::Back);
+    assert_eq!(r.app.lib.book(b).unwrap().status, Status::New);
+    r.tap_msg(&Msg::Read(b));
+    for _ in 0..200 {
+        r.key(Key::PageForward);
+    }
+    let pages = r.app.reader.as_ref().unwrap().pages;
+    assert_eq!(r.page(), pages - 1);
+    // The last page is the end of the book.
+    assert_eq!(r.app.lib.book(b).unwrap().status, Status::Finished);
+}
+
+#[test]
+fn reader_menu_text_size_and_contents() {
+    let mut r = Rig::new();
+    let id = open_current(&mut r);
+    // The centre of the page opens the menu, a tap on the page closes it.
+    assert!(!r.app.reader.as_ref().unwrap().menu);
+    r.tap(412, 600);
+    assert!(r.app.reader.as_ref().unwrap().menu);
+    assert_eq!(r.app.screen, Screen::Reader(id));
+    r.tap(412, 600);
+    assert!(!r.app.reader.as_ref().unwrap().menu);
+    // The top band does too.
+    r.tap(600, 60);
+    assert!(r.app.reader.as_ref().unwrap().menu);
+
+    // Bigger text: more pages, the same place in the book.
+    let pages = r.app.reader.as_ref().unwrap().pages;
+    let loc = r.app.reader.as_ref().unwrap().location_text();
+    r.tap_msg(&Msg::TextSize(1));
+    r.tap_msg(&Msg::TextSize(1));
+    let rd = r.app.reader.as_ref().unwrap();
+    assert!(rd.pages > pages, "{} -> {}", pages, rd.pages);
+    assert!(rd.menu, "the menu stays open");
+    assert_eq!(r.app.font_pt, 13.0);
+    assert_eq!(rd.location_text().split(':').next(), loc.split(':').next(), "same chapter");
+
+    // Contents: a page of chapters; a tap jumps to the chapter's first page.
+    r.tap_msg(&Msg::OpenToc);
+    assert_eq!(r.app.screen, Screen::Contents(id));
+    let gotos = r.find_all(|m| matches!(m, Msg::Goto(_)));
+    assert!(gotos.len() >= 4, "{} chapters listed", gotos.len());
+    let Msg::Goto(target) = gotos[2].0.clone() else { unreachable!() };
+    assert!(target > 0);
+    let at = gotos[2].1;
+    r.tap(at.x + 100, at.y + at.h as i32 / 2);
+    assert_eq!(r.app.screen, Screen::Reader(id));
+    assert_eq!(r.page(), target);
+    assert!(!r.app.reader.as_ref().unwrap().menu);
+    // Back from Contents returns to the book without jumping.
+    r.tap(412, 600);
+    r.tap_msg(&Msg::OpenToc);
+    r.key(Key::Back);
+    assert_eq!(r.app.screen, Screen::Reader(id));
+    assert_eq!(r.page(), target);
+    assert!(r.app.reader.is_some());
+}
+
+#[test]
+fn search_narrows_as_you_type_and_opens_details() {
+    let mut r = Rig::new();
+    r.tap(412, 1150);
+    r.tap_msg(&Msg::OpenSearch);
+    assert_eq!(r.app.screen, Screen::Search);
+    assert!(r.app.search.kb_open);
+    assert!(r.app.search.results.is_empty());
+    let mut counts = Vec::new();
+    for c in "dun".chars() {
+        r.tap_msg(&Msg::Key(KeyPress::Char(c)));
+        counts.push(r.app.search.results.len());
+    }
+    assert_eq!(r.app.search.query, "dun");
+    assert!(counts[0] > counts[1] && counts[1] >= counts[2], "{counts:?}");
+    assert_eq!(counts[2], 4, "the four Dune books");
+    // Backspace widens again.
+    r.tap_msg(&Msg::Key(KeyPress::Backspace));
+    assert_eq!(r.app.search.results.len(), counts[1]);
+    r.tap_msg(&Msg::Key(KeyPress::Char('n')));
+
+    // Enter hides the keyboard; the field brings it back.
+    r.tap_msg(&Msg::Key(KeyPress::Enter));
+    assert!(!r.app.search.kb_open);
+    assert_eq!(r.app.search.results.len(), 4);
+    r.tap_msg(&Msg::ShowKeyboard);
+    assert!(r.app.search.kb_open);
+    r.tap_msg(&Msg::Key(KeyPress::Enter));
+
+    // A result opens Details; Back returns to the same search.
+    let opens = r.find_all(|m| matches!(m, Msg::Open(_)));
+    assert_eq!(opens.len(), 4);
+    let (Msg::Open(id), rect) = opens[0].clone() else { unreachable!() };
+    r.tap(rect.x + 300, rect.y + rect.h as i32 / 2);
+    assert_eq!(r.app.screen, Screen::Details(id));
+    r.key(Key::Back);
+    assert_eq!(r.app.screen, Screen::Search);
+    assert_eq!(r.app.search.query, "dun");
+    // Nothing found says so.
+    r.tap_msg(&Msg::ShowKeyboard);
+    r.tap_msg(&Msg::Key(KeyPress::Char('q')));
+    assert!(r.app.search.results.is_empty());
+}
+
+#[test]
+fn covers_come_from_the_library_or_a_placeholder() {
+    let r = Rig::new();
+    let books = r.app.all(Sort::Title);
+    assert!(books.iter().all(|b| b.cover_thumb.as_ref().is_some_and(|p| p.exists())));
+    let mut text = rosie_ui::text::Text::new();
+    let ph = crate::widgets::placeholder(&mut text, "A Book Without a Cover", 196, 294);
+    assert_eq!(ph.pixels.len(), 196 * 294);
+    assert!(ph.pixels.iter().filter(|&&v| v == rosie_ui::theme::FILL).count() > 196 * 294 / 2);
+    assert!(ph.pixels.iter().any(|&v| v < 60), "the title is drawn");
 }

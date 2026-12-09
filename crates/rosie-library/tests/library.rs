@@ -18,6 +18,7 @@ fn env() -> Env {
         db_path: tmp.path().join("lib.db"),
         thumbs_dir: books.join("thumbs"),
         thumbs: ThumbSizes { grid: (30, 45), hero: (60, 90) },
+        exclude: vec![],
     };
     Env { _tmp: tmp, books, cfg }
 }
@@ -191,8 +192,6 @@ fn other_formats() {
     z.start_file("001.jpg", o).unwrap();
     z.write_all(&jpeg(90, 45)).unwrap();
     z.finish().unwrap();
-    std::fs::write(e.books.join("m.mobi"), b"x").unwrap();
-    std::fs::write(e.books.join("notes.txt"), b"ignored").unwrap();
     let b64 = {
         use std::fmt::Write;
         let mut s = String::new();
@@ -218,11 +217,10 @@ fn other_formats() {
     std::fs::write(e.books.join("f.fb2"), fb2).unwrap();
     let mut lib = open(&e);
     let r = lib.scan().unwrap();
-    assert_eq!((r.added, r.failed), (4, 0));
+    assert_eq!((r.added, r.failed), (3, 0));
     let pdf = by_title(&lib, "paper");
     assert_eq!(pdf.format, Format::Pdf);
-    assert!(pdf.cover_thumb.is_none() && pdf.authors.is_empty());
-    assert_eq!(by_title(&lib, "m").format, Format::Mobi);
+    assert!(pdf.cover_thumb.is_some() && pdf.authors.is_empty()); // first page rendered
     let cbz = by_title(&lib, "comic");
     let g = image::open(cbz.cover_thumb.unwrap()).unwrap();
     assert_eq!((g.width(), g.height()), (30, 15)); // first by name = the 90x45 jpeg

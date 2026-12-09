@@ -1,7 +1,7 @@
 //! App-local widgets that rosie-ui does not have: filter chip, cover fan, bottom sheet
 //! panel, 2 px rule.
-use rosie_ui::canvas::Canvas;
-use rosie_ui::text::Align;
+use rosie_ui::canvas::{Canvas, GreyImage};
+use rosie_ui::text::{Align, Text};
 use rosie_ui::theme::*;
 use rosie_ui::icons::{self, Icon};
 use rosie_ui::widget::{Ctx, El, Image, Widget};
@@ -97,10 +97,18 @@ impl<M> Widget<M> for Fan {
 pub struct Panel<M> {
     child: El<M>,
     swallow: M,
+    bottom: bool,
     r: Rect,
 }
 pub fn panel<M>(child: El<M>, swallow: M) -> Panel<M> {
-    Panel { child, swallow, r: ZERO }
+    Panel { child, swallow, bottom: false, r: ZERO }
+}
+impl<M> Panel<M> {
+    /// The 2 px edge on the bottom instead (a bar along the top of the screen).
+    pub fn bottom_edge(mut self) -> Self {
+        self.bottom = true;
+        self
+    }
 }
 impl<M: Clone> Widget<M> for Panel<M> {
     fn measure(&mut self, cx: &mut Ctx, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -109,13 +117,19 @@ impl<M: Clone> Widget<M> for Panel<M> {
     }
     fn layout(&mut self, cx: &mut Ctx, r: Rect) {
         self.r = r;
-        self.child.layout(cx, Rect::new(r.x, r.y + 3, r.w, r.h.saturating_sub(3)));
+        let top = if self.bottom { 0 } else { 3 };
+        self.child.layout(cx, Rect::new(r.x, r.y + top, r.w, r.h.saturating_sub(3)));
     }
     fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
-        // A paper strip above the border keeps cut-off content out of the edge.
-        c.fill_rect(Rect::new(self.r.x, self.r.y - 16, self.r.w, 16), PAPER);
-        c.fill_rect(self.r, PAPER);
-        c.fill_rect(Rect::new(self.r.x, self.r.y, self.r.w, 3), INK);
+        if self.bottom {
+            c.fill_rect(self.r, PAPER);
+            c.fill_rect(Rect::new(self.r.x, self.r.bottom() - 3, self.r.w, 3), INK);
+        } else {
+            // A paper strip above the border keeps cut-off content out of the edge.
+            c.fill_rect(Rect::new(self.r.x, self.r.y - 16, self.r.w, 16), PAPER);
+            c.fill_rect(self.r, PAPER);
+            c.fill_rect(Rect::new(self.r.x, self.r.y, self.r.w, 3), INK);
+        }
         self.child.draw(cx, c);
     }
     fn rect(&self) -> Rect {
@@ -196,4 +210,27 @@ impl<M> Widget<M> for StatusCover {
     fn rect(&self) -> Rect {
         self.r
     }
+}
+
+/// The cover of a book without one: `FILL` with the title in Literata, centred.
+pub fn placeholder(text: &mut Text, title: &str, w: u32, h: u32) -> GreyImage {
+    let mut c = Canvas::new(w, h);
+    c.fill(FILL);
+    let inner = Rect::new((w as f32 * 0.1) as i32, (h as f32 * 0.1) as i32, (w as f32 * 0.8) as u32, (h as f32 * 0.8) as u32);
+    // Largest size (down to a floor) at which the title fits in the box.
+    let mut px = w as f32 * 0.13;
+    let mut st = TextStyle::new(Family::Serif, px * 72.0 / 150.0, 600, 1.15).color(INK);
+    loop {
+        st = TextStyle { size_pt: px * 72.0 / 150.0, ..st };
+        let (_, th) = text.measure(title, &st, Some(inner.w), None);
+        if th <= inner.h || px <= 9.0 {
+            break;
+        }
+        px *= 0.9;
+    }
+    let (_, th) = text.measure(title, &st, Some(inner.w), None);
+    let y = inner.y + (inner.h as i32 - th as i32).max(0) / 2;
+    text.draw(&mut c, title, &st, Rect::new(inner.x, y, inner.w, th + th / 4), Align::Center, None);
+    c.stroke_rounded(Rect::new(0, 0, w, h), 0.0, 1.0, LINE);
+    GreyImage { width: w, height: h, pixels: c.pixels }
 }

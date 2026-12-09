@@ -16,7 +16,18 @@ pub enum Format {
     Pdf,
     Cbz,
     Fb2,
+    /// Zipped FB2 (`.fbz`, `.fb2.zip`).
+    Fbz,
     Mobi,
+    /// Kindle AZW3/KF8 and `.azw`.
+    Azw3,
+    Cbr,
+    Txt,
+    Html,
+    Rtf,
+    Docx,
+    Odt,
+    Djvu,
 }
 
 impl Format {
@@ -28,7 +39,20 @@ impl Format {
             "pdf" => Format::Pdf,
             "cbz" => Format::Cbz,
             "fb2" => Format::Fb2,
-            "mobi" | "azw" | "azw3" => Format::Mobi,
+            "fbz" => Format::Fbz,
+            "zip" => {
+                let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+                if stem.ends_with(".fb2") { Format::Fbz } else { return None }
+            }
+            "mobi" | "prc" => Format::Mobi,
+            "azw" | "azw3" => Format::Azw3,
+            "cbr" => Format::Cbr,
+            "txt" => Format::Txt,
+            "html" | "htm" | "xhtml" => Format::Html,
+            "rtf" => Format::Rtf,
+            "docx" => Format::Docx,
+            "odt" => Format::Odt,
+            "djvu" | "djv" => Format::Djvu,
             _ => return None,
         })
     }
@@ -111,6 +135,9 @@ pub struct Config {
     /// Where thumbnails are cached.
     pub thumbs_dir: PathBuf,
     pub thumbs: ThumbSizes,
+    /// Folders (and everything below) the scan skips, e.g. Rosie's data, logos and
+    /// boot-assets folders. Hidden folders (leading dot) are always skipped.
+    pub exclude: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

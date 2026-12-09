@@ -1,0 +1,362 @@
+//! Settings pages driven by scripted taps on the simulated device (files in a temp dir).
+use super::images::{self, Kind};
+use super::{dev, wifi, Msg, Page};
+use crate::app::{App, Msg as AppMsg, Screen, Tab};
+use rosie_platform::sim::{self, SimHandle};
+use rosie_platform::{BootTarget, Event, Key, Platform, TouchPhase, Waveform, WifiState};
+use rosie_ui::refresh::Change;
+use rosie_ui::widget::KeyPress;
+use rosie_ui::Rect;
+use std::path::PathBuf;
+
+struct Rig {
+    p: Platform,
+    st: SimHandle,
+    app: App,
+    t: u64,
+    dir: tempfile::TempDir,
+}
+
+fn touch(phase: TouchPhase, x: i32, y: i32, t: u64) -> Event {
+    Event::Touch {
+        id: 1,
+        phase,
+        x,
+        y,
+        time_ms: t,
+    }
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, st) = sim::headless_in(dir.path());
+        let mut app = App::new(&p, true);
+        app.screen = Screen::Root(Tab::Settings);
+        let mut r = Rig {
+            p,
+            st,
+            app,
+            t: 1000,
+            dir,
+        };
+        r.app.redraw(&mut r.p, Change::Screen).unwrap();
+        r
+    }
+    fn paths(&self) -> rosie_platform::Paths {
+        self.p.system.paths()
+    }
+    fn run(&mut self) {
+        while self.app.step(&mut self.p, None).unwrap() {}
+    }
+    fn tap(&mut self, x: i32, y: i32) {
+        self.t += 300;
+        let t = self.t;
+        self.st
+            .borrow_mut()
+            .script
+            .push_back(vec![touch(TouchPhase::Down, x, y, t)]);
+        self.app.step(&mut self.p, None).unwrap();
+        self.st
+            .borrow_mut()
+            .script
+            .push_back(vec![touch(TouchPhase::Up, x, y, t + 80)]);
+        self.app.step(&mut self.p, None).unwrap();
+    }
+    fn key(&mut self, key: Key) {
+        self.t += 300;
+        self.st.borrow_mut().script.push_back(vec![Event::Key {
+            key,
+            down: true,
+            time_ms: self.t,
+        }]);
+        self.run();
+    }
+    fn find(&self, want: &AppMsg) -> Rect {
+        for y in (0..1200).step_by(3) {
+            for x in (0..825).step_by(3) {
+                if let Some((m, r)) = self.app.hit(x, y) {
+                    if &m == want {
+                        return r;
+                    }
+                }
+            }
+        }
+        panic!("no control sends {want:?} on {:?}", self.app.screen);
+    }
+    fn tap_msg(&mut self, want: &AppMsg) {
+        let r = self.find(want);
+        self.tap(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+    }
+    fn tap_set(&mut self, m: Msg) {
+        self.tap_msg(&AppMsg::Set(m));
+    }
+    fn open(&mut self, pg: Page) {
+        self.tap_set(Msg::Open(pg.clone()));
+        assert_eq!(self.app.screen, Screen::Setting(pg));
+    }
+    fn type_text(&mut self, s: &str) {
+        for c in s.chars() {
+            self.tap_set(Msg::Wifi(wifi::Msg::Key(KeyPress::Char(c))));
+        }
+    }
+    fn power_log(&self) -> Vec<String> {
+        self.st.borrow().power_log.clone()
+    }
+}
+
+#[test]
+fn every_page_opens_from_the_tab_and_back_returns() {
+    let mut r = Rig::new();
+    for pg in [
+        Page::Frontlight,
+        Page::Wifi,
+        Page::Images(Kind::Logo),
+        Page::Images(Kind::Sleep),
+        Page::DeviceInfo,
+        Page::Developer,
+    ] {
+        r.open(pg);
+        r.key(Key::Back);
+        assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    }
+    r.open(Page::Developer);
+    for pg in [Page::Logs, Page::ScreenTest, Page::Version] {
+        r.open(pg);
+        r.key(Key::Back);
+        assert_eq!(r.app.screen, Screen::Setting(Page::Developer));
+    }
+    // The root shows the state of the light and of Wi-Fi.
+    assert_eq!(r.app.settings.wifi.summary(), "Hearth");
+}
+
+#[test]
+fn frontlight_sliders_reach_the_light() {
+    let mut r = Rig::new();
+    r.open(Page::Frontlight);
+    r.tap_msg(&AppMsg::ToggleLight);
+    assert_eq!(r.p.light.as_ref().unwrap().get().0, 0);
+    r.tap_msg(&AppMsg::ToggleLight);
+    assert_eq!(r.p.light.as_ref().unwrap().get().0, 60);
+}
+
+#[test]
+fn wifi_password_wrong_then_right_then_forget() {
+    let mut r = Rig::new();
+    r.open(Page::Wifi);
+    assert_eq!(r.app.settings.wifi.connected(), Some("Hearth"));
+    // Secured, not saved: asks for the password.
+    r.tap_set(Msg::Wifi(wifi::Msg::Tap("Meridian 5G".into())));
+    assert_eq!(
+        r.app.screen,
+        Screen::Setting(Page::WifiPassword("Meridian 5G".into()))
+    );
+    r.type_text("wrong");
+    assert_eq!(r.app.settings.wifi.pw, "wrong");
+    r.tap_set(Msg::Wifi(wifi::Msg::Key(KeyPress::Enter)));
+    assert_eq!(
+        r.app.screen,
+        Screen::Setting(Page::WifiPassword("Meridian 5G".into()))
+    );
+    assert_eq!(
+        r.app.settings.wifi.pw_err.as_deref(),
+        Some("Wrong password")
+    );
+    assert!(matches!(r.st.borrow().wifi.state, WifiState::Failed(_)));
+    for _ in 0..5 {
+        r.tap_set(Msg::Wifi(wifi::Msg::Key(KeyPress::Backspace)));
+    }
+    assert_eq!(r.app.settings.wifi.pw, "");
+    // The eye shows the text.
+    r.tap_set(Msg::Wifi(wifi::Msg::ToggleMask));
+    assert!(!r.app.settings.wifi.masked);
+    r.type_text("password");
+    r.tap_set(Msg::Wifi(wifi::Msg::Key(KeyPress::Enter)));
+    assert_eq!(r.app.screen, Screen::Setting(Page::Wifi));
+    assert_eq!(r.app.settings.wifi.connected(), Some("Meridian 5G"));
+    assert!(r
+        .st
+        .borrow()
+        .wifi
+        .saved
+        .contains(&"Meridian 5G".to_string()));
+    // Tapping the connected network opens its page; Forget removes it.
+    r.tap_set(Msg::Wifi(wifi::Msg::Tap("Meridian 5G".into())));
+    assert_eq!(
+        r.app.screen,
+        Screen::Setting(Page::WifiNetwork("Meridian 5G".into()))
+    );
+    r.tap_set(Msg::Wifi(wifi::Msg::Forget("Meridian 5G".into())));
+    assert_eq!(r.app.screen, Screen::Setting(Page::Wifi));
+    assert!(!r
+        .st
+        .borrow()
+        .wifi
+        .saved
+        .contains(&"Meridian 5G".to_string()));
+    assert_eq!(r.app.settings.wifi.connected(), None);
+}
+
+#[test]
+fn wifi_open_network_joins_and_switch_turns_it_off() {
+    let mut r = Rig::new();
+    r.open(Page::Wifi);
+    r.tap_set(Msg::Wifi(wifi::Msg::Tap("Library Guest".into())));
+    assert_eq!(r.app.settings.wifi.connected(), Some("Library Guest"));
+    r.tap_set(Msg::Wifi(wifi::Msg::Toggle));
+    assert!(!r.st.borrow().wifi.enabled);
+    assert_eq!(r.app.settings.wifi.summary(), "Off");
+}
+
+fn sample_image(dir: &PathBuf, name: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let img = image::RgbImage::from_fn(300, 500, |x, y| {
+        image::Rgb([(x * 255 / 299) as u8, (y * 255 / 499) as u8, 90])
+    });
+    img.save(dir.join(name)).unwrap();
+}
+
+#[test]
+fn saving_a_boot_logo_writes_a_valid_grey_png_and_raw() {
+    let mut r = Rig::new();
+    let paths = r.paths();
+    sample_image(&paths.logos, "pic.png");
+    r.open(Page::Images(Kind::Logo));
+    assert_eq!(r.app.settings.img.entries.len(), 1);
+    r.tap_set(Msg::Img(images::Msg::Pick(0)));
+    assert_eq!(r.app.screen, Screen::Setting(Page::Preview(Kind::Logo)));
+    r.tap_set(Msg::Img(images::Msg::SetFit(1)));
+    r.tap_set(Msg::Img(images::Msg::Save));
+    assert_eq!(r.app.screen, Screen::Setting(Page::Images(Kind::Logo)));
+
+    let png = std::fs::read(paths.boot_assets.join("logo.png")).unwrap();
+    // IHDR: 8-bit, greyscale, non-interlaced.
+    assert_eq!((png[24], png[25], png[28]), (8, 0, 0));
+    let img = image::load_from_memory(&png).unwrap();
+    assert_eq!((img.width(), img.height()), (825, 1200));
+    let grey = img.to_luma8();
+    assert!(grey.as_raw().iter().all(|v| v % 17 == 0));
+    assert!(
+        grey.as_raw().iter().any(|&v| v != grey.as_raw()[0]),
+        "not a flat picture"
+    );
+    let raw = std::fs::read(paths.boot_assets.join("logo.gray")).unwrap();
+    assert_eq!(raw.len(), 990_000);
+    assert_eq!(&raw, grey.as_raw());
+    let names: Vec<_> = std::fs::read_dir(&paths.boot_assets)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "no temp files left: {names:?}");
+
+    // Default deletes both again.
+    r.tap_set(Msg::Img(images::Msg::Default));
+    assert!(
+        !paths.boot_assets.join("logo.png").exists()
+            && !paths.boot_assets.join("logo.gray").exists()
+    );
+}
+
+#[test]
+fn fit_leaves_white_bars_and_fill_does_not() {
+    let g = rosie_ui::canvas::GreyImage {
+        width: 300,
+        height: 300,
+        pixels: vec![0; 90_000],
+    };
+    let fit = images::render(&g, images::Fit::Fit);
+    assert_eq!(fit[0], 255);
+    assert_eq!(fit[600 * 825 + 400], 0);
+    let fill = images::render(&g, images::Fit::Fill);
+    assert_eq!(fill[0], 0);
+    assert!(fill.iter().all(|&v| v == 0));
+}
+
+#[test]
+fn power_key_shows_the_sleep_image_then_suspends() {
+    let mut r = Rig::new();
+    let paths = r.paths();
+    let pix: Vec<u8> = (0..825 * 1200)
+        .map(|i| ((i % 825) / 52 * 17) as u8)
+        .collect();
+    images::save(&paths, Kind::Sleep, &pix).unwrap();
+    let before = r.st.borrow().refreshes.len();
+    r.key(Key::Power);
+    assert_eq!(r.power_log(), vec!["suspend".to_string()]);
+    let s = r.st.borrow();
+    let full = Rect::new(0, 0, 825, 1200);
+    assert!(s.refreshes[before..]
+        .iter()
+        .any(|f| f.waveform == Waveform::Gc16 && f.full && f.rect == full));
+    drop(s);
+    // The screen is back afterwards.
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+    assert_ne!(r.st.borrow().screen, pix);
+}
+
+#[test]
+fn power_key_without_an_image_still_sleeps() {
+    let mut r = Rig::new();
+    r.key(Key::Power);
+    assert_eq!(r.power_log(), vec!["suspend".to_string()]);
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+}
+
+#[test]
+fn reboot_to_fel_needs_the_confirm_sheet() {
+    let mut r = Rig::new();
+    r.open(Page::Developer);
+    r.tap_set(Msg::Dev(dev::Msg::Ask(BootTarget::Fel)));
+    assert!(r.power_log().is_empty());
+    assert!(r.app.sort_open);
+    // Cancel closes the sheet and does nothing.
+    r.tap_msg(&AppMsg::Dismiss);
+    assert!(!r.app.sort_open && r.power_log().is_empty());
+    r.tap_set(Msg::Dev(dev::Msg::Ask(BootTarget::Fel)));
+    r.tap_set(Msg::Dev(dev::Msg::Reboot));
+    assert_eq!(r.power_log(), vec!["reboot_to Fel".to_string()]);
+    r.tap_set(Msg::Dev(dev::Msg::Ask(BootTarget::Recovery)));
+    r.tap_set(Msg::Dev(dev::Msg::Reboot));
+    assert_eq!(
+        r.power_log(),
+        vec![
+            "reboot_to Fel".to_string(),
+            "reboot_to Recovery".to_string()
+        ]
+    );
+}
+
+#[test]
+fn ssh_switch_and_screen_test() {
+    let mut r = Rig::new();
+    r.open(Page::Developer);
+    r.tap_set(Msg::Dev(dev::Msg::ToggleSsh));
+    assert!(r.p.system.ssh_enabled());
+    assert_eq!(r.app.settings.dev.ip.as_deref(), Some("192.168.1.42"));
+    r.key(Key::Back);
+    r.open(Page::Developer);
+    r.open(Page::ScreenTest);
+    for want in 1..=dev::TEST_PAGES {
+        let before = r.st.borrow().refreshes.len();
+        r.tap(400, 600);
+        assert_eq!(r.app.page, want % dev::TEST_PAGES);
+        assert!(r.st.borrow().refreshes[before..]
+            .iter()
+            .any(|f| f.waveform == Waveform::Gc16 && f.full));
+    }
+}
+
+#[test]
+fn logs_and_device_info_show_the_system_facts() {
+    let mut r = Rig::new();
+    r.open(Page::Developer);
+    r.open(Page::Logs);
+    assert!(!r.app.settings.dev.logs.is_empty());
+    assert!(r.app.pages >= 1);
+    r.key(Key::Back);
+    r.key(Key::Back);
+    r.open(Page::DeviceInfo);
+    assert_eq!(r.app.settings.dev.info.soc, "Allwinner B288");
+    assert!(r.app.pages >= 2);
+    let _ = r.dir.path();
+}

@@ -109,62 +109,132 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Book metadata from the file itself. Every field is optional or empty when absent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meta {
+    pub title: Option<String>,
+    pub authors: Vec<String>,
+    /// BCP 47 / ISO 639 code as stored in the file (MOBI, FB2-less formats may lack it).
+    pub language: Option<String>,
+    pub publisher: Option<String>,
+    pub description: Option<String>,
+}
+
+/// File extensions (lowercase, no dot) `Document::open` accepts. Content sniffing
+/// covers misnamed files as well.
+pub fn supported_extensions() -> &'static [&'static str] {
+    &[
+        "epub", "pdf", "cbz", "cbr", "mobi", "azw", "azw3", "prc", "fb2", "fbz", "txt", "html", "htm", "xhtml", "docx", "odt", "rtf", "djvu", "djv",
+    ]
+}
+
+/// The engine behind a `Document`. A second backend (DjVu, from the `rosie-djvu` crate)
+/// slots in here: add a variant, then one arm per method in `impl Document` below.
+/// Everything the UI sees stays in `Document`.
+enum Backend {
+    Mupdf(imp::Inner),
+    Djvu(djvu::Inner),
+}
+
 /// An open book. Not `Send`: keep it on the thread that opened it.
 pub struct Document {
-    inner: imp::Inner,
+    inner: Backend,
+}
+
+macro_rules! backend {
+    ($self:expr, $b:ident => $e:expr) => {
+        match &$self.inner {
+            Backend::Mupdf($b) => $e,
+            Backend::Djvu($b) => $e,
+        }
+    };
 }
 
 impl Document {
-    /// Opens EPUB, PDF, CBZ, FB2, MOBI (by content and extension) and lays it out
-    /// with `reflow`.
+    /// Opens EPUB, PDF, CBZ, CBR, MOBI/AZW/AZW3, FB2/FBZ, TXT, HTML/XHTML, DOCX and RTF
+    /// and lays it out with `reflow`. The handler is chosen by extension, then by
+    /// sniffing the content.
     pub fn open(path: &Path, reflow: &Reflow) -> Result<Document> {
-        Ok(Document { inner: imp::Inner::open(path, reflow)? })
+        if djvu::is_djvu(path) {
+            return Ok(Document { inner: Backend::Djvu(djvu::Inner::open(path)?) });
+        }
+        Ok(Document { inner: Backend::Mupdf(imp::Inner::open(path, reflow)?) })
     }
 
-    /// True for EPUB, FB2, MOBI.
+    /// True for everything except PDF and comics (EPUB, FB2, MOBI, TXT, HTML, DOCX, RTF).
     pub fn is_reflowable(&self) -> bool {
-        self.inner.is_reflowable()
+        backend!(self, b => b.is_reflowable())
     }
 
     /// Lays the book out again with new settings. Pages change; Locations don't.
     pub fn relayout(&mut self, reflow: &Reflow) -> Result<()> {
-        self.inner.relayout(reflow)
+        match &mut self.inner {
+            Backend::Mupdf(b) => b.relayout(reflow),
+            Backend::Djvu(_) => Ok(()),
+        }
     }
 
     pub fn page_count(&self) -> usize {
-        self.inner.page_count()
+        backend!(self, b => b.page_count())
     }
 
     /// Renders a page fit inside `width` x `height` (aspect kept, centered on white).
     /// Reflowable pages are laid out at exactly that size, so pass the Reflow size.
     pub fn render(&self, page: usize, width: u32, height: u32) -> Result<GreyImage> {
-        self.inner.render(page, width, height)
+        backend!(self, b => b.render(page, width, height))
+    }
+
+    /// The cover: the first page rendered to fit inside `width` x `height`. If that page
+    /// is blank (FB2 starts with an empty page), the first of the next two with ink.
+    pub fn cover(&self, width: u32, height: u32) -> Result<GreyImage> {
+        let first = self.render(0, width, height)?;
+        if first.pixels.iter().any(|&p| p < 250) {
+            return Ok(first);
+        }
+        for page in 1..self.page_count().min(3) {
+            let img = self.render(page, width, height)?;
+            if img.pixels.iter().any(|&p| p < 250) {
+                return Ok(img);
+            }
+        }
+        Ok(first)
     }
 
     pub fn toc(&self) -> Result<Vec<TocEntry>> {
-        self.inner.toc()
+        backend!(self, b => b.toc())
     }
 
     /// The location of the start of `page`.
     pub fn location(&self, page: usize) -> Result<Location> {
-        self.inner.location(page)
+        backend!(self, b => b.location(page))
     }
 
     /// The page that contains `location` in the current layout.
     pub fn page_of(&self, location: &Location) -> Result<usize> {
-        self.inner.page_of(location)
+        backend!(self, b => b.page_of(location))
     }
 
     /// Case-insensitive text search from `from_page` onwards, up to `max_hits` pages.
     /// Rects are in pixels for a render at `width` x `height`.
     pub fn search(&self, query: &str, from_page: usize, max_hits: usize, width: u32, height: u32) -> Result<Vec<SearchHit>> {
-        self.inner.search(query, from_page, max_hits, width, height)
+        backend!(self, b => b.search(query, from_page, max_hits, width, height))
     }
 
     /// Title and authors from the document's own metadata, if any.
     pub fn metadata(&self) -> (Option<String>, Option<String>) {
-        self.inner.metadata()
+        backend!(self, b => b.metadata())
+    }
+
+    /// All the metadata the file carries.
+    pub fn meta(&self) -> Meta {
+        backend!(self, b => b.meta())
     }
 }
 
+mod djvu;
 mod imp;
+mod kf8;
+mod odt;
+mod zipw;
+mod mobi;
+mod rtf;

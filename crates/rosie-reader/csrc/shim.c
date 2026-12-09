@@ -31,22 +31,60 @@ static void set_err(rr_doc *d, const char *msg)
 
 const char *rr_error(const rr_doc *d) { return d->err; }
 
-rr_doc *rr_open(const char *path, char *err, size_t errlen)
+/* kind 0: path (magic, if given, overrides the handler choice), 1: memory,
+ * 2: first entry of the zip at path whose name ends with `suffix`. */
+static rr_doc *open_any(int kind, const char *path, const void *data, size_t len, const char *magic,
+                        const char *suffix, char *err, size_t errlen)
 {
+	fz_stream *stm = NULL;
+	fz_buffer *buf = NULL;
+	fz_archive *zip = NULL;
 	rr_doc *d = calloc(1, sizeof *d);
 	if (!d) { snprintf(err, errlen, "out of memory"); return NULL; }
 	d->ctx = fz_new_context(NULL, &g_lockctx, 16 << 20);
 	if (!d->ctx) { snprintf(err, errlen, "cannot create MuPDF context"); free(d); return NULL; }
 	fz_set_warning_callback(d->ctx, quiet, NULL);
 	fz_set_error_callback(d->ctx, quiet, NULL);
-	fz_var(d);
+	fz_var(d); fz_var(stm); fz_var(buf); fz_var(zip);
 	fz_try(d->ctx)
 	{
 		fz_register_document_handlers(d->ctx);
-		d->doc = fz_open_document(d->ctx, path);
+		if (kind == 1) {
+			buf = fz_new_buffer_from_copied_data(d->ctx, data, len);
+			stm = fz_open_buffer(d->ctx, buf);
+			d->doc = fz_open_document_with_stream(d->ctx, magic, stm);
+		} else if (kind == 2) {
+			int i, n, found = 0;
+			size_t sl = strlen(suffix);
+			zip = fz_open_archive(d->ctx, path);
+			n = fz_count_archive_entries(d->ctx, zip);
+			for (i = 0; i < n && !found; i++) {
+				const char *name = fz_list_archive_entry(d->ctx, zip, i);
+				size_t nl = name ? strlen(name) : 0;
+				if (nl >= sl && fz_strcasecmp(name + nl - sl, suffix) == 0) {
+					buf = fz_read_archive_entry(d->ctx, zip, name);
+					found = 1;
+				}
+			}
+			if (!found)
+				fz_throw(d->ctx, FZ_ERROR_FORMAT, "no %s entry in archive", suffix);
+			stm = fz_open_buffer(d->ctx, buf);
+			d->doc = fz_open_document_with_stream(d->ctx, magic, stm);
+		} else if (magic) {
+			stm = fz_open_file(d->ctx, path);
+			d->doc = fz_open_document_with_stream(d->ctx, magic, stm);
+		} else {
+			d->doc = fz_open_document(d->ctx, path);
+		}
 		d->reflowable = fz_is_document_reflowable(d->ctx, d->doc);
 		if (!d->reflowable)
 			d->pages = fz_count_pages(d->ctx, d->doc);
+	}
+	fz_always(d->ctx)
+	{
+		fz_drop_stream(d->ctx, stm);
+		fz_drop_buffer(d->ctx, buf);
+		fz_drop_archive(d->ctx, zip);
 	}
 	fz_catch(d->ctx)
 	{
@@ -57,6 +95,33 @@ rr_doc *rr_open(const char *path, char *err, size_t errlen)
 	}
 	return d;
 }
+
+rr_doc *rr_open(const char *path, const char *magic, char *err, size_t errlen)
+{
+	return open_any(0, path, NULL, 0, magic, NULL, err, errlen);
+}
+
+rr_doc *rr_open_mem(const unsigned char *data, size_t len, const char *magic, char *err, size_t errlen)
+{
+	return open_any(1, NULL, data, len, magic, NULL, err, errlen);
+}
+
+rr_doc *rr_open_zip_entry(const char *path, const char *suffix, const char *magic, char *err, size_t errlen)
+{
+	return open_any(2, path, NULL, 0, magic, suffix, err, errlen);
+}
+
+/* Only the archive formats comics use (RAR4, RAR5); see build.rs. Replaces
+ * archive_read_support_format_all in MuPDF's libarchive glue. */
+#ifdef ROSIE_LIBARCHIVE
+#include <archive.h>
+int rosie_la_formats(struct archive *a)
+{
+	archive_read_support_format_rar(a);
+	archive_read_support_format_rar5(a);
+	return ARCHIVE_OK;
+}
+#endif
 
 void rr_close(rr_doc *d)
 {
@@ -288,3 +353,44 @@ int rr_metadata(rr_doc *d, const char *key, char *buf, size_t size)
 	if (n < 0) { buf[0] = 0; return 0; }
 	return (int)strlen(buf);
 }
+
+/* Reads one entry of the zip at path into malloc'd memory (free with rr_free).
+ * Returns 0, or -1 if the archive or entry is missing. */
+int rr_zip_read(const char *path, const char *name, unsigned char **out, size_t *len)
+{
+	fz_context *ctx = fz_new_context(NULL, &g_lockctx, 8 << 20);
+	fz_archive *zip = NULL;
+	fz_buffer *buf = NULL;
+	int rc = -1;
+	if (!ctx) return -1;
+	fz_set_warning_callback(ctx, quiet, NULL);
+	fz_set_error_callback(ctx, quiet, NULL);
+	fz_var(zip); fz_var(buf); fz_var(rc);
+	fz_try(ctx)
+	{
+		unsigned char *data;
+		size_t n;
+		zip = fz_open_archive(ctx, path);
+		if (!fz_has_archive_entry(ctx, zip, name))
+			fz_throw(ctx, FZ_ERROR_FORMAT, "no entry");
+		buf = fz_read_archive_entry(ctx, zip, name);
+		n = fz_buffer_storage(ctx, buf, &data);
+		*out = malloc(n ? n : 1);
+		if (!*out)
+			fz_throw(ctx, FZ_ERROR_SYSTEM, "out of memory");
+		memcpy(*out, data, n);
+		*len = n;
+		rc = 0;
+	}
+	fz_always(ctx)
+	{
+		fz_drop_buffer(ctx, buf);
+		fz_drop_archive(ctx, zip);
+	}
+	fz_catch(ctx)
+		rc = -1;
+	fz_drop_context(ctx);
+	return rc;
+}
+
+void rr_free(void *p) { free(p); }

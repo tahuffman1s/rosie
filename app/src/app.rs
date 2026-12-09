@@ -1,7 +1,8 @@
 //! The app: state, `view` (state to widget tree), `update` (message to state change),
 //! and the input loop. Elm-like; screens live in `screens/`.
-use crate::mock::{self, Book, Filter, Library, Sort, Status};
 use crate::screens;
+use crate::screens::{reader, search};
+use rosie_library::{Book, BookId, Config, Group, Library, Sort, Status, ThumbSizes};
 use rosie_platform::{BatteryState, Event, Key, Platform};
 use rosie_ui::canvas::{Canvas, GreyImage};
 use rosie_ui::gesture::{Dir, Gesture, Recognizer};
@@ -9,8 +10,10 @@ use rosie_ui::refresh::{Change, Planner};
 use rosie_ui::text::Text;
 use rosie_ui::widget::{self, El};
 use rosie_ui::Rect;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -28,15 +31,39 @@ impl Tab {
     }
 }
 
+/// Which books the Library shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    /// Status New.
+    Unread,
+    Reading,
+    Finished,
+}
+
+impl Filter {
+    pub fn keeps(self, st: Status) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Unread => st == Status::New,
+            Filter::Reading => st == Status::Reading,
+            Filter::Finished => st == Status::Finished,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Screen {
     Root(Tab),
-    Details(u32),
+    Details(BookId),
     Author(String),
     SeriesBooks(String),
-    Wifi,
-    About,
-    Reader(u32),
+    Reader(BookId),
+    /// The table of contents of the open book.
+    Contents(BookId),
+    Search,
+    /// A settings page below the Settings tab (`crate::settings`).
+    Setting(crate::settings::Page),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +80,6 @@ impl View {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
-    /// A control that does nothing yet (still shows pressed feedback).
-    Noop,
     /// Swallows taps on a sheet; no feedback.
     Swallow,
     /// Closes the sheet; no feedback.
@@ -63,8 +88,8 @@ pub enum Msg {
     Back,
     PagePrev,
     PageNext,
-    Open(u32),
-    Read(u32),
+    Open(BookId),
+    Read(BookId),
     OpenAuthor(String),
     OpenSeries(String),
     SeeAll,
@@ -72,29 +97,56 @@ pub enum Msg {
     SetFilter(Filter),
     OpenSort,
     SetSort(Sort),
-    ToggleFinished(u32),
+    ToggleFinished(BookId),
     ToggleLight,
     Brightness(u8),
     Warmth(u8),
-    OpenWifi,
-    OpenAbout,
-    ToggleWifi,
-    Connect(usize),
     CycleFull,
+    OpenSearch,
+    /// A key of the on-screen keyboard (Search).
+    Key(rosie_ui::widget::KeyPress),
+    ShowKeyboard,
+    /// A tap in the reader's page zones: no pressed feedback.
+    ReaderTurn(i32),
+    ReaderMenu,
+    /// Text size steps (+1 / -1) in the reader.
+    TextSize(i32),
+    OpenToc,
+    /// Jump to a page of the open book (from Contents).
+    Goto(usize),
+    /// Handled by `crate::settings::update`.
+    Set(crate::settings::Msg),
 }
 
-pub struct Network {
-    pub name: &'static str,
-    pub secured: bool,
-    pub saved: bool,
+impl Msg {
+    /// Taps that show no pressed feedback.
+    pub fn silent(&self) -> bool {
+        matches!(self, Msg::Dismiss | Msg::Swallow | Msg::ReaderTurn(_) | Msg::ReaderMenu)
+    }
+}
+
+/// Query results, kept until the library changes.
+#[derive(Default)]
+struct Cache {
+    all: HashMap<Sort, Rc<Vec<Book>>>,
+    authors: Option<Rc<Vec<Group>>>,
+    series: Option<Rc<Vec<Group>>>,
 }
 
 pub const FULL_CYCLE: [u32; 4] = [4, 8, 16, 0];
 
 pub struct App {
     pub lib: Library,
+    /// Rosie's data folder (font file for the reader, ...).
+    pub data_dir: PathBuf,
+    cache: RefCell<Cache>,
     pub text: Text,
-    covers: HashMap<(u32, u32, u32), Rc<GreyImage>>,
+    covers: HashMap<(i64, u32, u32), Rc<GreyImage>>,
+    thumbs: HashMap<(i64, bool), Option<Rc<GreyImage>>>,
+    pub reader: Option<reader::Reader>,
+    /// Body text size of the reader, in points.
+    pub font_pt: f32,
+    pub search: search::State,
     canvas: Canvas,
     /// What the panel shows now (including a pressed control).
     shown: Vec<u8>,
@@ -112,18 +164,20 @@ pub struct App {
     pub filter: Filter,
     pub sort: Sort,
     pub sort_open: bool,
-    pub status: HashMap<u32, Status>,
 
     pub light_on: bool,
     pub brightness: u8,
     pub warmth: u8,
     light_dirty: bool,
     pub wifi_on: bool,
-    pub networks: Vec<Network>,
-    pub connected: Option<usize>,
     pub full_cycle: usize,
+    pub settings: crate::settings::State,
 
-    fixed_time: Option<&'static str>,
+    /// Status bar clock, from `Platform::clock` (set on every redraw).
+    time: String,
+    /// Unix time at the last redraw.
+    pub now: i64,
+    sim: bool,
     battery_fixed: Option<BatteryState>,
     battery: Option<BatteryState>,
     last_ms: u64,
@@ -136,10 +190,18 @@ impl App {
     pub fn new(p: &Platform, sim: bool) -> App {
         let (w, h) = p.display.size();
         let (b, wm) = p.light.as_ref().map(|l| l.get()).unwrap_or((60, 40));
+        let paths = p.system.paths();
+        let lib = open_library(&paths);
         App {
-            lib: Library::mock(),
+            lib,
+            data_dir: paths.data.clone(),
+            cache: RefCell::new(Cache::default()),
             text: Text::new(),
             covers: HashMap::new(),
+            thumbs: HashMap::new(),
+            reader: None,
+            font_pt: 11.0,
+            search: search::State::default(),
             canvas: Canvas::new(w, h),
             shown: vec![255; (w * h) as usize],
             planner: Planner::new(w, h),
@@ -154,21 +216,16 @@ impl App {
             filter: Filter::All,
             sort: Sort::Recent,
             sort_open: false,
-            status: HashMap::new(),
             light_on: b > 0,
             brightness: if b > 0 { b } else { 60 },
             warmth: wm,
             light_dirty: false,
-            wifi_on: true,
-            networks: vec![
-                Network { name: "Hearth", secured: true, saved: true },
-                Network { name: "Library Guest", secured: false, saved: false },
-                Network { name: "Meridian 5G", secured: true, saved: false },
-                Network { name: "Corner Cafe", secured: true, saved: true },
-            ],
-            connected: Some(0),
+            wifi_on: false,
             full_cycle: 1,
-            fixed_time: sim.then_some("9:41"),
+            settings: crate::settings::State::new(p),
+            time: clock_text(p),
+            now: p.clock.unix(),
+            sim,
             battery_fixed: sim.then_some(BatteryState { percent: 76, charging: false }),
             battery: p.battery.as_ref().and_then(|b| b.state()),
             last_ms: 0,
@@ -179,30 +236,81 @@ impl App {
 
     // ---------------------------------------------------------------- queries
 
-    /// Status and progress of a book, with the user's overrides applied.
-    pub fn effective(&self, b: &Book) -> (Status, f32) {
-        match self.status.get(&b.id) {
-            Some(Status::Finished) => (Status::Finished, 1.0),
-            Some(Status::New) => (Status::New, 0.0),
-            Some(Status::Reading) | None => (b.status, b.progress),
-        }
+    /// Forget cached query results (after a change to the library).
+    pub fn changed(&mut self) {
+        *self.cache.borrow_mut() = Cache::default();
     }
 
+    pub fn book(&self, id: BookId) -> Option<Book> {
+        self.lib.book(id).ok()
+    }
+
+    pub fn all(&self, sort: Sort) -> Rc<Vec<Book>> {
+        if let Some(v) = self.cache.borrow().all.get(&sort) {
+            return v.clone();
+        }
+        let v = Rc::new(self.lib.all(sort).unwrap_or_default());
+        self.cache.borrow_mut().all.insert(sort, v.clone());
+        v
+    }
+
+    pub fn authors(&self) -> Rc<Vec<Group>> {
+        if let Some(v) = &self.cache.borrow().authors {
+            return v.clone();
+        }
+        let v = Rc::new(self.lib.authors().unwrap_or_default());
+        self.cache.borrow_mut().authors = Some(v.clone());
+        v
+    }
+
+    pub fn series(&self) -> Rc<Vec<Group>> {
+        if let Some(v) = &self.cache.borrow().series {
+            return v.clone();
+        }
+        let v = Rc::new(self.lib.series().unwrap_or_default());
+        self.cache.borrow_mut().series = Some(v.clone());
+        v
+    }
+
+    /// The book being read most recently.
+    pub fn current(&self) -> Option<Book> {
+        self.lib.continue_reading(1).ok().and_then(|v| v.into_iter().next())
+    }
+
+    pub fn recently_added(&self, n: usize) -> Vec<Book> {
+        self.lib.recently_added(n).unwrap_or_default()
+    }
+
+    /// A cover scaled for `w` x `h`: the library's grey thumbnail (the grid one, or the
+    /// hero one for big covers), else a placeholder with the title.
     pub fn cover(&mut self, b: &Book, w: u32, h: u32) -> Rc<GreyImage> {
-        if let Some(c) = self.covers.get(&(b.id, w, h)) {
+        let key = (b.id.0, w, h);
+        if let Some(c) = self.covers.get(&key) {
             return c.clone();
         }
-        let img = Rc::new(mock::cover(b, &mut self.text, w, h));
-        self.covers.insert((b.id, w, h), img.clone());
+        let img = self.thumb(b, w > 220).unwrap_or_else(|| Rc::new(crate::widgets::placeholder(&mut self.text, &b.title, w, h)));
+        self.covers.insert(key, img.clone());
         img
     }
 
+    fn thumb(&mut self, b: &Book, hero: bool) -> Option<Rc<GreyImage>> {
+        self.thumbs
+            .entry((b.id.0, hero))
+            .or_insert_with(|| {
+                let path = if hero { b.cover_hero.as_ref().or(b.cover_thumb.as_ref()) } else { b.cover_thumb.as_ref() }?;
+                let g = image::open(path).ok()?.to_luma8();
+                Some(Rc::new(GreyImage { width: g.width(), height: g.height(), pixels: g.into_raw() }))
+            })
+            .clone()
+    }
+
+    /// Screen size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.canvas.width, self.canvas.height)
+    }
+
     pub fn time(&self) -> String {
-        if let Some(t) = self.fixed_time {
-            return t.to_string();
-        }
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        format!("{}:{:02}", secs / 3600 % 24, secs / 60 % 60)
+        self.time.clone()
     }
 
     pub fn battery(&self) -> Option<BatteryState> {
@@ -229,9 +337,10 @@ impl App {
             Screen::Details(id) => screens::details::view(self, id),
             Screen::Author(name) => screens::library::author_view(self, &name),
             Screen::SeriesBooks(name) => screens::library::series_view(self, &name),
-            Screen::Wifi => screens::settings::wifi_view(self),
-            Screen::About => screens::settings::about_view(self),
-            Screen::Reader(id) => screens::details::reader_view(self, id),
+            Screen::Reader(_) => reader::view(self),
+            Screen::Contents(_) => reader::contents_view(self),
+            Screen::Search => search::view(self),
+            Screen::Setting(pg) => crate::settings::view(self, pg),
         };
         if self.sort_open && self.screen == Screen::Root(Tab::Library) {
             root = screens::library::with_sort_sheet(self, root);
@@ -241,11 +350,39 @@ impl App {
 
     // ---------------------------------------------------------------- update
 
-    fn push(&mut self, s: Screen) {
+    pub(crate) fn push(&mut self, s: Screen) {
         let prev = std::mem::replace(&mut self.screen, s);
         self.stack.push((prev, self.page));
         self.page = 0;
         self.sort_open = false;
+    }
+
+    /// Leave a book that is open (save the place) before going elsewhere.
+    fn close_book(&mut self) -> bool {
+        let open = matches!(self.screen, Screen::Reader(_) | Screen::Contents(_)) || self.stack.iter().any(|(s, _)| matches!(s, Screen::Reader(_)));
+        if open {
+            reader::close(self);
+        }
+        open
+    }
+
+    /// Show `s` as the only screen (no way back): the sim's pictures, tests.
+    pub fn show(&mut self, s: Screen) {
+        self.close_book();
+        self.stack.clear();
+        self.page = 0;
+        self.sort_open = false;
+        match s {
+            Screen::Reader(id) => {
+                self.screen = Screen::Reader(id);
+                reader::open(self, id);
+            }
+            Screen::Search => {
+                self.screen = Screen::Search;
+                search::open(self);
+            }
+            s => self.screen = s,
+        }
     }
 
     fn root(&mut self, t: Tab) {
@@ -257,7 +394,7 @@ impl App {
 
     pub fn update(&mut self, msg: Msg) -> Change {
         match msg {
-            Msg::Noop | Msg::Swallow => Change::Content,
+            Msg::Swallow => Change::Content,
             Msg::Dismiss => {
                 self.sort_open = false;
                 Change::Content
@@ -267,8 +404,9 @@ impl App {
                     self.sort_open = false;
                     return Change::Content;
                 }
+                let was_open = self.close_book();
                 self.root(t);
-                Change::Screen
+                if was_open { Change::LeaveBook } else { Change::Screen }
             }
             Msg::Back => {
                 if self.sort_open {
@@ -276,6 +414,9 @@ impl App {
                     return Change::Content;
                 }
                 let leaving_book = matches!(self.screen, Screen::Reader(_));
+                if leaving_book {
+                    reader::close(self);
+                }
                 match self.stack.pop() {
                     Some((s, page)) => {
                         self.screen = s;
@@ -293,7 +434,36 @@ impl App {
             }
             Msg::Read(id) => {
                 self.push(Screen::Reader(id));
+                reader::open(self, id);
                 Change::Screen
+            }
+            Msg::OpenSearch => {
+                self.push(Screen::Search);
+                search::open(self);
+                Change::Screen
+            }
+            Msg::Key(k) => search::key(self, k),
+            Msg::ShowKeyboard => {
+                self.search.kb_open = true;
+                self.page = 0;
+                Change::Content
+            }
+            Msg::ReaderTurn(d) => self.turn(d),
+            Msg::ReaderMenu => reader::toggle_menu(self),
+            Msg::TextSize(d) => reader::text_size(self, d),
+            Msg::OpenToc => {
+                let Screen::Reader(id) = self.screen else { return Change::Content };
+                self.push(Screen::Contents(id));
+                Change::Screen
+            }
+            Msg::Goto(p) => {
+                if matches!(self.screen, Screen::Contents(_)) {
+                    if let Some((s, page)) = self.stack.pop() {
+                        self.screen = s;
+                        self.page = page;
+                    }
+                }
+                reader::goto(self, p)
             }
             Msg::OpenAuthor(a) => {
                 self.push(Screen::Author(a));
@@ -331,9 +501,12 @@ impl App {
                 Change::Content
             }
             Msg::ToggleFinished(id) => {
-                if let Some(b) = self.lib.get(id) {
-                    let now = if self.effective(b).0 == Status::Finished { Status::New } else { Status::Finished };
-                    self.status.insert(id, now);
+                if let Some(b) = self.book(id) {
+                    let now = if b.status == Status::Finished { Status::New } else { Status::Finished };
+                    if let Err(e) = self.lib.set_status(id, now) {
+                        eprintln!("rosie: {e}");
+                    }
+                    self.changed();
                 }
                 Change::Content
             }
@@ -352,25 +525,7 @@ impl App {
                 self.light_dirty = true;
                 Change::Content
             }
-            Msg::OpenWifi => {
-                self.push(Screen::Wifi);
-                Change::Screen
-            }
-            Msg::OpenAbout => {
-                self.push(Screen::About);
-                Change::Screen
-            }
-            Msg::ToggleWifi => {
-                self.wifi_on = !self.wifi_on;
-                Change::Content
-            }
-            Msg::Connect(i) => {
-                if let Some(n) = self.networks.get_mut(i) {
-                    n.saved = true;
-                    self.connected = Some(i);
-                }
-                Change::Content
-            }
+            Msg::Set(_) => Change::Content,
             Msg::CycleFull => {
                 self.full_cycle = (self.full_cycle + 1) % FULL_CYCLE.len();
                 self.planner.set_full_every_pages(self.full_every());
@@ -380,6 +535,9 @@ impl App {
     }
 
     fn turn(&mut self, d: i32) -> Change {
+        if matches!(self.screen, Screen::Reader(_)) {
+            return reader::turn(self, d);
+        }
         if self.sort_open {
             return Change::Content;
         }
@@ -395,6 +553,8 @@ impl App {
         if let Some(b) = p.battery.as_ref().and_then(|b| b.state()) {
             self.battery = Some(b);
         }
+        self.time = clock_text(p);
+        self.now = p.clock.unix();
         let mut tree = self.view();
         let (w, h) = (self.canvas.width, self.canvas.height);
         let mut c = Canvas::new(w, h);
@@ -438,10 +598,18 @@ impl App {
     }
 
     fn dispatch(&mut self, p: &mut Platform, msg: Msg) -> io::Result<()> {
-        if matches!(msg, Msg::Noop | Msg::Swallow) {
+        if matches!(msg, Msg::Swallow) {
             return self.unpress(p);
         }
+        if let Msg::Set(m) = msg {
+            let change = crate::settings::update(self, p, m)?;
+            return self.redraw(p, change);
+        }
+        if msg == Msg::Tab(Tab::Settings) {
+            crate::settings::refresh(self, p);
+        }
         let change = self.update(msg);
+        let in_reader = matches!(self.screen, Screen::Reader(_));
         if self.light_dirty {
             self.light_dirty = false;
             let b = if self.light_on { self.brightness } else { 0 };
@@ -449,7 +617,12 @@ impl App {
                 l.set(b, self.warmth)?;
             }
         }
-        self.redraw(p, change)
+        self.redraw(p, change)?;
+        if in_reader {
+            // While the panel updates, get the next page ready.
+            reader::prefetch(self);
+        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- input
@@ -459,7 +632,7 @@ impl App {
             Gesture::Down { x, y } => {
                 let hit = self.tree.as_ref().and_then(|t| t.tap(x, y));
                 if let Some((m, r)) = hit {
-                    if !matches!(m, Msg::Dismiss | Msg::Swallow) {
+                    if !m.silent() {
                         self.press(p, r)?;
                     }
                 }
@@ -489,6 +662,7 @@ impl App {
             Key::Back => Msg::Back,
             Key::Home => Msg::Tab(Tab::Home),
             Key::Menu => Msg::Tab(Tab::Settings),
+            Key::Power => return crate::settings::power_key(self, p),
             _ => return Ok(()),
         };
         self.dispatch(p, m)
@@ -512,7 +686,7 @@ impl App {
                 return Ok(false);
             };
             // The sim's poll returns at once: advance its clock by the wait instead.
-            if self.fixed_time.is_some() {
+            if self.sim {
                 self.skew_ms += d.as_millis() as u64;
             }
             let gestures = self.rec.tick(self.now_ms());
@@ -547,9 +721,40 @@ impl App {
 
     /// Draw the first screen and handle input forever.
     pub fn run(&mut self, p: &mut Platform) -> io::Result<()> {
+        crate::settings::refresh(self, p);
         self.redraw(p, Change::Screen)?;
         loop {
             self.step(p, None)?;
         }
     }
+}
+
+/// "9:41" from the platform clock.
+fn clock_text(p: &Platform) -> String {
+    let t = p.clock.local();
+    format!("{}:{:02}", t.hour, t.minute)
+}
+
+/// Opens the library under the platform's paths and scans it; if the data folder cannot
+/// be used, falls back to a temporary one (books still show, state is lost at reboot).
+fn open_library(paths: &rosie_platform::Paths) -> Library {
+    let try_open = |data: &Path| -> Option<Library> {
+        std::fs::create_dir_all(data).ok()?;
+        let cfg = Config {
+            books_dir: paths.books.clone(),
+            db_path: data.join("library.db"),
+            thumbs_dir: data.join("thumbs"),
+            thumbs: ThumbSizes { grid: (216, 324), hero: (360, 540) },
+            exclude: vec![paths.data.clone(), paths.logos.clone(), paths.boot_assets.clone()],
+        };
+        let mut lib = Library::open(cfg).map_err(|e| eprintln!("rosie: library: {e}")).ok()?;
+        match lib.scan() {
+            Ok(r) => eprintln!("rosie: library: {} new, {} changed, {} gone, {} unchanged", r.added, r.updated, r.removed, r.unchanged),
+            Err(e) => eprintln!("rosie: scan: {e}"),
+        }
+        Some(lib)
+    };
+    try_open(&paths.data)
+        .or_else(|| try_open(&std::env::temp_dir().join("rosie-data")))
+        .expect("rosie: no usable data folder")
 }

@@ -1,11 +1,18 @@
-//! All mock data for the UI (books, library queries, generated covers). Replace the types
-//! here with the real library crate's when it exists.
+//! Demo data for the sim and the tests: a library of three dozen small but valid EPUB
+//! files (`write_demo_library`), with procedural covers, and the reading state to go with
+//! them (`apply_demo_state`). The app never sees this module on the device.
 
+use rosie_library::{BookId, Library, Status as LibStatus};
 use rosie_ui::canvas::{Canvas, GreyImage};
 use rosie_ui::text::{Align, Text};
 use rosie_ui::theme::{Family, TextStyle};
 use rosie_ui::Rect;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
+/// Demo reading state of a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     New,
@@ -13,14 +20,13 @@ pub enum Status {
     Finished,
 }
 
+/// One row of the demo list.
 #[derive(Clone, Debug)]
 pub struct Book {
     pub id: u32,
     pub title: String,
     pub author: String,
     pub series: Option<(String, f32)>,
-    pub format: &'static str,
-    pub size_kb: u32,
     pub pages: u32,
     pub progress: f32,
     pub status: Status,
@@ -28,28 +34,6 @@ pub struct Book {
     pub last_read_days_ago: Option<u32>,
     pub description: String,
     pub tags: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sort {
-    /// Last read, then added.
-    Recent,
-    Title,
-    Author,
-    Added,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Filter {
-    All,
-    /// Status New.
-    Unread,
-    Reading,
-    Finished,
-}
-
-pub struct Library {
-    pub books: Vec<Book>,
 }
 
 type Row = (&'static str, &'static str, Option<(&'static str, f32)>, u32, &'static str, &'static str);
@@ -126,145 +110,6 @@ fn mix32(mut x: u32) -> u32 {
     x = (x ^ (x >> 16)).wrapping_mul(0x85EB_CA6B);
     x = (x ^ (x >> 13)).wrapping_mul(0xC2B2_AE35);
     x ^ (x >> 16)
-}
-
-fn surname(author: &str) -> &str {
-    author.rsplit(' ').next().unwrap_or(author)
-}
-
-fn title_key(t: &str) -> String {
-    let l = t.to_lowercase();
-    for a in ["the ", "a ", "an "] {
-        if let Some(r) = l.strip_prefix(a) {
-            return r.to_string();
-        }
-    }
-    l
-}
-
-impl Library {
-    /// About three dozen public-domain classics and well-known series; deterministic.
-    pub fn mock() -> Self {
-        let books = ROWS
-            .iter()
-            .enumerate()
-            .map(|(i, &(title, author, series, pages, desc, tags))| {
-                let id = i as u32 + 1;
-                let (status, progress, last_read) = state(i);
-                let h = mix32(id);
-                Book {
-                    id,
-                    title: title.to_string(),
-                    author: author.to_string(),
-                    series: series.map(|(n, x)| (n.to_string(), x)),
-                    format: "EPUB",
-                    size_kb: 180 + pages * 2 + h % 300,
-                    pages,
-                    progress,
-                    status,
-                    added_days_ago: 2 + (h >> 8) % 300,
-                    last_read_days_ago: last_read,
-                    description: desc.to_string(),
-                    tags: tags.split(',').map(str::to_string).collect(),
-                }
-            })
-            .collect();
-        Library { books }
-    }
-
-    /// The most recently read book that is still being read.
-    pub fn current(&self) -> Option<&Book> {
-        self.books
-            .iter()
-            .filter(|b| b.status == Status::Reading)
-            .min_by_key(|b| b.last_read_days_ago.unwrap_or(u32::MAX))
-    }
-
-    pub fn recently_added(&self, n: usize) -> Vec<&Book> {
-        let mut v: Vec<&Book> = self.books.iter().collect();
-        v.sort_by_key(|b| (b.added_days_ago, b.id));
-        v.truncate(n);
-        v
-    }
-
-    pub fn sorted(&self, sort: Sort, filter: Filter) -> Vec<&Book> {
-        let mut v: Vec<&Book> = self
-            .books
-            .iter()
-            .filter(|b| match filter {
-                Filter::All => true,
-                Filter::Unread => b.status == Status::New,
-                Filter::Reading => b.status == Status::Reading,
-                Filter::Finished => b.status == Status::Finished,
-            })
-            .collect();
-        match sort {
-            Sort::Recent => v.sort_by_key(|b| (b.last_read_days_ago.is_none(), b.last_read_days_ago, b.added_days_ago, b.id)),
-            Sort::Title => v.sort_by_key(|b| title_key(&b.title)),
-            Sort::Author => v.sort_by(|a, b| {
-                (surname(&a.author), &a.author, series_pos(a), title_key(&a.title)).cmp(&(surname(&b.author), &b.author, series_pos(b), title_key(&b.title)))
-            }),
-            Sort::Added => v.sort_by_key(|b| (b.added_days_ago, b.id)),
-        }
-        v
-    }
-
-    /// Authors with their book counts, by surname.
-    pub fn authors(&self) -> Vec<(String, usize)> {
-        let mut v: Vec<(String, usize)> = Vec::new();
-        for b in &self.books {
-            match v.iter_mut().find(|(a, _)| *a == b.author) {
-                Some(e) => e.1 += 1,
-                None => v.push((b.author.clone(), 1)),
-            }
-        }
-        v.sort_by(|a, b| (surname(&a.0), &a.0).cmp(&(surname(&b.0), &b.0)));
-        v
-    }
-
-    /// Series order first, then title.
-    pub fn by_author(&self, author: &str) -> Vec<&Book> {
-        let mut v: Vec<&Book> = self.books.iter().filter(|b| b.author == author).collect();
-        v.sort_by(|a, b| (series_pos(a), title_key(&a.title)).cmp(&(series_pos(b), title_key(&b.title))));
-        v
-    }
-
-    /// (name, author of the first book, book count), by name.
-    pub fn series(&self) -> Vec<(String, String, usize)> {
-        let mut v: Vec<(String, String, usize)> = Vec::new();
-        for b in &self.books {
-            if let Some((n, _)) = &b.series {
-                match v.iter_mut().find(|(s, _, _)| s == n) {
-                    Some(e) => e.2 += 1,
-                    None => v.push((n.clone(), b.author.clone(), 1)),
-                }
-            }
-        }
-        v.sort_by_key(|(n, _, _)| title_key(n));
-        v
-    }
-
-    pub fn in_series(&self, name: &str) -> Vec<&Book> {
-        let mut v: Vec<&Book> = self.books.iter().filter(|b| b.series.as_ref().is_some_and(|(n, _)| n == name)).collect();
-        v.sort_by(|a, b| series_idx(a).total_cmp(&series_idx(b)));
-        v
-    }
-
-    pub fn get(&self, id: u32) -> Option<&Book> {
-        self.books.iter().find(|b| b.id == id)
-    }
-}
-
-fn series_idx(b: &Book) -> f32 {
-    b.series.as_ref().map_or(f32::MAX, |s| s.1)
-}
-
-/// Sort key: series name and index (milli) for series books, before the lone books.
-fn series_pos(b: &Book) -> (bool, String, u32) {
-    match &b.series {
-        Some((n, x)) => (false, n.clone(), (x * 1000.0) as u32),
-        None => (true, String::new(), 0),
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -459,106 +304,349 @@ fn letter(c: &mut Canvas, text: &mut Text, b: &Book, w: f32, h: f32, s: f32, has
     author_line(text, c, b, 55, w * 0.05, rc(w * 0.14, h * 0.87, w * 0.78, h * 0.1), Align::Left, 0.0);
 }
 
+// ---------------------------------------------------------------------------------------
+// The demo library
+
+/// The demo books, deterministic. Ids are 1-based row numbers (they pick the cover design).
+pub fn demo_books() -> Vec<Book> {
+    ROWS.iter()
+        .enumerate()
+        .map(|(i, &(title, author, series, pages, desc, tags))| {
+            let id = i as u32 + 1;
+            let (status, progress, last_read) = state(i);
+            let h = mix32(id);
+            Book {
+                id,
+                title: title.to_string(),
+                author: author.to_string(),
+                series: series.map(|(n, x)| (n.to_string(), x)),
+                pages,
+                progress,
+                status,
+                added_days_ago: 2 + (h >> 8) % 300,
+                last_read_days_ago: last_read,
+                description: desc.to_string(),
+                tags: tags.split(',').map(str::to_string).collect(),
+            }
+        })
+        .collect()
+}
+
+const SENTENCES: [&str; 40] = [
+    "The morning came in grey over the roofs, and nobody in the house was yet awake to see it.",
+    "It was a long road, and the dust of it had settled into every seam of their coats.",
+    "She turned the letter over twice before she could bring herself to break the seal.",
+    "There is a kind of silence that belongs only to places where something has just ended.",
+    "He had never thought of the river as a boundary until the day it became one.",
+    "The lamp threw a small, steady circle on the table, and beyond it the room kept its own counsel.",
+    "\u{201c}You will not believe me,\u{201d} he said at last, \u{201c}but I would rather you did not try.\u{201d}",
+    "Nothing in the town had changed, and that was precisely what made it so strange to come back.",
+    "They walked on without speaking, each of them listening to the other's footsteps.",
+    "The wind rose toward evening and carried with it the smell of rain and woodsmoke.",
+    "On the far side of the valley a single light was burning, small and stubborn against the dark.",
+    "It is easy to be brave when there is nobody left to disappoint.",
+    "She kept the map folded in her pocket, though she had long since learned every line of it.",
+    "A bell rang somewhere below, once, and the sound hung in the cold air for a very long time.",
+    "\u{201c}Tell me what you saw,\u{201d} she said, \u{201c}and tell it plainly, as you would to a child.\u{201d}",
+    "The old man laughed, not unkindly, and went on with his work as though nothing had been said.",
+    "Whatever had happened there, the house had made up its mind not to speak of it.",
+    "By noon the heat had driven even the birds into the shade, and the whole land seemed to hold its breath.",
+    "He counted the days on the wall, and found that he had lost count somewhere in the second week.",
+    "They had come a long way for very little, and yet no one proposed to turn back.",
+    "The books on the shelf were arranged by an order that only the dead owner had understood.",
+    "A thin rain began to fall, soft enough that it seemed to come from the air itself.",
+    "It was the sort of question that has no answer, and for that reason deserves to be asked slowly.",
+    "She remembered, with sudden clearness, the smell of the kitchen and the sound of her mother's voice.",
+    "The harbour was full of masts, and among them, small and patient, the ship they had been promised.",
+    "There were rumours, of course; there are always rumours where people have too little to do.",
+    "He read the passage again, slowly, and found that it said something quite different the second time.",
+    "At the end of the street the lamplighter had stopped, and was looking up at the sky.",
+    "Few of them slept that night, and those who did dreamed of water.",
+    "\u{201c}It is not the distance,\u{201d} said the guide, \u{201c}but the weather that you must respect.\u{201d}",
+    "The fire burned low, and the shadows came creeping back across the floor to take their places.",
+    "No one had told them how quiet it would be, nor how much of that quiet would have to be filled.",
+    "He folded the paper into smaller and smaller squares, as if it might thereby be made to disappear.",
+    "Somewhere behind the wall a clock struck the hour, and was answered by another, a little late.",
+    "The plan, such as it was, rested on a single assumption, and that assumption was about to be tested.",
+    "She had always suspected that the truth would turn out to be smaller than the lie.",
+    "Snow lay on the hills in long, clean folds, and the sky above them was the colour of pewter.",
+    "They shared what bread they had, and for a while the world seemed to arrange itself around the table.",
+    "In the end it was a small thing that decided it: a word, a glance, a door left open.",
+    "The road bent east, and with the bend came the first sight of the sea.",
+];
+
+const CHAPTER_TITLES: [&str; 16] = [
+    "The Road Before Us",
+    "A Letter Unopened",
+    "Grey Morning",
+    "What the River Knew",
+    "The House on the Hill",
+    "Strangers at the Gate",
+    "A Question of Weather",
+    "The Long Way Round",
+    "Lamplight",
+    "Rumours",
+    "The Map",
+    "Low Fire",
+    "An Honest Answer",
+    "The Turning of the Year",
+    "Salt and Rain",
+    "What Was Left",
+];
+
+fn chapter_count(b: &Book) -> u32 {
+    4 + b.id % 3
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn chapter_title(b: &Book, c: u32) -> String {
+    CHAPTER_TITLES[(mix32(b.id * 31 + c) % 16) as usize].to_string()
+}
+
+fn chapter_xhtml(b: &Book, c: u32) -> String {
+    let mut s = String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>x</title></head><body>\n",
+    );
+    s += &format!("<h1>{}. {}</h1>\n", c + 1, esc(&chapter_title(b, c)));
+    if c == 0 {
+        s += &format!("<p>{}</p>\n", esc(&b.description));
+    }
+    for p in 0..9 {
+        let n = 4 + mix32(b.id * 977 + c * 131 + p) % 3;
+        let start = mix32(b.id * 7919 + c * 6007 + p * 101);
+        // A stride of 7 is coprime with 40: no sentence twice in a paragraph.
+        let sentences: Vec<&str> = (0..n).map(|k| SENTENCES[((start + k * 7) % 40) as usize]).collect();
+        s += &format!("<p>{}</p>\n", esc(&sentences.join(" ")));
+    }
+    s += "</body></html>\n";
+    s
+}
+
+fn epub_bytes(b: &Book, cover_png: &[u8]) -> io::Result<Vec<u8>> {
+    let z = |e: zip::result::ZipError| io::Error::other(e.to_string());
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let deflated = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    w.start_file("mimetype", stored).map_err(z)?;
+    w.write_all(b"application/epub+zip")?;
+    w.start_file("META-INF/container.xml", deflated).map_err(z)?;
+    w.write_all(
+        b"<?xml version=\"1.0\"?>\n<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>\n",
+    )?;
+    let n = chapter_count(b);
+    let mut opf = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"uid\">\n<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:opf=\"http://www.idpf.org/2007/opf\">\n");
+    opf += &format!("<dc:identifier id=\"uid\">urn:rosie-demo:{}</dc:identifier>\n<dc:title>{}</dc:title>\n<dc:creator>{}</dc:creator>\n<dc:language>en</dc:language>\n", b.id, esc(&b.title), esc(&b.author));
+    opf += &format!("<dc:description>{}</dc:description>\n", esc(&b.description));
+    for t in &b.tags {
+        opf += &format!("<dc:subject>{}</dc:subject>\n", esc(t));
+    }
+    if let Some((name, idx)) = &b.series {
+        opf += &format!("<meta name=\"calibre:series\" content=\"{}\"/>\n<meta name=\"calibre:series_index\" content=\"{idx:.1}\"/>\n", esc(name));
+    }
+    opf += "<meta name=\"cover\" content=\"cover-image\"/>\n<meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta>\n</metadata>\n<manifest>\n";
+    opf += "<item id=\"cover-image\" href=\"cover.png\" media-type=\"image/png\" properties=\"cover-image\"/>\n";
+    opf += "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n";
+    for c in 0..n {
+        opf += &format!("<item id=\"c{c}\" href=\"c{c}.xhtml\" media-type=\"application/xhtml+xml\"/>\n");
+    }
+    opf += "</manifest>\n<spine toc=\"ncx\">\n";
+    for c in 0..n {
+        opf += &format!("<itemref idref=\"c{c}\"/>\n");
+    }
+    opf += "</spine>\n</package>\n";
+    w.start_file("OEBPS/content.opf", deflated).map_err(z)?;
+    w.write_all(opf.as_bytes())?;
+
+    let mut nav = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Contents</title></head><body>\n<nav epub:type=\"toc\"><h1>Contents</h1><ol>\n");
+    let mut ncx = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><head><meta name=\"dtb:uid\" content=\"urn:rosie-demo:{}\"/></head><docTitle><text>{}</text></docTitle><navMap>\n", b.id, esc(&b.title));
+    for c in 0..n {
+        let t = format!("{}. {}", c + 1, esc(&chapter_title(b, c)));
+        nav += &format!("<li><a href=\"c{c}.xhtml\">{t}</a></li>\n");
+        ncx += &format!("<navPoint id=\"p{c}\" playOrder=\"{}\"><navLabel><text>{t}</text></navLabel><content src=\"c{c}.xhtml\"/></navPoint>\n", c + 1);
+    }
+    nav += "</ol></nav></body></html>\n";
+    ncx += "</navMap></ncx>\n";
+    w.start_file("OEBPS/nav.xhtml", deflated).map_err(z)?;
+    w.write_all(nav.as_bytes())?;
+    w.start_file("OEBPS/toc.ncx", deflated).map_err(z)?;
+    w.write_all(ncx.as_bytes())?;
+    for c in 0..n {
+        w.start_file(format!("OEBPS/c{c}.xhtml"), deflated).map_err(z)?;
+        w.write_all(chapter_xhtml(b, c).as_bytes())?;
+    }
+    w.start_file("OEBPS/cover.png", stored).map_err(z)?;
+    w.write_all(cover_png)?;
+    Ok(w.finish().map_err(z)?.into_inner())
+}
+
+/// 8-bit grey PNG.
+pub fn png_grey(w: u32, h: u32, px: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    if let Ok(mut wr) = enc.write_header() {
+        let _ = wr.write_image_data(px);
+    }
+    out
+}
+
+/// Every demo EPUB, built once per process (covers are slow to draw in debug builds).
+fn demo_epubs() -> &'static Vec<(Book, Vec<u8>)> {
+    static CELL: OnceLock<Vec<(Book, Vec<u8>)>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        let mut text = Text::new();
+        demo_books()
+            .into_iter()
+            .map(|b| {
+                let img = cover(&b, &mut text, 360, 540);
+                let png = png_grey(360, 540, &img.pixels);
+                let bytes = epub_bytes(&b, &png).expect("demo epub");
+                (b, bytes)
+            })
+            .collect()
+    })
+}
+
+fn file_safe(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || " .-'".contains(c) { c } else if c == '\u{eb}' { 'e' } else { '_' }).collect()
+}
+
+/// Writes the demo books as `Author/Title.epub` below `dir`, with mtimes from the demo's
+/// added dates (relative to the sim clock). Returns the files in row order.
+pub fn write_demo_library(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for (b, bytes) in demo_epubs() {
+        let folder = dir.join(file_safe(&b.author));
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join(format!("{}.epub", file_safe(&b.title)));
+        std::fs::write(&path, bytes)?;
+        let secs = rosie_platform::sim::SIM_UNIX as u64 - b.added_days_ago as u64 * 86_400;
+        let f = std::fs::OpenOptions::new().write(true).open(&path)?;
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))?;
+        files.push(path);
+    }
+    Ok(files)
+}
+
+/// Sets the demo's reading state in the library: some books being read (progress and a
+/// reader location), some finished. `spaced` waits a second between two groups of
+/// books so that "Dune" is certainly the most recently read.
+pub fn apply_demo_state(lib: &mut Library, spaced: bool) -> Result<(), rosie_library::Error> {
+    let demo = demo_books();
+    let all = lib.all(rosie_library::Sort::Title)?;
+    let id_of = |title: &str| all.iter().find(|b| b.title == title).map(|b| b.id);
+    let mut reading: Vec<&Book> = demo.iter().filter(|b| b.status == Status::Reading).collect();
+    // Least recent first.
+    reading.sort_by_key(|b| std::cmp::Reverse(b.last_read_days_ago));
+    for (k, b) in reading.iter().enumerate() {
+        let Some(id) = id_of(&b.title) else { continue };
+        if spaced && k + 1 == reading.len() {
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        let n = chapter_count(b) as f32;
+        let at = b.progress * n;
+        lib.set_progress(id, b.progress, &format!("{}:{}", at.floor() as u32, at.fract()))?;
+    }
+    for b in demo.iter().filter(|b| b.status == Status::Finished) {
+        if let Some(id) = id_of(&b.title) {
+            lib.set_status(id, LibStatus::Finished)?;
+        }
+    }
+    Ok(())
+}
+
+/// A fresh directory for a sim platform root; removed when dropped.
+pub struct TempRoot(PathBuf);
+
+impl TempRoot {
+    pub fn new(tag: &str) -> TempRoot {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!("rosie-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("temp root");
+        TempRoot(p)
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The id of a demo book by title, for tests (`BookId` of the library, after a scan).
+pub fn id_by_title(lib: &Library, title: &str) -> Option<BookId> {
+    lib.all(rosie_library::Sort::Title).ok()?.into_iter().find(|b| b.title == title).map(|b| b.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn write_png(path: &str, w: u32, h: u32, px: &[u8]) {
-        fn crc(data: &[u8]) -> u32 {
-            let mut c = !0u32;
-            for &b in data {
-                c ^= b as u32;
-                for _ in 0..8 {
-                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-                }
-            }
-            !c
-        }
-        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-            out.extend((data.len() as u32).to_be_bytes());
-            let mut body = kind.to_vec();
-            body.extend(data);
-            out.extend(&body);
-            out.extend(crc(&body).to_be_bytes());
-        }
-        let mut raw = Vec::new();
-        for row in px.chunks(w as usize) {
-            raw.push(0);
-            raw.extend(row);
-        }
-        let mut z = vec![0x78, 0x01];
-        let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
-        for (i, b) in blocks.iter().enumerate() {
-            z.push((i + 1 == blocks.len()) as u8);
-            z.extend((b.len() as u16).to_le_bytes());
-            z.extend((!(b.len() as u16)).to_le_bytes());
-            z.extend(*b);
-        }
-        let (mut a, mut s) = (1u32, 0u32);
-        for &b in &raw {
-            a = (a + b as u32) % 65521;
-            s = (s + a) % 65521;
-        }
-        z.extend(((s << 16) | a).to_be_bytes());
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::new();
-        ihdr.extend(w.to_be_bytes());
-        ihdr.extend(h.to_be_bytes());
-        ihdr.extend([8, 0, 0, 0, 0]);
-        chunk(&mut out, b"IHDR", &ihdr);
-        chunk(&mut out, b"IDAT", &z);
-        chunk(&mut out, b"IEND", &[]);
-        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-        std::fs::write(path, out).unwrap();
-    }
-
     #[test]
     fn cover_sheet() {
-        let lib = Library::mock();
+        let books = demo_books();
         let mut text = Text::new();
         let (cw, ch, gap) = (220u32, 330u32, 20u32);
         let (sw, sh) = (4 * (cw + gap) + gap, 3 * (ch + gap) + gap);
         let mut sheet = Canvas::new(sw, sh);
         sheet.fill(255);
-        for (i, b) in lib.books.iter().take(12).enumerate() {
+        for (i, b) in books.iter().take(12).enumerate() {
             let img = cover(b, &mut text, cw, ch);
             assert_eq!(img.pixels.len(), (cw * ch) as usize);
             let (x, y) = ((i as u32 % 4) * (cw + gap) + gap, (i as u32 / 4) * (ch + gap) + gap);
             sheet.draw_image(&img, Rect::new(x as i32, y as i32, cw, ch));
         }
-        let dir = format!("{}/../target/B", env!("CARGO_MANIFEST_DIR"));
-        write_png(&format!("{dir}/covers.png"), sw, sh, &sheet.pixels);
+        let dir = format!("{}/../target/B2/a", env!("CARGO_MANIFEST_DIR"));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(format!("{dir}/covers.png"), png_grey(sw, sh, &sheet.pixels)).unwrap();
         // The extremes render without panicking.
         for (w, h) in [(120, 180), (330, 495)] {
-            for b in &lib.books {
+            for b in &books {
                 cover(b, &mut text, w, h);
             }
         }
     }
 
     #[test]
-    fn queries() {
-        let lib = Library::mock();
-        assert_eq!(lib.books.len(), 36);
-        assert_eq!(lib.books.iter().filter(|b| b.status == Status::Reading).count(), 4);
-        assert_eq!(lib.books.iter().filter(|b| b.status == Status::Finished).count(), 8);
-        assert_eq!(lib.current().unwrap().title, "Dune");
-        let titles: Vec<_> = lib.in_series("Earthsea Cycle").iter().map(|b| b.title.clone()).collect();
-        assert_eq!(titles[0], "A Wizard of Earthsea");
-        assert_eq!(titles[4], "The Other Wind");
-        let authors = lib.authors();
-        assert_eq!(authors[0].0, "Jane Austen");
-        let surnames: Vec<_> = authors.iter().map(|a| surname(&a.0).to_string()).collect();
-        let mut sorted = surnames.clone();
-        sorted.sort();
-        assert_eq!(surnames, sorted);
-        assert_eq!(lib.series().len(), 6);
-        assert_eq!(lib.by_author("J. R. R. Tolkien").last().unwrap().title, "The Hobbit");
-        assert_eq!(lib.sorted(Sort::Recent, Filter::Reading).len(), 4);
-        assert_eq!(lib.sorted(Sort::Recent, Filter::All)[0].title, "Dune");
-        assert_eq!(lib.sorted(Sort::Title, Filter::All)[0].title, "Abaddon's Gate");
-        assert_eq!(lib.sorted(Sort::Author, Filter::Unread).iter().all(|b| b.status == Status::New), true);
-        assert_eq!(lib.sorted(Sort::Added, Filter::Finished).len(), 8);
-        assert!(lib.recently_added(5).len() == 5 && lib.get(1).is_some());
+    fn demo_library_scans() {
+        let root = TempRoot::new("mock");
+        let books = root.path().join("books");
+        let files = write_demo_library(&books).unwrap();
+        assert_eq!(files.len(), 36);
+        let cfg = rosie_library::Config {
+            books_dir: books.clone(),
+            db_path: root.path().join("data/library.db"),
+            thumbs_dir: root.path().join("data/thumbs"),
+            thumbs: Default::default(),
+            exclude: vec![root.path().join("data")],
+        };
+        std::fs::create_dir_all(root.path().join("data")).unwrap();
+        let mut lib = Library::open(cfg).unwrap();
+        let rep = lib.scan().unwrap();
+        assert_eq!((rep.added, rep.failed), (36, 0));
+        let all = lib.all(rosie_library::Sort::Title).unwrap();
+        assert_eq!(all.len(), 36);
+        assert!(all.iter().all(|b| b.cover_thumb.is_some()), "every demo book has a cover");
+        let earthsea = lib.by_series("Earthsea Cycle").unwrap();
+        assert_eq!(earthsea.len(), 5);
+        assert_eq!(earthsea[0].title, "A Wizard of Earthsea");
+        assert_eq!(lib.series().unwrap().len(), 6);
+        apply_demo_state(&mut lib, false).unwrap();
+        assert_eq!(lib.continue_reading(9).unwrap().len(), 4);
+        assert_eq!(lib.all(rosie_library::Sort::Title).unwrap().iter().filter(|b| b.status == LibStatus::Finished).count(), 8);
+        // Every file opens as a book with a table of contents.
+        let doc = rosie_reader::Document::open(&files[0], &rosie_reader::Reflow::default()).unwrap();
+        assert!(doc.page_count() >= 3);
+        assert!(doc.toc().unwrap().len() >= 4);
     }
 }

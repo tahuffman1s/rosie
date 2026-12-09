@@ -1,0 +1,244 @@
+//! Settings pages below the Settings tab: frontlight, Wi-Fi, boot logo and sleep image,
+//! developer tools, device info. Own state and messages; `app.rs` only routes to here.
+mod dev;
+mod images;
+mod parts;
+mod shots;
+#[cfg(test)]
+mod tests;
+mod wifi;
+
+use crate::app::{App, Msg as AppMsg, Screen};
+use parts::*;
+use rosie_platform::sim::SimHandle;
+use rosie_platform::Platform;
+use rosie_ui::icons::Icon;
+use rosie_ui::refresh::Change;
+use rosie_ui::theme::*;
+use rosie_ui::widget::*;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+pub use images::Kind;
+
+type E = El<AppMsg>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Page {
+    Frontlight,
+    Wifi,
+    /// Password entry for this network.
+    WifiPassword(String),
+    /// Details of this network: disconnect, forget.
+    WifiNetwork(String),
+    /// Choose a boot logo or sleep image.
+    Images(Kind),
+    /// Full-screen preview of the chosen image, with Save and Cancel.
+    Preview(Kind),
+    Developer,
+    Logs,
+    ScreenTest,
+    Version,
+    DeviceInfo,
+    /// What the panel shows while the device sleeps (drawn by the power key only).
+    Sleeping,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    Open(Page),
+    Wifi(wifi::Msg),
+    Img(images::Msg),
+    Dev(dev::Msg),
+}
+
+pub struct State {
+    pub wifi: wifi::Model,
+    pub img: images::Model,
+    pub dev: dev::Model,
+}
+
+impl State {
+    pub fn new(p: &Platform) -> State {
+        State {
+            wifi: wifi::Model::new(p),
+            img: images::Model::new(p),
+            dev: dev::Model::new(p),
+        }
+    }
+}
+
+/// Re-read what the Settings tab shows from the platform (the Wi-Fi network name).
+pub fn refresh(app: &mut App, p: &mut Platform) {
+    wifi::reload(app, p);
+}
+
+// ---------------------------------------------------------------- views
+
+/// The Settings tab: sections of rows that open the pages.
+pub fn root_view(app: &mut App) -> E {
+    let m = &app.settings;
+    let light = if app.light_on {
+        format!("On \u{b7} {} %", app.brightness)
+    } else {
+        "Off".to_string()
+    };
+    let refresh = match app.full_every() {
+        0 => "never".to_string(),
+        n => format!("{n} pages"),
+    };
+    let open = |p: Page| set(Msg::Open(p));
+    let body = column(vec![
+        header("Settings").el(),
+        section("Light"),
+        nav_row("Frontlight", Some(light), open(Page::Frontlight), true),
+        section("Connections"),
+        nav_row("Wi-Fi", Some(m.wifi.summary()), open(Page::Wifi), true),
+        section("Display"),
+        list_row("Full refresh every")
+            .trailing(Trailing::Text(refresh))
+            .on_tap(AppMsg::CycleFull)
+            .el(),
+        nav_row(
+            "Boot logo",
+            Some(custom(m.img.has(Kind::Logo))),
+            open(Page::Images(Kind::Logo)),
+            false,
+        ),
+        nav_row(
+            "Sleep image",
+            Some(custom(m.img.has(Kind::Sleep))),
+            open(Page::Images(Kind::Sleep)),
+            true,
+        ),
+        section("Device"),
+        nav_row("Device info", None, open(Page::DeviceInfo), false),
+        nav_row("Developer", None, open(Page::Developer), true),
+    ]);
+    crate::screens::frame(app, body.el(), Some(crate::app::Tab::Settings), false)
+}
+
+fn custom(has: bool) -> String {
+    if has { "Custom" } else { "Default" }.to_string()
+}
+
+fn slider_block(name: &str, value: u8, ic: Icon, mk: fn(u8) -> AppMsg) -> E {
+    let head = row(vec![label(name, BODY).el()])
+        .spacer()
+        .push(label(format!("{value} %"), BODY.color(INK_2)).el());
+    column(vec![head.el(), slider(value, 5, mk).icons(ic, ic).el()])
+        .gap(S)
+        .padding((M, MARGIN, S, MARGIN))
+        .el()
+}
+
+fn frontlight_view(app: &mut App) -> E {
+    let body = column(vec![
+        header("Frontlight").back(AppMsg::Back).el(),
+        gap(S as u32),
+        list_row("Light")
+            .trailing(Trailing::Toggle(app.light_on))
+            .on_tap(AppMsg::ToggleLight)
+            .el(),
+        slider_block("Brightness", app.brightness, Icon::Sun, AppMsg::Brightness),
+        slider_block("Warmth", app.warmth, Icon::Warmth, AppMsg::Warmth),
+    ]);
+    crate::screens::frame(app, body.el(), None, false)
+}
+
+pub fn view(app: &mut App, page: Page) -> E {
+    match page {
+        Page::Frontlight => frontlight_view(app),
+        Page::Wifi => wifi::view(app),
+        Page::WifiPassword(s) => wifi::password_view(app, &s),
+        Page::WifiNetwork(s) => wifi::detail_view(app, &s),
+        Page::Images(k) => images::list_view(app, k),
+        Page::Preview(k) => images::preview_view(app, k),
+        Page::Developer => dev::developer_view(app),
+        Page::Logs => dev::logs_view(app),
+        Page::ScreenTest => dev::test_view(app),
+        Page::Version => dev::version_view(app),
+        Page::DeviceInfo => dev::info_view(app),
+        Page::Sleeping => sleeping_view(app),
+    }
+}
+
+/// The sleep image, or the current book's cover and "Sleeping".
+fn sleeping_view(app: &mut App) -> E {
+    if let Some(pix) = app.settings.img.sleep.clone() {
+        return raw(pix, images::W, images::H).el();
+    }
+    let (cw, ch) = (420u32, 630u32);
+    let mut items: Vec<E> = vec![];
+    if let Some(b) = app.current() {
+        let cover = app.cover(&b, cw, ch);
+        items.push(sized(Some(cw), Some(ch), image(cover).el()).el());
+    }
+    items.push(sized(None, Some(90), label("Sleeping", DISPLAY).center().el()).el());
+    let col = column(items)
+        .gap(XXL)
+        .cross(Cross::Center)
+        .justify(Justify::Center);
+    padding((0, MARGIN, 0, MARGIN), col.el()).el()
+}
+
+// ---------------------------------------------------------------- update
+
+pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
+    match msg {
+        Msg::Open(pg) => open(app, p, pg),
+        Msg::Wifi(m) => wifi::update(app, p, m),
+        Msg::Img(m) => images::update(app, p, m),
+        Msg::Dev(m) => dev::update(app, p, m),
+    }
+}
+
+fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
+    app.sort_open = false;
+    let mut change = Change::Screen;
+    match &pg {
+        Page::Wifi => wifi::reload(app, p),
+        Page::WifiPassword(s) => {
+            wifi::open_password(app, s.clone());
+            return Ok(Change::Screen);
+        }
+        Page::Images(k) => app.settings.img.open(*k),
+        Page::Developer => app.settings.dev.load_developer(p),
+        Page::Logs => app.settings.dev.load_logs(p),
+        Page::Version | Page::DeviceInfo => app.settings.dev.load_info(p),
+        Page::ScreenTest => change = Change::LeaveBook,
+        _ => {}
+    }
+    app.push(Screen::Setting(pg.clone()));
+    if pg == Page::Logs {
+        // Newest lines first on screen: the last page.
+        app.page = usize::MAX / 2;
+    }
+    Ok(change)
+}
+
+/// The power key: draw the sleep image, wait for the panel, suspend, redraw on waking.
+pub fn power_key(app: &mut App, p: &mut Platform) -> io::Result<()> {
+    app.settings.img.sleep = images::load_sleep(&app.settings.img.paths);
+    let back = std::mem::replace(&mut app.screen, Screen::Setting(Page::Sleeping));
+    let shown = app.redraw(p, Change::LeaveBook);
+    let slept = shown
+        .and_then(|_| p.display.wait_idle(Duration::from_secs(10)))
+        .and_then(|_| match p.power.as_mut() {
+            Some(pw) => pw.suspend(),
+            None => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        });
+    app.screen = back;
+    app.settings.img.sleep = None;
+    app.redraw(p, Change::Screen)?;
+    match slept {
+        Err(e) if e.kind() != io::ErrorKind::Unsupported => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Write one PNG per settings page into `out` (for `rosie --sim`).
+pub fn sim_shots(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io::Result<()> {
+    shots::run(app, p, state, out)
+}
