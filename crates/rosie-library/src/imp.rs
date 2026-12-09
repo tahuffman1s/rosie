@@ -1,13 +1,16 @@
 //! Implementation of `Library`: SQLite storage, scanning, queries.
 
+mod calibredb;
 mod cover;
+mod heur;
 mod index;
+mod koreader;
 mod meta;
 mod more;
 mod render;
 
 use crate::*;
-use index::{Job, Shared, COVER, META};
+use index::{Job, Shared, COVER, KOREADER, META};
 use meta::{CalEntry, CalMap};
 use rusqlite::{params, Connection, Row};
 use std::sync::Arc;
@@ -183,6 +186,42 @@ fn groups<'a>(books: impl Iterator<Item = Vec<&'a str>>) -> Vec<Group> {
     v
 }
 
+/// Case-insensitive order with runs of digits compared as numbers ("Vol 2" < "Vol 10").
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(&b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(|c| c.is_ascii_digit()) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s
+                };
+                let (m, n) = (take(&mut x), take(&mut y));
+                let (mt, nt) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
+                let o = mt.len().cmp(&nt.len()).then_with(|| mt.cmp(nt));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
 struct Found {
     path: PathBuf,
     format: Format,
@@ -190,20 +229,36 @@ struct Found {
     size: i64,
 }
 
-/// Lists book files below `dir`; `sidecars` gets the folders (the root and those directly
-/// below it) holding a `metadata.calibre`.
-fn walk(dir: &Path, depth: usize, skip: &[&Path], out: &mut Vec<Found>, sidecars: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// Folders that never hold books: system and recycle-bin folders (hidden ones, such as
+/// `.Trash-1000`, `.calibre`, `.covers`, are skipped anyway).
+const SYSTEM_DIRS: [&str; 4] = ["system volume information", "$recycle.bin", "lost.dir", "recycled"];
+
+/// What a walk collects besides the books.
+#[derive(Default)]
+struct Walk {
+    /// Folders (the root and those directly below it) holding Calibre's files.
+    sidecars: Vec<PathBuf>,
+    /// KOReader `.sdr` folders (not entered).
+    sdr: HashSet<PathBuf>,
+}
+
+/// Lists book files below `dir`. Hidden, system and KOReader folders are not entered,
+/// files of other kinds are passed over quietly.
+fn walk(dir: &Path, depth: usize, skip: &[&Path], out: &mut Vec<Found>, w: &mut Walk) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let Ok(e) = e else { continue };
         let name = e.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        let lname = name.to_string_lossy().to_lowercase();
+        if lname.starts_with('.') {
             continue;
         }
         let path = e.path();
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
-            if !skip.iter().any(|s| path == *s) {
-                let _ = walk(&path, depth + 1, skip, out, sidecars);
+            if lname.ends_with(".sdr") {
+                w.sdr.insert(path);
+            } else if !SYSTEM_DIRS.contains(&lname.as_str()) && !skip.iter().any(|s| path == *s) && depth < 32 {
+                let _ = walk(&path, depth + 1, skip, out, w);
             }
         } else if let Some(format) = Format::from_path(&path) {
             let Ok(md) = std::fs::metadata(&path) else { continue };
@@ -217,23 +272,65 @@ fn walk(dir: &Path, depth: usize, skip: &[&Path], out: &mut Vec<Found>, sidecars
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             out.push(Found { path, format, mtime, size: md.len() as i64 });
-        } else if depth <= 1 && name == "metadata.calibre" {
-            sidecars.push(dir.to_path_buf());
+        } else if depth <= 1 && index::CALIBRE_FILES.iter().any(|f| name == *f) && !w.sidecars.iter().any(|d| d == dir) {
+            w.sidecars.push(dir.to_path_buf());
         }
     }
     Ok(())
 }
 
-/// Calibre's entry for a path: the root's file first, then a sub-folder's.
-fn lookup<'a>(maps: &'a [(PathBuf, Arc<CalMap>)], path: &Path) -> Option<&'a CalEntry> {
+/// Calibre's entry for a path (tolerant of case and accents): the root's file first,
+/// then a sub-folder's. Returns the path Calibre recorded with it.
+fn lookup<'a>(maps: &'a [(PathBuf, Arc<CalMap>)], path: &Path) -> Option<(&'a Path, &'a CalEntry)> {
     maps.iter().find_map(|(_, m)| m.get(path))
 }
 
-/// Title, authors, ... before the book file is read: Calibre's, else the file name's.
-fn provisional(path: &Path, format: Format, cal: Option<&CalEntry>) -> meta::Meta {
+/// Matches books no path matched to entries whose own file is not on the card (moved or
+/// renamed after Calibre sent them): by file name, else by size and extension; only where
+/// exactly one candidate fits. `cal` is per found book, filled in place.
+fn match_stale<'a>(maps: &'a [(PathBuf, Arc<CalMap>)], found: &[&Found], cal: &mut [Option<(&'a Path, &'a CalEntry)>], present: &HashSet<String>) {
+    if cal.iter().all(|c| c.is_some()) {
+        return;
+    }
+    let claimed: HashSet<&Path> = cal.iter().flatten().map(|(k, _)| *k).collect();
+    let stale: Vec<(&Path, &CalEntry)> = maps
+        .iter()
+        .flat_map(|(_, m)| m.iter())
+        .filter(|(k, _)| !claimed.contains(k) && !present.contains(&meta::fold(&k.to_string_lossy())))
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    let name = |p: &Path| p.file_name().map(|n| meta::fold(&n.to_string_lossy())).unwrap_or_default();
+    let ext = |p: &Path| p.extension().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let mut used: HashSet<&Path> = HashSet::new();
+    for (i, f) in found.iter().enumerate() {
+        if cal[i].is_some() {
+            continue;
+        }
+        let by_name: Vec<_> = stale.iter().filter(|(k, _)| !used.contains(k) && name(k) == name(&f.path)).collect();
+        let pick = if by_name.len() == 1 {
+            Some(*by_name[0])
+        } else {
+            let by_size: Vec<_> = stale
+                .iter()
+                .filter(|(k, e)| !used.contains(k) && e.size == Some(f.size as u64) && f.size > 0 && ext(k) == ext(&f.path))
+                .collect();
+            (by_size.len() == 1).then(|| *by_size[0])
+        };
+        if let Some((k, e)) = pick {
+            used.insert(k);
+            cal[i] = Some((k, e));
+        }
+    }
+}
+
+/// Title, authors, ... before the book file is read: Calibre's, else the file and folder
+/// names'.
+fn provisional(root: &Path, path: &Path, format: Format, cal: Option<&CalEntry>, level: Option<heur::Layout>) -> meta::Meta {
     let mut m = cal.map(|c| c.meta.clone()).unwrap_or_default();
-    if matches!(format, Format::Txt | Format::Cbr | Format::Djvu) {
-        m.fill_from(more::from_file_name(path));
+    if !cal.is_some_and(|c| c.complete()) {
+        m.fill_from(heur::guess(root, path, format, level));
     }
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = m.title.take().unwrap_or(stem);
@@ -264,6 +361,15 @@ impl Inner {
                  ALTER TABLE books ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;
                  CREATE TABLE IF NOT EXISTS sidecars (dir TEXT PRIMARY KEY, stamp TEXT NOT NULL);
                  PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
+        if ver < 3 {
+            // KOReader sidecar stamp last read for the book.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN ko TEXT;
+                 PRAGMA user_version = 3;
                  COMMIT;",
             )?;
         }
@@ -347,27 +453,35 @@ impl Inner {
         let mut skip: Vec<&Path> = self.config.exclude.iter().map(|p| p.as_path()).collect();
         skip.push(&self.config.thumbs_dir);
         let mut roots: Vec<PathBuf> = vec![self.config.books_dir.clone()];
-        let mut sc = Vec::new();
-        walk(&self.config.books_dir, 0, &skip, &mut found, &mut sc)?;
-        sidecars.extend(sc.drain(..).map(|d| (self.config.books_dir.clone(), d)));
+        let mut w = Walk::default();
+        walk(&self.config.books_dir, 0, &skip, &mut found, &mut w)?;
+        sidecars.extend(w.sidecars.drain(..).map(|d| (self.config.books_dir.clone(), d)));
         // Extra roots: one that cannot be read (a card being removed) keeps its books known.
         let mut unreadable: Vec<PathBuf> = Vec::new();
         for root in &self.extra {
-            if walk(root, 0, &skip, &mut found, &mut sc).is_err() {
+            if walk(root, 0, &skip, &mut found, &mut w).is_err() {
                 unreadable.push(root.clone());
             } else {
                 roots.push(root.clone());
             }
-            sidecars.extend(sc.drain(..).map(|d| (root.clone(), d)));
+            sidecars.extend(w.sidecars.drain(..).map(|d| (root.clone(), d)));
         }
-        let mut per_dir: HashMap<PathBuf, usize> = HashMap::new();
+        // Folders holding one book (in one or more formats): their metadata.opf and
+        // cover.jpg are that book's.
+        let mut per_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         for f in &found {
-            *per_dir.entry(f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()).or_default() += 1;
+            let stem = f.path.file_stem().map(|s| meta::fold(&s.to_string_lossy())).unwrap_or_default();
+            per_dir.entry(f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()).or_default().insert(stem);
         }
-        let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        // id, mtime, size, never opened in Rosie, KOReader stamp read
+        let mut existing: HashMap<String, (i64, i64, i64, bool, Option<String>)> = HashMap::new();
         {
-            let mut st = self.conn.prepare("SELECT path, id, mtime, size FROM books")?;
-            for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
+            let mut st = self.conn.prepare(
+                "SELECT path, id, mtime, size, (last_read IS NULL AND loc IS NULL AND status=0), ko FROM books",
+            )?;
+            for r in st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            })? {
                 let (p, v) = r?;
                 existing.insert(p, v);
             }
@@ -375,18 +489,16 @@ impl Inner {
         let root_of = |p: &Path| -> PathBuf {
             roots.iter().rev().find(|r| p.starts_with(r)).cloned().unwrap_or_else(|| self.config.books_dir.clone())
         };
-        // metadata.calibre: parsed (or taken from the cache) only for a root where it
+        // Calibre's files: parsed (or taken from the cache) only for a root where they
         // changed since the last scan or that has new or changed books.
         let recorded: HashMap<String, String> = {
             let mut st = self.conn.prepare("SELECT dir, stamp FROM sidecars")?;
             let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             v
         };
-        let stamps: Vec<(PathBuf, PathBuf, Option<String>)> = sidecars
-            .iter()
-            .map(|(r, d)| (r.clone(), d.clone(), index::stamp(&d.join("metadata.calibre")).map(index::stamp_str)))
-            .collect();
-        let fresh = |f: &Found| !matches!(existing.get(&*f.path.to_string_lossy()), Some(&(_, mt, sz)) if mt == f.mtime && sz == f.size);
+        let stamps: Vec<(PathBuf, PathBuf, Option<String>)> =
+            sidecars.iter().map(|(r, d)| (r.clone(), d.clone(), index::sidecar_stamp(d))).collect();
+        let fresh = |f: &Found| !matches!(existing.get(&*f.path.to_string_lossy()), Some(&(_, mt, sz, _, _)) if mt == f.mtime && sz == f.size);
         let mut changed_roots: Vec<PathBuf> = Vec::new();
         for (r, d, st) in &stamps {
             if st.is_none() || recorded.get(&*d.to_string_lossy()) != st.as_ref() {
@@ -409,20 +521,64 @@ impl Inner {
                 maps.insert(r.clone(), v);
             }
         }
+        // Calibre's entry per found book: by path (tolerantly), then stale entries by
+        // name or size; and per root the folder level that names authors, learned from
+        // Calibre's entries, for the books it does not describe.
+        let mut cal: Vec<Option<(&Path, &CalEntry)>> = Vec::with_capacity(found.len());
+        let mut levels: HashMap<PathBuf, Option<heur::Layout>> = HashMap::new();
+        {
+            let mut by_root: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+            for (i, f) in found.iter().enumerate() {
+                let root = root_of(&f.path);
+                cal.push(maps.get(&root).and_then(|m| lookup(m, &f.path)));
+                by_root.entry(root).or_default().push(i);
+            }
+            for (root, idx) in by_root {
+                let Some(m) = maps.get(&root) else { continue };
+                let present: HashSet<String> = idx.iter().map(|&i| meta::fold(&found[i].path.to_string_lossy())).collect();
+                let fs: Vec<&Found> = idx.iter().map(|&i| &found[i]).collect();
+                let mut sub: Vec<Option<(&Path, &CalEntry)>> = idx.iter().map(|&i| cal[i]).collect();
+                match_stale(m, &fs, &mut sub, &present);
+                for (k, &i) in idx.iter().enumerate() {
+                    cal[i] = sub[k];
+                }
+                let samples = m
+                    .iter()
+                    .flat_map(|(_, mm)| mm.iter())
+                    .map(|(k, e)| (heur::folders_up(&root, k), e.meta.authors.as_slice()));
+                let level = heur::learn_author_level(samples);
+                levels.insert(root, level);
+            }
+        }
         let mut rep = ScanReport::default();
         let mut seen = HashSet::new();
-        let mut queued: HashMap<i64, (usize, bool)> = HashMap::new(); // id -> (found index, sole)
+        // id -> (found index, sole, recorded path when matched by a fallback)
+        let mut queued: HashMap<i64, (usize, bool, Option<PathBuf>)> = HashMap::new();
         let t = now();
         let tx = self.conn.transaction()?;
         for (i, f) in found.iter().enumerate() {
             let key = f.path.to_string_lossy().into_owned();
             seen.insert(key.clone());
             let root = root_of(&f.path);
-            let cal = maps.get(&root).and_then(|m| lookup(m, &f.path));
-            let sole = per_dir.get(f.path.parent().unwrap_or(Path::new(""))).copied() == Some(1);
+            let level = levels.get(&root).copied().flatten();
+            let (cal_key, cal) = match cal[i] {
+                Some((k, e)) => ((k != f.path).then(|| k.to_path_buf()), Some(e)),
+                None => (None, None),
+            };
+            let sole = per_dir.get(f.path.parent().unwrap_or(Path::new(""))).is_some_and(|s| s.len() == 1);
             let need = COVER | if cal.is_some_and(|c| c.complete()) { 0 } else { META };
-            match existing.get(&key).copied() {
-                Some((id, mt, sz)) if mt == f.mtime && sz == f.size => {
+            // A KOReader sidecar, for a book never opened in Rosie, read once per change.
+            let ko_dir = f.path.file_name().map(|n| f.path.with_file_name(koreader::sdr_name(&n.to_string_lossy())));
+            let ko_want = |never: bool, seen_stamp: &Option<String>| -> i64 {
+                if !never || !ko_dir.as_ref().is_some_and(|d| w.sdr.contains(d)) {
+                    return 0;
+                }
+                let now = koreader::sidecar_file(&f.path).and_then(|p| index::stamp(&p)).map(index::stamp_str);
+                if now.is_some() && now != *seen_stamp { KOREADER } else { 0 }
+            };
+            match existing.get(&key) {
+                Some((id, mt, sz, never, ko)) if *mt == f.mtime && *sz == f.size => {
+                    let id = *id;
                     // The file is as before, but Calibre may have changed its metadata
                     // (SEND_BOOK_METADATA rewrites `metadata.calibre`, not the book).
                     let upd = match cal {
@@ -430,19 +586,26 @@ impl Inner {
                         None => false,
                     };
                     if upd { rep.updated += 1 } else { rep.unchanged += 1 }
-                    queued.insert(id, (i, sole));
+                    let k = ko_want(*never, ko);
+                    if k != 0 {
+                        tx.execute("UPDATE books SET pending=pending | ? WHERE id=?", params![k, id])?;
+                    }
+                    queued.insert(id, (i, sole, cal_key));
                 }
-                Some((id, _, _)) => {
+                Some((id, _, _, never, ko)) => {
+                    let id = *id;
                     // Changed file: the old title and cover stay until phase 2 has read it.
+                    let need = need | ko_want(*never, ko);
                     tx.execute("UPDATE books SET mtime=?, size=?, format=?, pending=? WHERE id=?", params![f.mtime, f.size, format_str(f.format), need, id])?;
                     if let Some(c) = cal {
                         Self::apply_calibre_update(&tx, id, &c.meta)?;
                     }
                     rep.updated += 1;
-                    queued.insert(id, (i, sole));
+                    queued.insert(id, (i, sole, cal_key));
                 }
                 None => {
-                    let m = provisional(&f.path, f.format, cal);
+                    let m = provisional(&root, &f.path, f.format, cal, level);
+                    let need = need | ko_want(true, &None);
                     let authors = serde_json::to_string(&m.authors).unwrap_or_else(|_| "[]".into());
                     let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".into());
                     tx.execute(
@@ -452,12 +615,12 @@ impl Inner {
                                 tags, m.language, format_str(f.format), t, need],
                     )?;
                     rep.added += 1;
-                    queued.insert(tx.last_insert_rowid(), (i, sole));
+                    queued.insert(tx.last_insert_rowid(), (i, sole, cal_key));
                 }
             }
         }
         let mut gone = Vec::new();
-        for (p, (id, _, _)) in &existing {
+        for (p, (id, ..)) in &existing {
             let path = Path::new(p);
             if !seen.contains(p) && !self.hidden.iter().any(|h| path.starts_with(h)) && !unreadable.iter().any(|u| path.starts_with(u)) {
                 tx.execute("DELETE FROM books WHERE id=?", [id])?;
@@ -476,9 +639,11 @@ impl Inner {
             let mut st = tx.prepare("SELECT id, pending FROM books WHERE pending != 0")?;
             for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
                 let (id, need) = r?;
-                if let Some(&(i, sole)) = queued.get(&id) {
-                    let f = &found[i];
-                    jobs.push((i, Job { id, path: f.path.clone(), format: f.format, mtime: f.mtime, size: f.size, need, root: root_of(&f.path), sole }));
+                if let Some((i, sole, cal_key)) = queued.get(&id) {
+                    let f = &found[*i];
+                    let root = root_of(&f.path);
+                    let level = levels.get(&root).copied().flatten();
+                    jobs.push((*i, Job { id, path: f.path.clone(), format: f.format, mtime: f.mtime, size: f.size, need, root, sole: *sole, cal_key: cal_key.clone(), level }));
                 }
             }
         }
@@ -588,6 +753,53 @@ impl Inner {
         let mut v: Vec<Book> = self.load_all()?.into_iter().filter(|b| b.tags.iter().any(|t| t == tag)).collect();
         v.sort_by(by_title);
         Ok(v)
+    }
+
+    pub fn folder(&self, dir: Option<&Path>) -> Result<Folder> {
+        let all = self.load_all()?;
+        let dir: Option<PathBuf> = match dir {
+            Some(d) => Some(d.to_path_buf()),
+            None => {
+                let mut roots: Vec<PathBuf> = std::iter::once(self.config.books_dir.clone())
+                    .chain(self.extra.iter().cloned())
+                    .filter(|r| !self.is_hidden(r))
+                    .collect();
+                roots.dedup();
+                let used: Vec<PathBuf> = roots.into_iter().filter(|r| all.iter().any(|b| b.path.starts_with(r))).collect();
+                if used.len() == 1 {
+                    used.into_iter().next()
+                } else {
+                    let folders = used
+                        .into_iter()
+                        .map(|r| FolderEntry {
+                            name: r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.to_string_lossy().into_owned()),
+                            count: all.iter().filter(|b| b.path.starts_with(&r)).count(),
+                            path: r,
+                        })
+                        .collect();
+                    return Ok(Folder { path: None, folders, books: Vec::new() });
+                }
+            }
+        };
+        let Some(dir) = dir else { return Ok(Folder { path: None, folders: Vec::new(), books: Vec::new() }) };
+        let mut subs: HashMap<String, usize> = HashMap::new();
+        let mut books = Vec::new();
+        for b in all {
+            let Ok(rel) = b.path.strip_prefix(&dir) else { continue };
+            let mut comps = rel.components();
+            let first = comps.next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+            match (first, comps.next()) {
+                (Some(_), None) => books.push(b),
+                (Some(f), Some(_)) => *subs.entry(f).or_default() += 1,
+                _ => {}
+            }
+        }
+        let mut folders: Vec<FolderEntry> =
+            subs.into_iter().map(|(name, count)| FolderEntry { path: dir.join(&name), name, count }).collect();
+        folders.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        let fname = |b: &Book| b.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        books.sort_by(|a, b| natural_cmp(&fname(a), &fname(b)).then(a.id.cmp(&b.id)));
+        Ok(Folder { path: Some(dir), folders, books })
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Book>> {

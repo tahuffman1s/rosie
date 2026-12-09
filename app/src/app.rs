@@ -61,6 +61,8 @@ pub enum Screen {
     SeriesBooks(String),
     /// The books of one Calibre collection / tag.
     CollectionBooks(String),
+    /// One folder of the card (`Library::folder`).
+    Folder(std::path::PathBuf),
     Reader(BookId),
     /// The table of contents of the open book.
     Contents(BookId),
@@ -83,10 +85,11 @@ pub enum View {
     Authors,
     Series,
     Collections,
+    Folders,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [View::Grid, View::List, View::Authors, View::Series, View::Collections];
+    pub const ALL: [View; 6] = [View::Grid, View::List, View::Authors, View::Series, View::Collections, View::Folders];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +107,7 @@ pub enum Msg {
     OpenAuthor(String),
     OpenSeries(String),
     OpenCollection(String),
+    OpenFolder(std::path::PathBuf),
     SeeAll,
     SetView(View),
     SetFilter(Filter),
@@ -432,6 +436,7 @@ impl App {
             Screen::Author(name) => screens::library::author_view(self, &name),
             Screen::SeriesBooks(name) => screens::library::series_view(self, &name),
             Screen::CollectionBooks(name) => screens::library::collection_view(self, &name),
+            Screen::Folder(dir) => screens::library::folder_view(self, &dir),
             Screen::Reader(_) => reader::view(self),
             Screen::Contents(_) => reader::contents_view(self),
             Screen::Search => search::view(self),
@@ -614,6 +619,10 @@ impl App {
             }
             Msg::OpenCollection(s) => {
                 self.push(Screen::CollectionBooks(s));
+                Change::Screen
+            }
+            Msg::OpenFolder(d) => {
+                self.push(Screen::Folder(d));
                 Change::Screen
             }
             Msg::SeeAll => {

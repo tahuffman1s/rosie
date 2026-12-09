@@ -16,6 +16,8 @@ pub struct Meta {
     pub series_index: Option<f64>,
     pub tags: Vec<String>,
     pub language: Option<String>,
+    /// Calibre's uuid of the book, when the file carries one (EPUB OPF identifier).
+    pub uuid: Option<String>,
 }
 
 impl Meta {
@@ -39,6 +41,9 @@ impl Meta {
         }
         if self.language.is_none() {
             self.language = lower.language;
+        }
+        if self.uuid.is_none() {
+            self.uuid = lower.uuid;
         }
     }
 }
@@ -88,12 +93,16 @@ pub(super) fn text(n: Node) -> Option<String> {
 
 // ---- Calibre ----
 
-/// One book of a `metadata.calibre` file.
+/// One book of a `metadata.calibre` file (or of a Calibre library's `metadata.db`).
 #[derive(Default, Clone, Debug)]
 pub struct CalEntry {
     pub meta: Meta,
     /// Base64 JPEG/PNG of the `thumbnail` entry, if it has one (decoded only when used).
     pub thumb_b64: Option<String>,
+    /// Calibre's book uuid.
+    pub uuid: Option<String>,
+    /// File size Calibre recorded, if any.
+    pub size: Option<u64>,
 }
 
 impl CalEntry {
@@ -109,8 +118,141 @@ impl CalEntry {
     }
 }
 
-/// A parsed `metadata.calibre`; keys are the absolute book paths.
-pub type CalMap = HashMap<PathBuf, CalEntry>;
+/// Folding for tolerant name matching: lower case, `\\` as `/`, accents and combining
+/// marks dropped (so NFC and NFD spellings of one name, and names differing only in
+/// case, fold the same). Not a full Unicode normalization: Latin letters are what file
+/// systems and Calibre disagree on in practice.
+pub fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let c = if c == '\\' { '/' } else { c };
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            continue;
+        }
+        match base_letter(c) {
+            Some(b) => out.push_str(b),
+            None => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// The base letters of a precomposed Latin letter (lower case), for `fold`.
+fn base_letter(c: char) -> Option<&'static str> {
+    const TABLE: &[(char, &str)] = &[
+        ('à', "a"), ('á', "a"), ('â', "a"), ('ã', "a"), ('ä', "a"), ('å', "a"), ('ā', "a"), ('ă', "a"), ('ą', "a"),
+        ('ç', "c"), ('ć', "c"), ('ĉ', "c"), ('ċ', "c"), ('č', "c"), ('ď', "d"),
+        ('è', "e"), ('é', "e"), ('ê', "e"), ('ë', "e"), ('ē', "e"), ('ĕ', "e"), ('ė', "e"), ('ę', "e"), ('ě', "e"),
+        ('ĝ', "g"), ('ğ', "g"), ('ġ', "g"), ('ģ', "g"), ('ĥ', "h"),
+        ('ì', "i"), ('í', "i"), ('î', "i"), ('ï', "i"), ('ĩ', "i"), ('ī', "i"), ('ĭ', "i"), ('į', "i"),
+        ('ĵ', "j"), ('ķ', "k"), ('ĺ', "l"), ('ļ', "l"), ('ľ', "l"),
+        ('ñ', "n"), ('ń', "n"), ('ņ', "n"), ('ň', "n"),
+        ('ò', "o"), ('ó', "o"), ('ô', "o"), ('õ', "o"), ('ö', "o"), ('ō', "o"), ('ŏ', "o"), ('ő', "o"),
+        ('ŕ', "r"), ('ŗ', "r"), ('ř', "r"), ('ś', "s"), ('ŝ', "s"), ('ş', "s"), ('š', "s"),
+        ('ţ', "t"), ('ť', "t"),
+        ('ù', "u"), ('ú', "u"), ('û', "u"), ('ü', "u"), ('ũ', "u"), ('ū', "u"), ('ŭ', "u"), ('ů', "u"), ('ű', "u"), ('ų', "u"),
+        ('ŵ', "w"), ('ý', "y"), ('ÿ', "y"), ('ŷ', "y"), ('ź', "z"), ('ż', "z"), ('ž', "z"),
+    ];
+    let mut l = c.to_lowercase();
+    let lc = l.next()?;
+    if l.next().is_some() || lc.is_ascii() {
+        return None;
+    }
+    TABLE.iter().find(|(k, _)| *k == lc).map(|(_, v)| *v)
+}
+
+/// Key for matching a book by title and first author when its path differs.
+pub fn title_author_key(title: &str, author: &str) -> String {
+    let squash = |s: &str| fold(s).chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    format!("{}\u{1}{}", squash(title), squash(author))
+}
+
+/// Parsed Calibre metadata of one folder: entries by absolute book path, with tolerant
+/// lookups (folded path, uuid, title + author) for books whose path differs from what
+/// Calibre recorded.
+#[derive(Default, Clone, Debug)]
+pub struct CalMap {
+    exact: HashMap<PathBuf, CalEntry>,
+    folded: HashMap<String, PathBuf>,
+    by_uuid: HashMap<String, PathBuf>,
+    /// title+author key -> paths (several when Calibre lists duplicates).
+    by_title: HashMap<String, Vec<PathBuf>>,
+}
+
+impl CalMap {
+    pub fn new() -> CalMap {
+        CalMap::default()
+    }
+
+    /// Adds an entry; an existing one under the same path is replaced.
+    pub fn insert(&mut self, path: PathBuf, e: CalEntry) {
+        self.folded.insert(fold(&path.to_string_lossy()), path.clone());
+        if let Some(u) = &e.uuid {
+            self.by_uuid.insert(u.trim().to_ascii_lowercase(), path.clone());
+        }
+        if let (Some(t), Some(a)) = (&e.meta.title, e.meta.authors.first()) {
+            let v = self.by_title.entry(title_author_key(t, a)).or_default();
+            if !v.contains(&path) {
+                v.push(path.clone());
+            }
+        }
+        self.exact.insert(path, e);
+    }
+
+
+
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.exact.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn get_exact(&self, path: &Path) -> Option<&CalEntry> {
+        self.exact.get(path)
+    }
+
+    /// The entry for `path`: exactly, else ignoring case, accents and NFC/NFD.
+    /// Returns the path Calibre recorded with it.
+    pub fn get(&self, path: &Path) -> Option<(&Path, &CalEntry)> {
+        if let Some((k, e)) = self.exact.get_key_value(path) {
+            return Some((k.as_path(), e));
+        }
+        let k = self.folded.get(&fold(&path.to_string_lossy()))?;
+        self.exact.get(k).map(|e| (k.as_path(), e))
+    }
+
+    pub fn by_uuid(&self, uuid: &str) -> Option<(&Path, &CalEntry)> {
+        let k = self.by_uuid.get(&uuid.trim().to_ascii_lowercase())?;
+        self.exact.get(k).map(|e| (k.as_path(), e))
+    }
+
+    /// Entries with this title and first author (folded).
+    pub fn by_title_author(&self, title: &str, author: &str) -> Vec<(&Path, &CalEntry)> {
+        self.by_title
+            .get(&title_author_key(title, author))
+            .map(|v| v.iter().filter_map(|k| self.exact.get(k).map(|e| (k.as_path(), e))).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Path, &CalEntry)> {
+        self.exact.iter().map(|(k, e)| (k.as_path(), e))
+    }
+
+    /// Adds `other`'s entries that this one lacks (this one wins).
+    pub fn merge_lower(&mut self, other: CalMap) {
+        for (k, e) in other.exact {
+            if self.get(&k).is_none() {
+                self.insert(k, e);
+            }
+        }
+    }
+}
 
 /// Largest `thumbnail` kept per book (base64 length); bigger ones are skipped.
 const MAX_THUMB_B64: usize = 400_000;
@@ -129,6 +271,30 @@ struct RawItem {
     device_collections: Option<serde_json::Value>,
     languages: Option<serde_json::Value>,
     thumbnail: Option<serde_json::Value>,
+    uuid: Option<serde_json::Value>,
+    size: Option<serde_json::Value>,
+    /// Category name -> items; a book's non-empty categories count as its collections.
+    user_categories: Option<serde_json::Value>,
+    /// Custom columns; a `#collections` (or `#collection`) one counts as collections.
+    user_metadata: Option<serde_json::Value>,
+}
+
+/// The values of a `#collections` custom column in `user_metadata`, if the book has one.
+fn custom_collections(um: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(um) = um.and_then(|v| v.as_object()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (k, col) in um {
+        let k = k.trim_start_matches('#').to_ascii_lowercase();
+        if k != "collections" && k != "collection" {
+            continue;
+        }
+        match col.get("#value#") {
+            Some(serde_json::Value::Array(a)) => out.extend(a.iter().filter_map(|x| x.as_str()).filter_map(clean)),
+            Some(serde_json::Value::String(s)) => out.extend(s.split(',').filter_map(clean)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Parses `dir/metadata.calibre` (`lpath`s are relative to `dir`). Empty when it is
@@ -159,11 +325,23 @@ pub fn parse_calibre(dir: &Path, data: &[u8]) -> CalMap {
             .unwrap_or_default()
     };
     let s = |v: &Option<serde_json::Value>| v.as_ref().unwrap_or(&none).as_str().and_then(clean);
+    // A number, or a number written as a string ("2", "1.5").
+    let num = |v: &serde_json::Value| v.as_f64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).filter(|x: &f64| x.is_finite());
     for it in items {
         let Some(lpath) = it.lpath.as_ref().and_then(|v| v.as_str()) else { continue };
-        // Tags, then the device collections Calibre keeps for the book (no duplicates).
+        // Tags, then the device collections Calibre keeps for the book, a collections
+        // column and user categories (no duplicates).
         let mut tags = strs(&it.tags);
-        for c in strs(&it.device_collections) {
+        let mut more = strs(&it.device_collections);
+        more.extend(custom_collections(it.user_metadata.as_ref()));
+        if let Some(uc) = it.user_categories.as_ref().and_then(|v| v.as_object()) {
+            for (name, items) in uc {
+                if items.as_array().is_some_and(|a| !a.is_empty()) {
+                    more.extend(clean(name));
+                }
+            }
+        }
+        for c in more {
             if !tags.contains(&c) {
                 tags.push(c);
             }
@@ -182,17 +360,20 @@ pub fn parse_calibre(dir: &Path, data: &[u8]) -> CalMap {
             title: s(&it.title),
             sort_title: s(&it.title_sort),
             authors: strs(&it.authors),
-            series_index: if series.is_some() { it.series_index.as_ref().and_then(|v| v.as_f64()) } else { None },
+            series_index: if series.is_some() { it.series_index.as_ref().and_then(num) } else { None },
             series,
             tags,
             language: strs(&it.languages).into_iter().next(),
+            uuid: None,
         };
         let rel = lpath.replace('\\', "/");
         let rel = rel.trim_start_matches('/');
-        if rel.split('/').any(|c| c == "..") {
+        if rel.is_empty() || rel.split('/').any(|c| c == "..") {
             continue;
         }
-        map.insert(dir.join(rel), CalEntry { meta: m, thumb_b64 });
+        let uuid = s(&it.uuid);
+        let size = it.size.as_ref().and_then(|v| v.as_u64());
+        map.insert(dir.join(rel), CalEntry { meta: m, thumb_b64, uuid, size });
     }
     map
 }
@@ -222,6 +403,19 @@ pub fn parse_opf(xml: &str) -> Option<Opf> {
                 }
             }
             "language" if m.language.is_none() => m.language = text(n),
+            "identifier" => {
+                // Calibre writes its uuid as <dc:identifier opf:scheme="calibre" id="calibre_id"> /
+                // id="uuid_id"; take one that looks like a uuid.
+                let scheme = n.attributes().find(|a| a.name() == "scheme").map(|a| a.value().to_ascii_lowercase());
+                let id = n.attribute("id").unwrap_or("").to_ascii_lowercase();
+                if let Some(t) = text(n) {
+                    let t = t.trim_start_matches("urn:uuid:").to_string();
+                    let looks = t.len() == 36 && t.chars().filter(|c| *c == '-').count() == 4 && t.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
+                    if looks && (scheme.as_deref() == Some("calibre") || id.contains("uuid") || id.contains("calibre")) {
+                        m.uuid = Some(t.to_ascii_lowercase());
+                    }
+                }
+            }
             "subject" => {
                 if let Some(t) = text(n) {
                     m.tags.push(t)
@@ -344,9 +538,8 @@ pub fn read_book(path: &Path, format: Format) -> Extracted {
         Format::Odt => more::read_odt(path),
         Format::Html => more::read_html(path),
         Format::Rtf => more::read_rtf(path),
-        Format::Txt | Format::Cbr | Format::Djvu => {
-            Some(Extracted { meta: Some(more::from_file_name(path)), cover: None })
-        }
+        // Nothing inside: the file and folder names (`heur`) describe them.
+        Format::Txt | Format::Cbr | Format::Djvu => Some(Extracted { meta: Some(Meta::default()), cover: None }),
         Format::Pdf => Some(Extracted { meta: Some(Meta::default()), cover: None }),
     };
     r.unwrap_or(Extracted { meta: None, cover: None })

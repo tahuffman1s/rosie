@@ -110,7 +110,12 @@ pub fn sources(root: Option<&Path>, mounted: bool) -> (Vec<PathBuf>, Vec<PathBuf
 /// folder the library adds itself). Not the SD card: nothing here is inside its mount.
 pub fn exclude_list(paths: &Paths) -> Vec<PathBuf> {
     let base = paths.data.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.data.clone());
-    vec![paths.data.clone(), paths.logos.clone(), paths.boot_assets.clone(), base.join("apps"), base.join("app-data")]
+    let mut v = vec![paths.data.clone(), paths.logos.clone(), paths.boot_assets.clone(), base.join("apps"), base.join("app-data")];
+    // The whole system folder (eros: `/mnt/ext1/eros`) unless the books folder is inside it.
+    if !paths.books.starts_with(&base) {
+        v.push(base);
+    }
+    v
 }
 
 /// The card's folders for the first scan, from the platform.

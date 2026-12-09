@@ -4,27 +4,6 @@ use super::meta::{clean, name_is, parse_xml, read_entry, text, Extracted, Meta};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-// ---- file names (TXT, CBR, DJVU) ----
-
-/// Title (and "Author - Title" split) from a file name.
-pub fn from_file_name(path: &Path) -> Meta {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let stem = stem.replace('_', " ");
-    let stem = stem.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut m = Meta::default();
-    match stem.split_once(" - ") {
-        Some((a, t)) if clean(a).is_some() && clean(t).is_some() => {
-            m.authors = vec![a.trim().to_string()];
-            m.title = clean(t);
-        }
-        _ => m.title = clean(&stem),
-    }
-    m
-}
-
 // ---- MOBI / AZW3 ----
 
 fn u16at(b: &[u8], o: usize) -> Option<usize> {

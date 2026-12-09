@@ -164,6 +164,27 @@ pub struct Group {
     pub count: usize,
 }
 
+/// A sub-folder in the Folders view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: PathBuf,
+    /// Books anywhere below it.
+    pub count: usize,
+}
+
+/// One folder of the card as the Folders view shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    /// The folder; `None` for the top, which lists the library roots when books are in
+    /// more than one (internal storage and an SD card), else the one root's contents.
+    pub path: Option<PathBuf>,
+    /// Sub-folders holding books, by name (numbers in names in numeric order).
+    pub folders: Vec<FolderEntry>,
+    /// Books directly in it, by file name (numbers in names in numeric order).
+    pub books: Vec<Book>,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
@@ -297,6 +318,12 @@ impl Library {
     /// Books with one tag, by sort title.
     pub fn by_tag(&self, tag: &str) -> Result<Vec<Book>> {
         self.inner.by_tag(tag)
+    }
+
+    /// The card's actual folders: `None` for the top (see `Folder::path`), else a folder
+    /// from an earlier `FolderEntry::path`. Only folders holding books are listed.
+    pub fn folder(&self, dir: Option<&Path>) -> Result<Folder> {
+        self.inner.folder(dir)
     }
 
     /// Case-insensitive substring match on title, authors, series and tags; by sort title.

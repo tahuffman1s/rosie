@@ -503,7 +503,7 @@ fn covers_come_from_the_library_or_a_placeholder() {
 fn library_lists_fill_their_pages() {
     let mut r = Rig::new();
     r.app.show(Screen::Root(Tab::Library));
-    for v in [View::Grid, View::List, View::Authors, View::Series, View::Collections] {
+    for v in [View::Grid, View::List, View::Authors, View::Series, View::Collections, View::Folders] {
         r.app.view = v;
         r.app.page = 0;
         r.app.redraw(&mut r.p, Change::Screen).unwrap();
@@ -535,4 +535,46 @@ fn search_results_and_contents_fill_their_pages() {
     r.app.push(Screen::Contents(id));
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
     crate::screens::check_fill(&mut r.app, &mut r.p);
+}
+
+#[test]
+fn folders_view_lists_folders_and_opens_one() {
+    let mut r = Rig::new();
+    r.app.show(Screen::Root(Tab::Library));
+    r.app.update(Msg::SetView(View::Folders));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    // Follow folders down from the top until one that holds books directly.
+    let mut f = r.app.lib.folder(None).unwrap();
+    assert!(!f.folders.is_empty() || !f.books.is_empty());
+    let mut opened = 0;
+    while f.books.is_empty() && !f.folders.is_empty() {
+        let e = f.folders[0].clone();
+        assert!(e.count > 0);
+        r.tap_msg(&Msg::OpenFolder(e.path.clone()));
+        assert_eq!(r.app.screen, Screen::Folder(e.path.clone()));
+        opened += 1;
+        f = r.app.lib.folder(Some(&e.path)).unwrap();
+    }
+    assert!(opened >= 1 && !f.books.is_empty());
+    // The books of the folder are tappable rows.
+    r.find(&Msg::Open(f.books[0].id));
+    // Back goes up one folder at a time, then to the Library tab on the Folders view.
+    for _ in 0..opened {
+        r.key(Key::Back);
+    }
+    assert_eq!(r.app.screen, Screen::Root(Tab::Library));
+    assert_eq!(r.app.view, View::Folders);
+}
+
+#[test]
+fn reader_starts_at_the_seeded_progress() {
+    let mut r = Rig::new();
+    let b = r.app.all(Sort::Title).iter().find(|b| b.status == Status::New).unwrap().id;
+    r.app.lib.set_progress(b, 0.5, "").unwrap();
+    assert!(r.app.lib.location(b).unwrap().map_or(true, |l| l.parse::<rosie_reader::Location>().is_err()));
+    r.app.update(Msg::Open(b));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    r.tap_msg(&Msg::Read(b));
+    let pages = r.app.reader.as_ref().unwrap().pages;
+    assert_eq!(r.page(), ((0.5f64 * pages as f64).floor() as usize).min(pages - 1));
 }

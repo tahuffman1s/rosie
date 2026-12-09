@@ -14,7 +14,7 @@ fn cover_h(w: u32) -> u32 {
     w * 3 / 2
 }
 
-const VIEW_NAMES: [&str; 5] = ["Grid", "List", "Authors", "Series", "Sets"];
+const VIEW_NAMES: [&str; 6] = ["Grid", "List", "Authors", "Series", "Sets", "Folders"];
 const FILTERS: [(&str, Filter); 4] = [("All", Filter::All), ("New", Filter::Unread), ("Reading", Filter::Reading), ("Finished", Filter::Finished)];
 const SORTS: [(&str, &str, Sort); 4] =
     [("Recent", "Recent", Sort::Recent), ("Title", "Title", Sort::Title), ("Author", "Author", Sort::Author), ("Date added", "Added", Sort::Added)];
@@ -63,6 +63,11 @@ fn book_grid(app: &mut App, books: &[Book], cw: u32) -> Paged<Msg> {
 }
 
 fn book_list(app: &mut App, books: &[Book], numbered: bool) -> Paged<Msg> {
+    let rows = book_rows(app, books, numbered);
+    paged_list(app).items(rows)
+}
+
+fn book_rows(app: &mut App, books: &[Book], numbered: bool) -> Vec<E> {
     let mut rows: Vec<E> = vec![];
     let n = books.len();
     for (k, b) in books.iter().enumerate() {
@@ -95,7 +100,7 @@ fn book_list(app: &mut App, books: &[Book], numbered: bool) -> Paged<Msg> {
         }
         rows.push(r.el());
     }
-    paged_list(app).items(rows)
+    rows
 }
 
 fn author_rows(app: &App, names: &[Group]) -> Paged<Msg> {
@@ -162,6 +167,36 @@ fn collection_rows(app: &mut App, list: &[Group]) -> Paged<Msg> {
     paged_list(app).items(rows)
 }
 
+/// What a folder shows: its sub-folders (at the top, library roots are named by where they
+/// are), then the books directly in it.
+fn folder_list(app: &mut App, f: &rosie_library::Folder) -> E {
+    let mut rows: Vec<E> = vec![];
+    let icon_of = Icon::named("folder");
+    for e in &f.folders {
+        let name = if f.path.is_none() {
+            if app.sd.on_sd(&e.path) { "SD card".to_string() } else { "Internal storage".to_string() }
+        } else {
+            e.name.clone()
+        };
+        let n = e.count;
+        let mut r = list_row(&name)
+            .title_style(BOOK_TITLE)
+            .subtitle(format!("{n} {}", if n == 1 { "book" } else { "books" }))
+            .trailing(Trailing::Chevron)
+            .on_tap(Msg::OpenFolder(e.path.clone()));
+        if let Some(i) = icon_of {
+            r = r.leading(icon(i).el());
+        }
+        rows.push(r.el());
+    }
+    let books = book_rows(app, &f.books, false);
+    rows.extend(books);
+    if rows.is_empty() {
+        return empty_note();
+    }
+    paged_list(app).items(rows).el()
+}
+
 /// The books of a collection: books of one series stay together in series order, the
 /// rest by sort title (a series sorts under its name).
 pub fn collection_books(app: &App, name: &str) -> Vec<Book> {
@@ -215,6 +250,10 @@ pub fn view(app: &mut App) -> E {
             let all = app.series();
             series_rows(app, &all).el()
         }
+        View::Folders => {
+            let f = app.lib.folder(None).unwrap_or(rosie_library::Folder { path: None, folders: vec![], books: vec![] });
+            folder_list(app, &f)
+        }
         View::Collections => {
             let all = app.lib.tags().unwrap_or_default();
             if all.is_empty() {
@@ -251,6 +290,15 @@ pub fn collection_view(app: &mut App, name: &str) -> E {
     let books = collection_books(app, name);
     let list = book_list(app, &books, false).el();
     let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(L as u32));
+    frame(app, body.el(), None, false)
+}
+
+/// One folder of the card: its name as header, sub-folders and books below.
+pub fn folder_view(app: &mut App, dir: &std::path::Path) -> E {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Folder".to_string());
+    let f = app.lib.folder(Some(dir)).unwrap_or(rosie_library::Folder { path: Some(dir.to_path_buf()), folders: vec![], books: vec![] });
+    let list = folder_list(app, &f);
+    let body = column(vec![header(&name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(L as u32));
     frame(app, body.el(), None, false)
 }
 

@@ -10,6 +10,7 @@
 
 use super::cover;
 use super::meta::{self, CalEntry, CalMap, Meta};
+use super::{calibredb, heur, koreader};
 use super::render;
 use crate::{Format, ThumbSizes};
 use rusqlite::{params, Connection};
@@ -23,6 +24,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub const META: i64 = 1;
 /// Cover thumbnails still to be made.
 pub const COVER: i64 = 2;
+/// A KOReader sidecar to read (to seed the progress of a book never opened in Rosie).
+pub const KOREADER: i64 = 4;
 
 /// Results are committed after this many books or this long, whichever comes first.
 const BATCH: usize = 16;
@@ -38,8 +41,14 @@ pub struct Job {
     pub need: i64,
     /// The library root holding the book (for Calibre's sidecars and `.covers`).
     pub root: PathBuf,
-    /// The only book in its folder (so the folder's `metadata.opf` / `cover.jpg` are its).
+    /// The only book in its folder (other formats of it aside), so the folder's
+    /// `metadata.opf` / `cover.jpg` are its.
     pub sole: bool,
+    /// The path Calibre recorded for the book when phase 1 matched it by a fallback
+    /// (moved or renamed file); `None` to look it up by its own path.
+    pub cal_key: Option<PathBuf>,
+    /// The folder level naming authors under this root (`heur::learn_author_level`).
+    pub level: Option<heur::Layout>,
 }
 
 pub struct Outcome {
@@ -51,6 +60,8 @@ pub struct Outcome {
     meta: Option<Meta>,
     /// `Some` when covers were done: the thumbnail paths, or `None` for no cover.
     thumbs: Option<Option<(PathBuf, PathBuf)>>,
+    /// `Some` when the KOReader sidecar was looked at: its state and stamp, if usable.
+    ko: Option<Option<(koreader::KoState, i64, String)>>,
 }
 
 #[derive(Default)]
@@ -86,41 +97,84 @@ pub fn stamp_str(s: Stamp) -> String {
     format!("{}:{}", s.0, s.1)
 }
 
-/// Parsed `metadata.calibre` files by folder, kept while the file's stamp is the same:
-/// the 10 MB file of a big card is parsed once, not at every scan or remount.
+/// The Calibre files a folder can hold: the device's `metadata.calibre` and a whole
+/// library's `metadata.db`.
+pub const CALIBRE_FILES: [&str; 2] = ["metadata.calibre", "metadata.db"];
+
+/// Stamp of a folder's Calibre files together; `None` when it has neither.
+pub fn sidecar_stamp(dir: &Path) -> Option<String> {
+    let st: Vec<Option<Stamp>> = CALIBRE_FILES.iter().map(|f| stamp(&dir.join(f))).collect();
+    if st.iter().all(|s| s.is_none()) {
+        return None;
+    }
+    Some(st.iter().map(|s| s.map(stamp_str).unwrap_or_default()).collect::<Vec<_>>().join("|"))
+}
+
+/// Parsed Calibre metadata by folder, kept while the files' stamps are the same: the
+/// 10 MB file of a big card is parsed once, not at every scan or remount.
 #[derive(Default)]
 pub struct CalCache {
-    maps: HashMap<PathBuf, (Stamp, Arc<CalMap>)>,
+    maps: HashMap<PathBuf, (String, Arc<CalMap>)>,
 }
 
 impl CalCache {
-    /// `dir/metadata.calibre`, parsed (from the cache when unchanged); `None` without one.
+    /// `dir`'s `metadata.calibre` (first) and `metadata.db`, parsed (from the cache when
+    /// unchanged); `None` without either.
     pub fn get(&mut self, dir: &Path) -> Option<Arc<CalMap>> {
-        let st = stamp(&dir.join("metadata.calibre"))?;
+        let st = sidecar_stamp(dir)?;
         if let Some((s, m)) = self.maps.get(dir) {
             if *s == st {
                 return Some(m.clone());
             }
         }
-        let m = Arc::new(meta::load_calibre_file(dir));
+        let mut m = meta::load_calibre_file(dir);
+        if dir.join("metadata.db").is_file() {
+            m.merge_lower(calibredb::load(dir));
+        }
+        let m = Arc::new(m);
         self.maps.insert(dir.to_path_buf(), (st, m.clone()));
         Some(m)
     }
 }
 
-/// Calibre's entry for a book under `root`: the root's `metadata.calibre` first, then the
-/// one of the root's sub-folder holding the book (a wireless-connection folder).
+/// The maps that can describe a book under `root`: the root's own first, then the one of
+/// the root's sub-folder holding the book (a wireless-connection folder, a library).
+fn maps_for(c: &mut CalCache, root: &Path, path: &Path) -> Vec<Arc<CalMap>> {
+    let mut v: Vec<Arc<CalMap>> = c.get(root).into_iter().collect();
+    if let Some(first) = path.strip_prefix(root).ok().and_then(|r| r.components().next()) {
+        let sub = root.join(first);
+        if sub != path {
+            v.extend(c.get(&sub));
+        }
+    }
+    v
+}
+
+/// Calibre's entry for a book under `root` (tolerant of case and accents in the path).
 pub fn cal_entry(cache: &Mutex<CalCache>, root: &Path, path: &Path) -> Option<CalEntry> {
     let mut c = cache.lock().unwrap();
-    if let Some(e) = c.get(root).and_then(|m| m.get(path).cloned()) {
-        return Some(e);
+    maps_for(&mut c, root, path).iter().find_map(|m| m.get(path).map(|(_, e)| e.clone()))
+}
+
+/// Calibre's entry for a book no path matched, from what its file says: the same uuid,
+/// else the same title and first author when that entry's own file is not there (the
+/// book was moved or renamed after Calibre sent it).
+fn cal_by_content(cache: &Mutex<CalCache>, root: &Path, path: &Path, m: &Meta) -> Option<CalEntry> {
+    let mut c = cache.lock().unwrap();
+    let maps = maps_for(&mut c, root, path);
+    drop(c);
+    if let Some(u) = &m.uuid {
+        if let Some(e) = maps.iter().find_map(|x| x.by_uuid(u).map(|(_, e)| e.clone())) {
+            return Some(e);
+        }
     }
-    let first = path.strip_prefix(root).ok()?.components().next()?;
-    let sub = root.join(first);
-    if sub == path {
-        return None;
+    let (t, a) = (m.title.as_deref()?, m.authors.first()?);
+    let hits: Vec<(PathBuf, CalEntry)> =
+        maps.iter().flat_map(|x| x.by_title_author(t, a)).map(|(k, e)| (k.to_path_buf(), e.clone())).collect();
+    match hits.as_slice() {
+        [(k, e)] if !k.is_file() => Some(e.clone()),
+        _ => None,
     }
-    c.get(&sub).and_then(|m| m.get(path).cloned())
 }
 
 pub struct Shared {
@@ -220,26 +274,33 @@ pub struct Ctx {
 
 /// Reads what the job needs. Touches no database.
 pub fn process(job: &Job, ctx: &Ctx, calibre: &Mutex<CalCache>) -> Outcome {
-    let mut out = Outcome { job: job.clone(), gone: false, failed: false, meta: None, thumbs: None };
+    let mut out = Outcome { job: job.clone(), gone: false, failed: false, meta: None, thumbs: None, ko: None };
     if !job.path.is_file() {
         out.gone = true;
         return out;
     }
-    let cal = cal_entry(calibre, &job.root, &job.path);
+    let mut cal = cal_entry(calibre, &job.root, job.cal_key.as_deref().unwrap_or(&job.path));
     let dir = job.path.parent().unwrap_or(&job.root);
     let mut embedded: Option<Option<Vec<u8>>> = None;
     if job.need & META != 0 {
-        // Calibre's metadata, then the folder's metadata.opf, then the book's own, then
-        // the file name.
+        // Calibre's metadata, then the book's own .opf (or its folder's metadata.opf),
+        // then what the file says, then its file and folder names.
         let ex = meta::read_book(&job.path, job.format);
         out.failed = ex.meta.is_none();
-        let mut m = cal.as_ref().map(|c| c.meta.clone()).unwrap_or_default();
-        if job.sole {
-            if let Some(o) = std::fs::read_to_string(dir.join("metadata.opf")).ok().and_then(|x| meta::parse_opf(&x)) {
-                m.fill_from(o.meta);
-            }
+        let own = ex.meta.unwrap_or_default();
+        if cal.is_none() {
+            cal = cal_by_content(calibre, &job.root, &job.path, &own);
         }
-        m.fill_from(ex.meta.unwrap_or_default());
+        let mut m = cal.as_ref().map(|c| c.meta.clone()).unwrap_or_default();
+        let opf = std::fs::read_to_string(job.path.with_extension("opf"))
+            .ok()
+            .or_else(|| if job.sole { std::fs::read_to_string(dir.join("metadata.opf")).ok() } else { None })
+            .and_then(|x| meta::parse_opf(&x));
+        if let Some(o) = opf {
+            m.fill_from(o.meta);
+        }
+        m.fill_from(own);
+        m.fill_from(heur::guess(&job.root, &job.path, job.format, job.level));
         let stem = job.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let title = m.title.take().unwrap_or(stem);
         if m.sort_title.is_none() {
@@ -268,6 +329,13 @@ pub fn process(job: &Job, ctx: &Ctx, calibre: &Mutex<CalCache>) -> Outcome {
             cover::make_thumbs(&b, dir, id, sizes)
         });
         out.thumbs = Some(thumbs);
+    }
+    if job.need & KOREADER != 0 {
+        out.ko = Some(koreader::sidecar_file(&job.path).and_then(|f| {
+            let st = stamp(&f).map(stamp_str)?;
+            let (k, mtime) = koreader::read(&job.path)?;
+            Some((k, mtime, st))
+        }));
     }
     out
 }
@@ -312,6 +380,24 @@ pub fn apply(conn: &mut Connection, outs: &[Outcome], thumbs_dir: &Path) -> rusq
                 }
             }
             n += k;
+        }
+        if let Some(ko) = &o.ko {
+            // Only for a book never opened in Rosie: its own reading state always wins.
+            if let Some((k, mtime, st)) = ko {
+                let finished = k.finished || k.percent.is_some_and(|p| p >= 0.999);
+                let p = if finished { 1.0 } else { k.percent.unwrap_or(0.0) };
+                if finished || p > 0.0 {
+                    let when = if *mtime > 0 { Some(*mtime) } else { k.modified };
+                    let status = if finished { 2 } else { 1 };
+                    n += tx.execute(
+                        "UPDATE books SET progress=?, status=?, last_read=COALESCE(?, added) \
+                         WHERE id=? AND mtime=? AND size=? AND last_read IS NULL AND loc IS NULL AND status=0",
+                        params![p as f64, status, when, j.id, j.mtime, j.size],
+                    )?;
+                }
+                tx.execute("UPDATE books SET ko=? WHERE id=?", params![st, j.id])?;
+            }
+            tx.execute("UPDATE books SET pending=pending & ~4 WHERE id=?", [j.id])?;
         }
         if n > 0 {
             changed.push(j.id);

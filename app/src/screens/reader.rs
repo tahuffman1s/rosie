@@ -111,7 +111,9 @@ pub fn open(app: &mut App, id: BookId) {
                     r.pages = doc.page_count().max(1);
                     r.toc = doc.toc().unwrap_or_default();
                     let loc = app.lib.location(id).ok().flatten().and_then(|s| s.parse::<Location>().ok());
-                    r.page = loc.and_then(|l| doc.page_of(&l).ok()).unwrap_or(0).min(r.pages - 1);
+                    // No saved place but progress (e.g. from a KOReader sidecar): start there.
+                    let seeded = ((b.progress as f64) * r.pages as f64).floor() as usize;
+                    r.page = loc.and_then(|l| doc.page_of(&l).ok()).unwrap_or(if b.progress > 0.0 { seeded } else { 0 }).min(r.pages - 1);
                     r.doc = Some(doc);
                     r.load(w, h);
                 }
