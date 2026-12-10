@@ -91,6 +91,11 @@ fn entry(lpath: &str, title: &str, authors: &[&str], file_size: u64) -> Value {
     })
 }
 
+/// Text fixtures are padded: the not-a-book filter drops tiny text files.
+fn pad(s: &str) -> String {
+    format!("{s}\n{}", " ".repeat(2500))
+}
+
 fn write_json(dir: &Path, name: &str, entries: &[Value]) {
     put(&dir.join(name), serde_json::to_string(entries).unwrap().as_bytes());
 }
@@ -138,7 +143,7 @@ fn card(with_json: bool) -> Env {
     // In no JSON entry: the learned Tag/Author layout must give the author.
     cbz(&f("Fantasy/Cy Poe/Unlisted (3) - Extra.cbz"), 4);
     for n in ["alpha", "beta", "gamma"] {
-        put(&f(&format!("Notes/{n}.txt")), format!("some text of {n}\n").as_bytes());
+        put(&f(&format!("Notes/{n}.txt")), pad(&format!("some text of {n}")).as_bytes());
     }
     // Odds a card has.
     put(&f("disk.img"), b"image");
@@ -540,7 +545,7 @@ fn metadata_db_library_with_two_formats_of_one_book() {
     let dir = e.books.join("Lib");
     let rel = "Ann Lee/Moon Garden (1)";
     epub(&dir.join(rel).join("Moon Garden - Ann Lee.epub"), "Embedded", &[], None);
-    put(&dir.join(rel).join("Moon Garden - Ann Lee.txt"), b"plain text version\n");
+    put(&dir.join(rel).join("Moon Garden - Ann Lee.txt"), pad("plain text version").as_bytes());
     put(&dir.join(rel).join("cover.jpg"), b"not really");
     let c = rusqlite::Connection::open(dir.join("metadata.db")).unwrap();
     c.execute_batch(

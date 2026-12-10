@@ -8,7 +8,7 @@
 //! next scan, and one that was finished is never read again while its (path, size, mtime)
 //! stays the same.
 
-use super::cover;
+use super::{cio, cover};
 use super::meta::{self, CalEntry, CalMap, Meta};
 use super::{calibredb, heur, koreader};
 use super::render;
@@ -16,7 +16,7 @@ use crate::{Format, ThumbSizes};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -187,7 +187,18 @@ pub struct Shared {
     pub calibre: Mutex<CalCache>,
     /// Books changed by the background thread, for `take_updated`.
     pub updated: Mutex<Vec<i64>>,
+    /// Book files found so far by a background listing, `NOT_LISTING` when none runs. The
+    /// phase-2 thread waits while it is set (the card has one head).
+    listing: AtomicUsize,
+    /// The set of visible books changed (`Library::take_changed`).
+    pub changed: AtomicBool,
+    /// The counts of the last finished listing (`Library::take_report`).
+    pub report: Mutex<Option<crate::ScanReport>>,
+    /// The phase-2 thread, started when there is work.
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+const NOT_LISTING: usize = usize::MAX;
 
 impl Shared {
     pub fn new() -> Shared {
@@ -199,6 +210,54 @@ impl Shared {
             base: Instant::now(),
             calibre: Mutex::new(CalCache::default()),
             updated: Mutex::new(Vec::new()),
+            listing: AtomicUsize::new(NOT_LISTING),
+            changed: AtomicBool::new(false),
+            report: Mutex::new(None),
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn listing(&self) -> Option<usize> {
+        Some(self.listing.load(Ordering::Relaxed)).filter(|n| *n != NOT_LISTING)
+    }
+
+    pub fn set_listing(&self, n: Option<usize>) {
+        self.listing.store(n.unwrap_or(NOT_LISTING), Ordering::Relaxed);
+    }
+
+    /// Starts the phase-2 thread if there is work and it is not running.
+    pub fn ensure_worker(self: &Arc<Self>, db: &Path, ctx: &Ctx) {
+        let mut w = self.worker.lock().unwrap();
+        if w.is_none() && !self.stopped() && self.queue.lock().unwrap().progress().is_some() {
+            let (shared, db, ctx) = (self.clone(), db.to_path_buf(), ctx.clone());
+            *w = std::thread::Builder::new().name("rosie-index".into()).spawn(move || run(shared, db, ctx)).ok();
+        }
+        self.notify();
+    }
+
+    /// Stops the phase-2 thread and waits for it (it closes its database connection).
+    pub fn join_worker(&self) {
+        self.stop();
+        let w = self.worker.lock().unwrap().take();
+        if let Some(w) = w {
+            let _ = w.join();
+        }
+    }
+
+    /// Queues one job at the front (a book the user just showed).
+    pub fn push_front(&self, job: Job) {
+        let mut q = self.queue.lock().unwrap();
+        q.jobs.retain(|j| j.id != job.id);
+        q.jobs.push_front(job);
+        self.cv.notify_all();
+    }
+
+    /// Forgets the queued job of a deleted book.
+    pub fn drop_job(&self, id: i64) {
+        let mut q = self.queue.lock().unwrap();
+        q.jobs.retain(|j| j.id != id);
+        if q.progress().is_none() {
+            q.done = 0;
         }
     }
 
@@ -220,7 +279,7 @@ impl Shared {
         self.cv.notify_all();
     }
 
-    fn stopped(&self) -> bool {
+    pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
@@ -281,7 +340,8 @@ pub fn process(job: &Job, ctx: &Ctx, calibre: &Mutex<CalCache>) -> Outcome {
     }
     let mut cal = cal_entry(calibre, &job.root, job.cal_key.as_deref().unwrap_or(&job.path));
     let dir = job.path.parent().unwrap_or(&job.root);
-    let mut embedded: Option<Option<Vec<u8>>> = None;
+    // The book's own cover, read only if nothing better is found (it stays unread otherwise).
+    let mut embedded: Option<Option<meta::CoverFn>> = None;
     if job.need & META != 0 {
         // Calibre's metadata, then the book's own .opf (or its folder's metadata.opf),
         // then what the file says, then its file and folder names.
@@ -292,9 +352,9 @@ pub fn process(job: &Job, ctx: &Ctx, calibre: &Mutex<CalCache>) -> Outcome {
             cal = cal_by_content(calibre, &job.root, &job.path, &own);
         }
         let mut m = cal.as_ref().map(|c| c.meta.clone()).unwrap_or_default();
-        let opf = std::fs::read_to_string(job.path.with_extension("opf"))
+        let opf = cio::read_to_string(&job.path.with_extension("opf"))
             .ok()
-            .or_else(|| if job.sole { std::fs::read_to_string(dir.join("metadata.opf")).ok() } else { None })
+            .or_else(|| if job.sole { cio::read_to_string(&dir.join("metadata.opf")).ok() } else { None })
             .and_then(|x| meta::parse_opf(&x));
         if let Some(o) = opf {
             m.fill_from(o.meta);
@@ -319,8 +379,8 @@ pub fn process(job: &Job, ctx: &Ctx, calibre: &Mutex<CalCache>) -> Outcome {
             .or_else(|| cover::wireless_cover(&job.root, &job.path))
             .or_else(|| cal.as_ref().and_then(|c| c.thumbnail()))
             .or_else(|| match embedded.take() {
-                Some(c) => c,
-                None => meta::read_book(&job.path, job.format).cover,
+                Some(c) => c.and_then(|read| read()),
+                None => meta::read_book(&job.path, job.format).cover.and_then(|read| read()),
             });
         let (dir, id, sizes) = (&ctx.thumbs_dir, job.id, ctx.sizes);
         let thumbs = bytes.and_then(|b| cover::make_thumbs(&b, dir, id, sizes)).or_else(|| {
@@ -423,9 +483,19 @@ fn lower_priority() {
     }
 }
 
+/// Lowers the calling thread's CPU priority (the card walk gives way to the UI).
+pub fn nice(n: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, n);
+    }
+    let _ = n;
+}
+
 pub fn open_conn(db: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(db)?;
-    conn.busy_timeout(Duration::from_secs(30))?;
+    conn.busy_timeout(Duration::from_secs(10))?;
     conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
     Ok(conn)
 }
@@ -468,6 +538,10 @@ pub fn run(shared: Arc<Shared>, db: PathBuf, ctx: Ctx) {
             if shared.stopped() {
                 flush(&mut conn, &mut batch);
                 return;
+            }
+            if shared.listing().is_some() {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             let now = shared.now_ms();
             let until = shared.hold_until.load(Ordering::Relaxed);

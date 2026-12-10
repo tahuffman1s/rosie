@@ -17,7 +17,7 @@ use rosie_ui::theme::*;
 use rosie_ui::widget::*;
 use rosie_ui::Rect;
 use rosie_ui::canvas::Canvas;
-use rosie_update::system::{self as sys, CheckOutcome, Downloaded, FetchedManifest, SystemError, SystemRelease, UpdateManifest};
+use rosie_update::system::{self as sys, BootPlan, CheckOutcome, Downloaded, FetchedManifest, InstallEvent, SystemError, SystemRelease, UpdateManifest};
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,9 @@ mod tests;
 pub const PREF_AUTO: &str = "update.auto";
 pub const PREF_LAST: &str = "update.last_check";
 pub const PREF_AVAILABLE: &str = "update.available";
+/// What the last check found about the kernel of the available release, decided the same way
+/// for automatic and manual checks (`eros-update boot-status`): "" none, "kernel", "migration".
+pub const PREF_AVAILABLE_BOOT: &str = "update.available_boot";
 /// The environment variable that points the check at another API (tests, mirrors).
 pub const API_ENV: &str = "ROSIE_EROS_API_BASE";
 /// Wait this long after starting before telling the boot loader the new system works.
@@ -51,8 +54,12 @@ pub trait Backend: Send + Sync {
     fn running_version(&self) -> Option<String>;
     fn check(&self, current: Option<&str>) -> sys::Result<CheckOutcome>;
     fn fetch_manifest(&self, release: &SystemRelease, staging: &Path) -> sys::Result<FetchedManifest>;
-    fn download(&self, m: &UpdateManifest, staging: &Path, progress: &mut dyn FnMut(u64, u64), cancel: &AtomicBool) -> sys::Result<Downloaded>;
-    fn install(&self, fetched: &FetchedManifest, dl: &Downloaded, progress: &mut dyn FnMut(u8)) -> sys::Result<()>;
+    /// Asks the device whether the release's boot package must be installed. `None`: the
+    /// updater on this device cannot say (old `eros-update`); use the manifest's `boot.changed`.
+    fn boot_plan(&self, fetched: &FetchedManifest) -> sys::Result<Option<BootPlan>>;
+    /// `want_boot`: also download the boot package.
+    fn download(&self, m: &UpdateManifest, want_boot: bool, staging: &Path, progress: &mut dyn FnMut(u64, u64), cancel: &AtomicBool) -> sys::Result<Downloaded>;
+    fn install(&self, fetched: &FetchedManifest, dl: &Downloaded, events: &mut dyn FnMut(InstallEvent)) -> sys::Result<()>;
     /// Marks the running system good when it is a trial boot; whether it did.
     fn confirm_good(&self) -> sys::Result<bool>;
     fn reboot(&self) -> sys::Result<()>;
@@ -74,11 +81,14 @@ impl Backend for Real {
     fn fetch_manifest(&self, r: &SystemRelease, staging: &Path) -> sys::Result<FetchedManifest> {
         sys::fetch_manifest(r, staging, env!("CARGO_PKG_VERSION"), rosie_update::RELEASE_PUBLIC_KEY)
     }
-    fn download(&self, m: &UpdateManifest, staging: &Path, progress: &mut dyn FnMut(u64, u64), cancel: &AtomicBool) -> sys::Result<Downloaded> {
-        sys::download_image(m, staging, progress, cancel)
+    fn boot_plan(&self, f: &FetchedManifest) -> sys::Result<Option<BootPlan>> {
+        sys::boot_status(Path::new(sys::EROS_UPDATE_BIN), &f.manifest_path, &f.sig_path)
     }
-    fn install(&self, f: &FetchedManifest, dl: &Downloaded, progress: &mut dyn FnMut(u8)) -> sys::Result<()> {
-        sys::install(Path::new(sys::EROS_UPDATE_BIN), &f.manifest_path, &f.sig_path, &dl.image, dl.boot.as_deref(), progress)
+    fn download(&self, m: &UpdateManifest, want_boot: bool, staging: &Path, progress: &mut dyn FnMut(u64, u64), cancel: &AtomicBool) -> sys::Result<Downloaded> {
+        sys::download_image(m, want_boot, staging, progress, cancel)
+    }
+    fn install(&self, f: &FetchedManifest, dl: &Downloaded, events: &mut dyn FnMut(InstallEvent)) -> sys::Result<()> {
+        sys::install(Path::new(sys::EROS_UPDATE_BIN), &f.manifest_path, &f.sig_path, &dl.image, dl.boot.as_deref(), events)
     }
     fn confirm_good(&self) -> sys::Result<bool> {
         sys::confirm_boot_good(Path::new(sys::BOOTCTL_BIN))
@@ -101,10 +111,13 @@ impl Backend for NoNetwork {
     fn fetch_manifest(&self, _: &SystemRelease, _: &Path) -> sys::Result<FetchedManifest> {
         Err(SystemError::Offline)
     }
-    fn download(&self, _: &UpdateManifest, _: &Path, _: &mut dyn FnMut(u64, u64), _: &AtomicBool) -> sys::Result<Downloaded> {
+    fn boot_plan(&self, _: &FetchedManifest) -> sys::Result<Option<BootPlan>> {
+        Ok(None)
+    }
+    fn download(&self, _: &UpdateManifest, _: bool, _: &Path, _: &mut dyn FnMut(u64, u64), _: &AtomicBool) -> sys::Result<Downloaded> {
         Err(SystemError::Offline)
     }
-    fn install(&self, _: &FetchedManifest, _: &Downloaded, _: &mut dyn FnMut(u8)) -> sys::Result<()> {
+    fn install(&self, _: &FetchedManifest, _: &Downloaded, _: &mut dyn FnMut(InstallEvent)) -> sys::Result<()> {
         Err(SystemError::Install("no system to update in the simulator".into()))
     }
     fn confirm_good(&self) -> sys::Result<bool> {
@@ -149,10 +162,13 @@ impl Phase {
 /// What the worker tells the UI.
 pub enum Ev {
     UpToDate,
-    Found { release: Box<SystemRelease>, fetched: Option<Box<FetchedManifest>> },
+    /// `plan`: what the device said about the boot package (None: not asked or old updater).
+    Found { release: Box<SystemRelease>, fetched: Option<Box<FetchedManifest>>, plan: Option<BootPlan> },
     Dl(u64, u64),
     Verifying,
     Inst(u8),
+    /// A step of `eros-update install` began (its name, e.g. `boot-write`).
+    Stage(String),
     Done,
     Cancelled,
     Err(SystemError),
@@ -179,6 +195,10 @@ pub struct Model {
     pub phase: Phase,
     pub release: Option<SystemRelease>,
     pub fetched: Option<FetchedManifest>,
+    /// The device's answer on the boot package; `None` falls back to `boot.changed`.
+    pub plan: Option<BootPlan>,
+    /// What the install is doing now (from the last known stage).
+    pub stage_text: Option<&'static str>,
     md: Option<Rc<RefCell<MarkdownView>>>,
     /// A line under the buttons (a paused download).
     pub notice: Option<String>,
@@ -213,6 +233,8 @@ impl Model {
             phase: Phase::Idle,
             release: None,
             fetched: None,
+            plan: None,
+            stage_text: None,
             md: None,
             notice: None,
             resuming: false,
@@ -232,21 +254,29 @@ impl Model {
         self.release.as_ref().map(|r| r.version.to_string()).unwrap_or_default()
     }
 
+    /// Whether the boot package (kernel) is installed too: the device's answer when there
+    /// is one, else what the release changed since the previous release.
     fn boot_changed(&self) -> bool {
-        self.fetched.as_ref().and_then(|f| f.manifest.boot.as_ref()).is_some_and(|b| b.changed)
+        boot_needed(self.fetched.as_ref(), self.plan.as_ref())
+    }
+
+    /// This install is the one-time switch to the A/B boot layout.
+    fn migration(&self) -> bool {
+        self.plan.as_ref().is_some_and(|p| p.needed && p.migration)
     }
 
     /// Bytes to download: the system image, plus the boot package when it changed.
     fn download_size(&self) -> Option<u64> {
         if let Some(f) = &self.fetched {
             let m = &f.manifest;
-            return Some(m.system.size + m.boot.as_ref().filter(|b| b.changed).map_or(0, |b| b.size));
+            return Some(m.system.size + m.boot.as_ref().filter(|_| self.boot_changed()).map_or(0, |b| b.size));
         }
         let r = self.release.as_ref()?;
         r.assets.iter().find(|a| a.name.contains("system") && a.size > 0).map(|a| a.size)
     }
 
-    fn set_release(&mut self, r: SystemRelease, f: Option<FetchedManifest>) {
+    fn set_release(&mut self, r: SystemRelease, f: Option<FetchedManifest>, plan: Option<BootPlan>) {
+        self.plan = plan;
         let notes = f.as_ref().map(|f| f.manifest.notes_md.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| r.notes_md.clone());
         let notes = if notes.trim().is_empty() { "No release notes.".to_string() } else { notes };
         self.md = Some(Rc::new(RefCell::new(MarkdownView::new(&notes))));
@@ -265,6 +295,27 @@ impl Model {
 
     pub fn wants_tick(&self) -> bool {
         self.job.is_some()
+    }
+}
+
+/// Whether an install of the fetched release includes the boot package (kernel): the device's
+/// answer (`boot-status`) when there is one, else the manifest's `boot.changed` (older updater).
+/// The one rule for manual and automatic checks.
+pub fn boot_needed(fetched: Option<&FetchedManifest>, plan: Option<&BootPlan>) -> bool {
+    match plan {
+        Some(p) => p.needed,
+        None => fetched.and_then(|f| f.manifest.boot.as_ref()).is_some_and(|b| b.changed),
+    }
+}
+
+/// The value stored in `PREF_AVAILABLE_BOOT` for a check result.
+fn boot_pref(fetched: Option<&FetchedManifest>, plan: Option<&BootPlan>) -> &'static str {
+    if !boot_needed(fetched, plan) {
+        ""
+    } else if plan.is_some_and(|p| p.migration) {
+        "migration"
+    } else {
+        "kernel"
     }
 }
 
@@ -327,9 +378,13 @@ fn start_check(app: &mut App, auto: bool) {
     spawn(u, auto, move |tx, _| {
         let ev = match be.check(cur.as_deref()) {
             Ok(CheckOutcome::UpToDate) => Ev::UpToDate,
-            Ok(CheckOutcome::Available(r)) if auto => Ev::Found { release: Box::new(r), fetched: None },
+            // automatic and manual checks ask the same questions: the signed manifest, then the
+            // device (boot-status), so what is offered never depends on how the check started
             Ok(CheckOutcome::Available(r)) => match be.fetch_manifest(&r, &staging) {
-                Ok(f) => Ev::Found { release: Box::new(r), fetched: Some(Box::new(f)) },
+                Ok(f) => match be.boot_plan(&f) {
+                    Ok(plan) => Ev::Found { release: Box::new(r), fetched: Some(Box::new(f)), plan },
+                    Err(e) => Ev::Err(e),
+                },
                 Err(e) => Ev::Err(e),
             },
             Err(e) => Ev::Err(e),
@@ -351,7 +406,9 @@ fn start_pipeline(app: &mut App) {
     u.resuming = has_partial(&u.staging);
     u.notice = None;
     u.last_draw = None;
-    let total = f.manifest.system.size + f.manifest.boot.as_ref().filter(|b| b.changed).map_or(0, |b| b.size);
+    u.stage_text = None;
+    let want_boot = u.boot_changed();
+    let total = f.manifest.system.size + f.manifest.boot.as_ref().filter(|_| want_boot).map_or(0, |b| b.size);
     u.phase = Phase::Downloading { done: 0, total };
     let (be, staging) = (u.backend.clone(), u.staging.clone());
     spawn(u, false, move |tx, cancel| {
@@ -363,15 +420,18 @@ fn start_pipeline(app: &mut App) {
                 let _ = tx2.send(Ev::Dl(d, t));
             }
         };
-        let dl = match be.download(&f.manifest, &staging, &mut prog, &cancel) {
+        let dl = match be.download(&f.manifest, want_boot, &staging, &mut prog, &cancel) {
             Ok(d) => d,
             Err(SystemError::Cancelled) => return drop(tx.send(Ev::Cancelled)),
             Err(e) => return drop(tx.send(Ev::Err(e))),
         };
         let _ = tx.send(Ev::Verifying);
         let tx3 = tx.clone();
-        let r = be.install(&f, &dl, &mut |n| {
-            let _ = tx3.send(Ev::Inst(n));
+        let r = be.install(&f, &dl, &mut |e| {
+            let _ = tx3.send(match e {
+                InstallEvent::Progress(n) => Ev::Inst(n),
+                InstallEvent::Stage(s) => Ev::Stage(s),
+            });
         });
         let _ = tx.send(match r {
             Ok(()) => Ev::Done,
@@ -573,16 +633,18 @@ pub fn apply(app: &mut App, ev: Ev, now: i64, fmt: &dyn Fn(i64) -> String) -> Op
         Ev::UpToDate => {
             app.prefs.set(PREF_LAST, now);
             app.prefs.remove(PREF_AVAILABLE);
+            app.prefs.remove(PREF_AVAILABLE_BOOT);
             if !auto {
                 app.settings.upd.phase = Phase::UpToDate;
             }
             on_screen.then_some(Change::Content)
         }
-        Ev::Found { release, fetched } => {
+        Ev::Found { release, fetched, plan } => {
             app.prefs.set(PREF_LAST, now);
             app.prefs.set(PREF_AVAILABLE, release.version.to_string());
+            app.prefs.set(PREF_AVAILABLE_BOOT, boot_pref(fetched.as_deref(), plan.as_ref()).to_string());
             if !auto {
-                app.settings.upd.set_release(*release, fetched.map(|f| *f));
+                app.settings.upd.set_release(*release, fetched.map(|f| *f), plan);
                 app.settings.upd.phase = Phase::Available;
                 app.page = 0;
             }
@@ -614,6 +676,17 @@ pub fn apply(app: &mut App, ev: Ev, now: i64, fmt: &dyn Fn(i64) -> String) -> Op
             }
             None
         }
+        Ev::Stage(name) => {
+            let u = &mut app.settings.upd;
+            match stage_text(&name) {
+                // Shown once the progress bar is up; the stage can come before it.
+                Some(t) if u.stage_text != Some(t) => {
+                    u.stage_text = Some(t);
+                    matches!(u.phase, Phase::Installing(_)).then_some(Change::Content)
+                }
+                _ => None,
+            }
+        }
         Ev::Done => {
             app.settings.upd.phase = Phase::Done;
             Some(Change::Content)
@@ -638,6 +711,21 @@ pub fn apply(app: &mut App, ev: Ev, now: i64, fmt: &dyn Fn(i64) -> String) -> Op
             Some(Change::Content)
         }
     }
+}
+
+/// What the install is doing, from a stage name of `eros-update install`; `None` for stages
+/// that keep the previous text.
+pub fn stage_text(stage: &str) -> Option<&'static str> {
+    Some(match stage {
+        "write" => "Writing the system",
+        "verify-written" => "Checking the system",
+        "boot-check" => "Checking the kernel package",
+        "boot-write" => "Writing the kernel",
+        "boot-verify" => "Checking the kernel",
+        "boot-selector" => "Installing the start-up chooser (one time)",
+        "boot-activate" | "activate" => "Finishing",
+        _ => return None,
+    })
 }
 
 fn pct(done: u64, total: u64) -> u8 {
@@ -672,6 +760,7 @@ pub fn friendly(e: &SystemError, now: i64, fmt: &dyn Fn(i64) -> String) -> Strin
         SystemError::Http(s) => format!("Could not reach the update server ({s})."),
         SystemError::Json(_) => "The update server sent something unexpected.".into(),
         SystemError::Install(s) => format!("The install failed: {s}. The current system is unchanged."),
+        SystemError::Unsupported(s) => format!("This update cannot be installed on this device: {}.", s.trim().trim_end_matches('.')),
         SystemError::Boot(s) => format!("Could not restart: {s}."),
         SystemError::Io(e) => format!("Disk error: {e}."),
         SystemError::Cancelled => "Cancelled.".into(),
@@ -720,7 +809,14 @@ pub fn view(app: &mut App) -> E {
         Phase::BootConfirm => boot_view(app),
         Phase::Downloading { done, total } => downloading_view(app, done, total),
         Phase::Verifying => progress_view(app, "Verifying", "Checking the download\u{2026}", None),
-        Phase::Installing(n) => progress_view(app, "Installing", "Writing the new system. Keep the device on and charged; do not remove the card.", Some(n)),
+        Phase::Installing(n) => {
+            let keep = "Keep the device on and charged; do not remove the card.";
+            let text = match app.settings.upd.stage_text {
+                Some(t) => format!("{t}. {keep}"),
+                None => format!("Writing the new system. {keep}"),
+            };
+            progress_view(app, "Installing", &text, Some(n))
+        }
         Phase::Done => done_view(app),
     }
 }
@@ -735,7 +831,11 @@ fn check_view(app: &mut App, phase: &Phase) -> E {
         Phase::Failed { msg, .. } => parts.push(pad(label(msg.clone(), BODY).lines(4).el())),
         _ => {
             if let Some(v) = known {
-                parts.push(pad(label(format!("eros {v} is available."), BODY).el()));
+                let k = match app.prefs.str(PREF_AVAILABLE_BOOT).unwrap_or("") {
+                    "" => "",
+                    _ => " It includes the kernel.",
+                };
+                parts.push(pad(label(format!("eros {v} is available.{k}"), BODY).lines(2).el()));
             }
         }
     }
@@ -827,7 +927,7 @@ fn available_view(app: &mut App) -> E {
     if let Some(n) = u.download_size() {
         let mut s = format!("Download: {}", size(n));
         if u.boot_changed() {
-            s.push_str(" (includes the boot loader)");
+            s.push_str(" (includes the kernel)");
         }
         parts.push(pad(label(s, BODY.color(INK_2)).lines(2).el()));
     }
@@ -850,12 +950,28 @@ fn available_view(app: &mut App) -> E {
     crate::screens::frame(app, col.el(), None, false)
 }
 
+/// Headline and body of the confirmation before the kernel is installed too.
+fn boot_copy(migration: bool) -> (&'static str, &'static str) {
+    if migration {
+        (
+            "This update also changes how eros starts (one time)",
+            "This one time, eros installs a small start-up chooser, so that later kernel updates can fall back by themselves. If the power is lost during that short step, the device may need to be recovered over USB with a computer.",
+        )
+    } else {
+        (
+            "This update also replaces the kernel",
+            "The new kernel is installed next to the current one, which is kept. If the new one does not start, the device goes back to the current one by itself after a few restarts. Each restart can take about 20 seconds.",
+        )
+    }
+}
+
 fn boot_view(app: &mut App) -> E {
     let u = &app.settings.upd;
     let low = battery_blocks(u.battery);
+    let (head, body) = boot_copy(u.migration());
     let mut parts = vec![
-        padding((S, MARGIN, 0, MARGIN), label("This update also replaces the boot loader", HEADLINE).lines(2).el()).el(),
-        pad(label("The boot loader is the small program that starts eros. If the power is lost while it is being replaced, the device may not start and would have to be recovered over USB with a computer.", BODY).lines(7).el()),
+        padding((S, MARGIN, 0, MARGIN), label(head, HEADLINE).lines(3).el()).el(),
+        pad(label(body, BODY).lines(8).el()),
         pad(label("Keep the device charged or plugged in until the update is finished. Do not turn it off.", BODY).lines(3).el()),
     ];
     match u.battery {

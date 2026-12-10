@@ -57,8 +57,10 @@ pub enum Msg {
     Airplane,
     /// Full GC16 refresh of the whole screen.
     Refresh,
-    /// Turn the UI by 180 degrees.
+    /// Turn the UI by 180 degrees (this also turns auto-rotate off: the lock).
     Rotate,
+    /// Auto-rotate on or off (`display.auto_rotate`).
+    AutoRotate,
     /// Reader text size, in points.
     Font(i32),
     Sleep,
@@ -119,10 +121,19 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             Ok(Change::Content)
         }
         Msg::Rotate => {
-            app.quick.rotated = !app.quick.rotated;
-            app.prefs.set("display.rotation", if app.quick.rotated { 180 } else { 0 });
-            app.force_full();
+            app.prefs.set(crate::orient::AUTO_PREF, false);
+            let on = !app.quick.rotated;
+            set_rotated(app, on);
             Ok(Change::Screen)
+        }
+        Msg::AutoRotate => {
+            app.quick.note = None;
+            let on = !crate::orient::auto_on(app);
+            app.prefs.set(crate::orient::AUTO_PREF, on);
+            if on && crate::orient::calib(app).is_none() {
+                app.quick.note = Some("Auto-rotate needs calibration: Settings, Developer, Orientation".into());
+            }
+            Ok(Change::Content)
         }
         // TODO: send `AppMsg::Typo(crate::typo::Msg::Size(d))` once the typo module has it.
         Msg::Font(d) => Ok(crate::screens::reader::text_size(app, d)),
@@ -132,6 +143,13 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             Ok(Change::Content)
         }
     }
+}
+
+/// Turn the UI to `rotated` (the Rotate tile and auto-rotate): saved, then a full redraw.
+pub fn set_rotated(app: &mut App, rotated: bool) {
+    app.quick.rotated = rotated;
+    app.prefs.set("display.rotation", if rotated { 180 } else { 0 });
+    app.force_full();
 }
 
 /// Applies the saved airplane mode (Wi-Fi off); called once before the first redraw.
@@ -221,6 +239,12 @@ pub fn overlay(app: &mut App, root: E) -> E {
         .flex(1, tile(Icon::TextLarger, "Text +", false, Msg::Font(1)))
         .flex(1, tile(Icon::Moon, "Sleep", false, Msg::Sleep))
         .flex(1, tile(Icon::Clock, "Date & time", false, Msg::DateTime));
+    let r3 = row(vec![])
+        .gap(M)
+        .flex(1, tile(Icon::Rotate, "Auto-rotate", crate::orient::auto_on(app), Msg::AutoRotate))
+        .flex(1, spacer_el())
+        .flex(1, spacer_el())
+        .flex(1, spacer_el());
     let mut col = column(vec![
         gap_px(S as u32),
         list_row("Frontlight")
@@ -234,6 +258,9 @@ pub fn overlay(app: &mut App, root: E) -> E {
         gap_px(M as u32),
         padding((0, MARGIN, 0, MARGIN), r2.el()).el(),
     ]);
+    if app.orient.has_accel {
+        col = col.push(gap_px(M as u32)).push(padding((0, MARGIN, 0, MARGIN), r3.el()).el());
+    }
     if let Some(n) = &q.note {
         col = col.push(padding((M, MARGIN, 0, MARGIN), label(n.clone(), BODY.color(INK_2)).el()).el());
     }

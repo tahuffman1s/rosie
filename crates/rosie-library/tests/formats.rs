@@ -70,6 +70,9 @@ fn zip_file(path: &Path, files: &[(&str, &[u8])]) {
         z.start_file(*n, SimpleFileOptions::default()).unwrap();
         z.write_all(d).unwrap();
     }
+    // Padding over the filter's 1 KiB floor for small documents.
+    z.start_file("padding.bin", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+    z.write_all(&[7u8; 1200]).unwrap();
     z.finish().unwrap();
 }
 
@@ -253,15 +256,16 @@ fn fbz_both_names() {
 #[test]
 fn html_rtf_txt() {
     let e = env();
-    std::fs::write(e.books.join("p.html"), "<!DOCTYPE html><html lang=\"fr\"><head><TITLE>\n Tom &amp; Jerry </TITLE><meta name=\"Author\" content='Hanna B.'><meta name=\"keywords\" content=\"cat, mouse\"></head><body>hi</body></html>").unwrap();
-    std::fs::write(e.books.join("q.htm"), "<html><body>no title</body></html>").unwrap();
-    std::fs::write(e.books.join("r.rtf"), "{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\info{\\title Caf\\'e9 Notes}{\\author Cy Poe}}\\pard hello\\par}").unwrap();
+    std::fs::write(e.books.join("p.html"), format!("<!DOCTYPE html><html lang=\"fr\"><head><TITLE>\n Tom &amp; Jerry </TITLE><meta name=\"Author\" content='Hanna B.'><meta name=\"keywords\" content=\"cat, mouse\"></head><body>hi</body></html>{}", " ".repeat(1200))).unwrap();
+    std::fs::write(e.books.join("q.htm"), format!("<html><body>no title</body></html>{}", " ".repeat(1200))).unwrap();
+    let rtf = "{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\info{\\title Caf\\'e9 Notes}{\\author Cy Poe}}\\pard hello\\par}";
+    std::fs::write(e.books.join("r.rtf"), rtf.to_string() + &" ".repeat(1200)).unwrap();
     std::fs::write(
         e.books.join("Ursula_K_Le_Guin - The_Dispossessed.txt"),
-        "text",
+        " ".repeat(2500),
     )
     .unwrap();
-    std::fs::write(e.books.join("plain_name.txt"), "text").unwrap();
+    std::fs::write(e.books.join("plain_name.txt"), " ".repeat(2500)).unwrap();
     let (lib, r) = scan(&e);
     assert_eq!((r.added, r.failed), (5, 0));
     let h = one(&lib, "Tom & Jerry");
@@ -363,7 +367,8 @@ fn pdf_cover_is_first_page() {
     let e = env();
     std::fs::write(
         e.books.join("paper.pdf"),
-        b"%PDF-1.1\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n",
+        // A comment line pads it over the filter's 1 KiB floor.
+        [&b"%PDF-1.1\n%"[..], &[b'x'; 1200][..], &b"\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n"[..]].concat(),
     )
     .unwrap();
     let (lib, _) = scan(&e);
@@ -381,7 +386,7 @@ fn exclude_and_hidden_folders() {
             e.books
                 .join(d)
                 .join(format!("{}.txt", d.replace(['/', '.'], "_"))),
-            "x",
+            " ".repeat(2500),
         )
         .unwrap();
     }

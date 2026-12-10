@@ -113,12 +113,12 @@ pub fn fixture(root: &Path, n: usize) -> Fixture {
         let path = dir.join(format!("{stem}.{ext}"));
         match ext {
             "epub" => write_epub(&path, &title, &author, &small_cover),
-            "pdf" => std::fs::write(&path, PDF).unwrap(),
+            "pdf" => std::fs::write(&path, [&b"%PDF-1.1\n%"[..], &[b'x'; 1200][..], &b"\n"[..], &PDF[9..]].concat()).unwrap(),
             "cbz" => write_zip(
                 &path,
                 &[("000.jpg", &big), ("001.jpg", &page), ("002.jpg", &page), ("003.jpg", &page)],
             ),
-            _ => std::fs::write(&path, format!("{title} by {author}\n\nOnce upon a time.\n")).unwrap(),
+            _ => std::fs::write(&path, format!("{title} by {author}\n\nOnce upon a time.\n{}", " ".repeat(1200))).unwrap(),
         }
         if i % 5 == 0 {
             std::fs::write(dir.join(format!("{stem}.jpg")), &small_cover).unwrap();
@@ -180,6 +180,24 @@ fn wait_idle(lib: &Library, limit: std::time::Duration) {
     }
 }
 
+/// Waits until the background listing is over (phase 2 may still run); panics after `limit`.
+fn wait_listed(lib: &Library, limit: std::time::Duration) {
+    let t = Instant::now();
+    while lib.indexing().is_some_and(|i| i.listing.is_some()) {
+        assert!(t.elapsed() < limit, "listing still busy after {limit:?}: {:?}", lib.indexing());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `scan_background` returns at once with a zero report; this waits for the listing and
+/// returns its real report.
+fn list_bg(lib: &mut Library) -> ScanReport {
+    let r = lib.scan_background().unwrap();
+    assert_eq!(r, ScanReport::default());
+    wait_listed(lib, std::time::Duration::from_secs(120));
+    lib.take_report().expect("a finished listing has a report")
+}
+
 /// The card as an extra root (like the SD card on the device), the internal books folder empty.
 fn card_config(tmp: &Path) -> (Config, PathBuf) {
     let internal = tmp.join("internal");
@@ -211,17 +229,19 @@ fn run(n: usize) {
     let tmp2 = tempfile::tempdir().unwrap();
     let mut lib = Library::open(config(&root, tmp2.path())).unwrap();
     let t = Instant::now();
-    let r = lib.scan_background().unwrap();
+    lib.scan_background().unwrap();
+    let ret = t.elapsed();
+    let r = list_bg(&mut lib);
     let p1 = t.elapsed();
     let listed = lib.all(Sort::Title).unwrap().len();
-    eprintln!("n={n}: phase 1 {p1:?} ({r:?}), {listed} books listed, {:?}", lib.indexing());
+    eprintln!("n={n}: scan_background returned {ret:?}, listing done {p1:?} ({r:?}), {listed} books listed, {:?}", lib.indexing());
     wait_idle(&lib, std::time::Duration::from_secs(600));
     eprintln!("n={n}: phase 2 done {:?} after the start", t.elapsed());
     drop(lib);
     // A new process (empty metadata.calibre cache), nothing changed.
     let mut lib = Library::open(config(&root, tmp2.path())).unwrap();
     let t = Instant::now();
-    let r = lib.scan_background().unwrap();
+    let r = list_bg(&mut lib);
     eprintln!("n={n}: restart rescan {:?} ({r:?}), indexing {:?}", t.elapsed(), lib.indexing());
 }
 
@@ -243,10 +263,12 @@ fn phase1_lists_the_card_fast() {
     // Keep the background thread out of the measurement.
     lib.hold_background(std::time::Duration::from_secs(60));
     let t = Instant::now();
-    let r = lib.scan_background().unwrap();
-    let took = t.elapsed();
-    // Debug build on the host; release is ~10x faster.
-    assert!(took < std::time::Duration::from_secs(5), "phase 1 took {took:?}");
+    lib.scan_background().unwrap();
+    // Returns at once: the walk is on a background thread.
+    assert!(t.elapsed() < std::time::Duration::from_millis(500), "scan_background blocked {:?}", t.elapsed());
+    wait_listed(&lib, std::time::Duration::from_secs(120));
+    let r = lib.take_report().unwrap();
+    assert!(lib.take_report().is_none());
     assert_eq!(r.added, 300);
     let all = lib.all(Sort::Title).unwrap();
     assert_eq!(all.len(), 300);
@@ -255,7 +277,7 @@ fn phase1_lists_the_card_fast() {
     assert_eq!(first.title, "Title 0000");
     assert_eq!(first.authors, ["Author 000"]);
     assert!(all.iter().all(|b| b.cover_thumb.is_none()));
-    assert_eq!(lib.indexing(), Some(Indexing { done: 0, total: 300 }));
+    assert_eq!(lib.indexing(), Some(Indexing { done: 0, total: 300, listing: None }));
 }
 
 /// Background indexing finishes; an eject keeps its results, a remount redoes nothing, and
@@ -271,7 +293,7 @@ fn remount_does_not_reindex() {
     write_epub(&extra, "Embedded Title", "Emb Author", &noisy_jpeg(60, 90, 3, 10));
     let mut lib = Library::open(cfg.clone()).unwrap();
     lib.set_sources(vec![sd.clone()], vec![]);
-    lib.scan_background().unwrap();
+    list_bg(&mut lib);
     wait_idle(&lib, std::time::Duration::from_secs(310));
     let all = lib.all(Sort::Title).unwrap();
     assert_eq!(all.len(), 31);
@@ -286,20 +308,20 @@ fn remount_does_not_reindex() {
 
     // Eject: hidden, kept.
     lib.set_sources(vec![], vec![sd.clone()]);
-    let r = lib.scan_background().unwrap();
+    let r = list_bg(&mut lib);
     assert_eq!((r.added, r.removed), (0, 0));
     assert!(lib.all(Sort::Title).unwrap().is_empty());
     // Remount: back at once, nothing to do.
     lib.set_sources(vec![sd.clone()], vec![]);
     assert_eq!(lib.all(Sort::Title).unwrap().len(), 31);
-    let r = lib.scan_background().unwrap();
+    let r = list_bg(&mut lib);
     assert_eq!((r.added, r.updated, r.removed, r.unchanged), (0, 0, 0, 31));
     assert_eq!(lib.indexing(), None);
     // Also after a restart (the metadata.calibre cache is empty then).
     drop(lib);
     let mut lib = Library::open(cfg.clone()).unwrap();
     lib.set_sources(vec![sd.clone()], vec![]);
-    let r = lib.scan_background().unwrap();
+    let r = list_bg(&mut lib);
     assert_eq!((r.added, r.updated, r.unchanged), (0, 0, 31));
     assert_eq!(lib.indexing(), None);
     assert_eq!(std::fs::metadata(&thumb).unwrap().modified().unwrap(), thumb_time);
@@ -311,20 +333,20 @@ fn remount_does_not_reindex() {
     fixture(&sd, 30);
     let mut lib = Library::open(cfg.clone()).unwrap();
     lib.set_sources(vec![sd.clone()], vec![]);
-    lib.scan_background().unwrap();
+    list_bg(&mut lib);
     let t = Instant::now();
     while lib.indexing().is_some_and(|i| i.done < 5) {
         assert!(t.elapsed() < std::time::Duration::from_secs(120));
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     lib.set_sources(vec![], vec![sd.clone()]);
-    lib.scan_background().unwrap();
+    list_bg(&mut lib);
     // Let a book in flight finish.
     wait_idle(&lib, std::time::Duration::from_secs(120));
     let done_before = lib.take_updated().len();
     assert!(done_before >= 5 && done_before < 30, "{done_before}");
     lib.set_sources(vec![sd.clone()], vec![]);
-    lib.scan_background().unwrap();
+    list_bg(&mut lib);
     let left = lib.indexing().unwrap();
     assert_eq!(left.total, 30 - done_before);
     wait_idle(&lib, std::time::Duration::from_secs(300));

@@ -1,5 +1,5 @@
 //! Drives the app through scripted touch and key events on the simulated panel.
-use crate::app::{App, Msg, Screen, Tab, View};
+use crate::app::{App, Filter, Layout, Msg, Screen, Tab, View};
 use crate::mock;
 use rosie_library::{BookId, Sort, Status};
 use rosie_platform::sim::{self, SimHandle};
@@ -142,7 +142,7 @@ fn flow() {
     // Library tab.
     r.tap(309, 1150);
     assert_eq!(r.app.screen, Screen::Root(Tab::Library));
-    assert_eq!(r.app.view, View::Grid);
+    assert_eq!(r.app.view, View::Books);
     assert!(is_full_grey(&r.last()));
 
     // Swipe left: page 2.
@@ -185,7 +185,8 @@ fn pressed_feedback_comes_first() {
     r.down(btn.x + 20, btn.y + 20);
     assert_eq!(r.refreshes(), n + 1);
     let a2 = r.last();
-    assert_eq!((a2.rect, a2.waveform), (btn, Waveform::A2));
+    // The fast two-level mode (A2 where the panel has none).
+    assert_eq!((a2.rect, a2.waveform), (btn, Waveform::Fast));
     // The button is inverted on the panel.
     let px = r.st.borrow().screen[((btn.y + 20) as u32 * 825 + btn.x as u32 + 4) as usize];
     assert_eq!(px, 255, "primary button (black) shows inverted");
@@ -247,21 +248,40 @@ fn settings_slider_and_toggle() {
 }
 
 #[test]
-fn library_sort_sheet_and_mark_finished() {
+fn library_options_sheet_and_mark_finished() {
     let mut r = Rig::new();
     r.tap(309, 1150);
-    r.tap_msg(&Msg::OpenSort);
-    assert!(r.app.sort_open);
+    r.tap_msg(&Msg::OpenOptions);
+    assert!(r.app.shelf.options);
+    // Choices apply at once and the sheet stays for the next one.
     r.tap_msg(&Msg::SetSort(Sort::Title));
-    assert!(!r.app.sort_open);
+    assert!(r.app.shelf.options);
     assert_eq!(r.app.sort, Sort::Title);
-    // Tapping outside closes without a selection.
-    r.tap_msg(&Msg::OpenSort);
+    r.tap_msg(&Msg::SetFilter(Filter::Reading));
+    assert_eq!(r.app.filter, Filter::Reading);
+    assert!(r.app.shelf_books().iter().all(|b| b.status == Status::Reading));
+    r.tap_msg(&Msg::SetLayout(Layout::List));
+    assert_eq!(r.app.layout, Layout::List);
+    r.tap_msg(&Msg::SetFilter(Filter::All));
+    r.tap_msg(&Msg::SetView(View::Authors));
+    assert_eq!(r.app.view, View::Authors);
+    // Show, sort and layout are about books: the sheet leaves them out for groups.
+    assert!(r.find_all(|m| matches!(m, Msg::SetSort(_) | Msg::SetFilter(_) | Msg::SetLayout(_))).is_empty());
+    r.tap_msg(&Msg::SetView(View::Books));
+    // Tapping outside closes without another choice.
     r.tap(400, 150);
-    assert!(!r.app.sort_open);
+    assert!(!r.app.shelf.options);
     assert_eq!(r.app.sort, Sort::Title);
+    // The back key closes it too.
+    r.tap_msg(&Msg::OpenOptions);
+    r.key(Key::Back);
+    assert!(!r.app.shelf.options);
+    assert_eq!(r.app.screen, Screen::Root(Tab::Library));
 
     // Details: mark as finished toggles.
+    r.app.update(Msg::SetLayout(Layout::Covers));
+    r.app.page = 0;
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
     r.tap(100, 400);
     let Screen::Details(id) = r.app.screen.clone() else { panic!("{:?}", r.app.screen) };
     r.tap_msg(&Msg::ToggleFinished(id));
@@ -300,7 +320,9 @@ fn long_press_with_virtual_time() {
     let t = r.t;
     r.st.borrow_mut().script.push_back(vec![touch(TouchPhase::Down, 100, 400, t)]);
     r.run();
-    assert!(matches!(r.app.screen, Screen::Details(_)), "{:?}", r.app.screen);
+    // A long press on a cover opens the book's action sheet (a tap would open the book).
+    assert!(matches!(r.app.screen, Screen::Root(Tab::Library)), "{:?}", r.app.screen);
+    assert!(r.app.shelf.menu.is_some());
 }
 
 fn open_current(r: &mut Rig) -> BookId {
@@ -503,15 +525,16 @@ fn covers_come_from_the_library_or_a_placeholder() {
 fn library_lists_fill_their_pages() {
     let mut r = Rig::new();
     r.app.show(Screen::Root(Tab::Library));
-    for v in [View::Grid, View::List, View::Authors, View::Series, View::Collections, View::Folders] {
+    for (v, l) in [(View::Books, Layout::Covers), (View::Books, Layout::List), (View::Authors, Layout::Covers), (View::Series, Layout::Covers), (View::Collections, Layout::Covers), (View::Folders, Layout::Covers)] {
         r.app.view = v;
+        r.app.layout = l;
         r.app.page = 0;
         r.app.redraw(&mut r.p, Change::Screen).unwrap();
         if r.app.paged.get().is_none() {
             continue;
         }
         let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
-        if v == View::Grid || v == View::List {
+        if v == View::Books {
             assert!(pages >= 2, "{v:?}: {pages} pages");
         }
     }
@@ -577,4 +600,284 @@ fn reader_starts_at_the_seeded_progress() {
     r.tap_msg(&Msg::Read(b));
     let pages = r.app.reader.as_ref().unwrap().pages;
     assert_eq!(r.page(), ((0.5f64 * pages as f64).floor() as usize).min(pages - 1));
+}
+
+// ------------------------------------------------------------------ Library actions
+
+use crate::shelf::Msg as Sh;
+
+impl Rig {
+    /// Hold a finger at (x, y) until the long press fires.
+    fn long_press(&mut self, x: i32, y: i32) {
+        self.t += 300;
+        let t = self.t;
+        self.st.borrow_mut().script.push_back(vec![touch(TouchPhase::Down, x, y, t)]);
+        self.run();
+        self.up(x, y);
+    }
+    /// The first book control on screen: its id and the middle of its rect.
+    fn first_book(&self) -> (BookId, i32, i32) {
+        let (m, r) = self.find_all(|m| matches!(m, Msg::Open(_))).into_iter().next().expect("a book on screen");
+        let Msg::Open(id) = m else { unreachable!() };
+        (id, r.x + r.w as i32 / 2, r.y + r.h as i32 / 2)
+    }
+    fn redraw(&mut self) {
+        self.app.redraw(&mut self.p, Change::Content).unwrap();
+    }
+}
+
+#[test]
+fn long_press_opens_the_action_sheet_on_every_book_list() {
+    let mut r = Rig::new();
+    let lib = |r: &mut Rig| r.app.show(Screen::Root(Tab::Library));
+    // Covers, then the list.
+    for layout in [Layout::Covers, Layout::List] {
+        lib(&mut r);
+        r.app.layout = layout;
+        r.redraw();
+        let (id, x, y) = r.first_book();
+        r.long_press(x, y);
+        assert_eq!(r.app.shelf.menu, Some(id), "{layout:?}");
+        assert_eq!(r.app.screen, Screen::Root(Tab::Library), "a long press does not open the book");
+        // The sheet offers the actions; a tap outside closes it.
+        for m in [Msg::Open(id), Msg::ToggleFinished(id), Msg::Shelf(Sh::Hide(id)), Msg::Shelf(Sh::AskDelete(id))] {
+            r.find(&m);
+        }
+        r.tap(400, 100);
+        assert_eq!(r.app.shelf.menu, None);
+    }
+    // An author's books, a series, a folder and search results.
+    let author = r.app.authors()[0].name.clone();
+    r.app.show(Screen::Author(author));
+    r.redraw();
+    let (id, x, y) = r.first_book();
+    r.long_press(x, y);
+    assert_eq!(r.app.shelf.menu, Some(id));
+    r.app.show(Screen::SeriesBooks("Earthsea Cycle".into()));
+    r.redraw();
+    let (id, x, y) = r.first_book();
+    r.long_press(x, y);
+    assert_eq!(r.app.shelf.menu, Some(id));
+    r.app.show(Screen::Search);
+    r.app.search.kb_open = false;
+    r.app.search.query = "a".into();
+    crate::screens::search::refresh(&mut r.app);
+    r.redraw();
+    let (id, x, y) = r.first_book();
+    r.long_press(x, y);
+    assert_eq!(r.app.shelf.menu, Some(id));
+}
+
+/// The first book's path and id on the Library screen, the sheet open on it.
+fn menu_on_first(r: &mut Rig) -> (BookId, std::path::PathBuf) {
+    r.app.show(Screen::Root(Tab::Library));
+    r.app.layout = Layout::List;
+    r.redraw();
+    let (id, x, y) = r.first_book();
+    r.long_press(x, y);
+    assert_eq!(r.app.shelf.menu, Some(id));
+    (id, r.app.lib.book(id).unwrap().path)
+}
+
+#[test]
+fn delete_asks_first_and_cancel_keeps_the_file() {
+    let mut r = Rig::new();
+    let (id, path) = menu_on_first(&mut r);
+    // "Delete..." only asks; nothing is removed by one tap.
+    r.tap_msg(&Msg::Shelf(Sh::AskDelete(id)));
+    assert_eq!(r.app.shelf.confirm, Some(id));
+    assert!(path.exists() && r.app.book(id).is_some());
+    // The confirmation names the book, says where it goes from and offers Cancel and Delete.
+    r.find(&Msg::Shelf(Sh::CancelDelete));
+    r.find(&Msg::Shelf(Sh::Delete(id)));
+    // Tapping outside, or Back, cancels too.
+    r.tap(400, 100);
+    assert!(r.app.shelf.confirm.is_none() && path.exists());
+    r.app.update(Msg::Shelf(Sh::AskDelete(id)));
+    r.redraw();
+    r.tap_msg(&Msg::Shelf(Sh::CancelDelete));
+    assert!(r.app.shelf.confirm.is_none() && r.app.shelf.menu.is_none());
+    assert!(path.exists(), "cancel keeps the file");
+    assert!(r.app.all(Sort::Recent).iter().any(|b| b.id == id), "and the entry");
+}
+
+/// Needs the engine's `delete`.
+#[test]
+fn delete_removes_the_file_and_the_entry() {
+    let mut r = Rig::new();
+    let (id, path) = menu_on_first(&mut r);
+    let before = r.app.all(Sort::Recent).len();
+    r.tap_msg(&Msg::Shelf(Sh::AskDelete(id)));
+    let n = r.refreshes();
+    r.tap_msg(&Msg::Shelf(Sh::Delete(id)));
+    assert!(!path.exists(), "the file is gone");
+    assert!(r.app.shelf.notice.is_none(), "{:?}", r.app.shelf.notice);
+    assert_eq!(r.app.all(Sort::Recent).len(), before - 1);
+    assert!(r.app.all(Sort::Recent).iter().all(|b| b.id != id));
+    assert!(!r.app.shelf.any());
+    assert_eq!(r.app.screen, Screen::Root(Tab::Library));
+    // A content update, not a full refresh.
+    assert!(r.refreshes() > n && !is_full_grey(&r.last()), "{:?}", r.last());
+}
+
+/// Needs the engine's `delete` (an error leaves everything as it was).
+#[test]
+fn delete_failure_shows_a_message_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut r = Rig::new();
+    let (id, path) = menu_on_first(&mut r);
+    let dir = path.parent().unwrap().to_path_buf();
+    // A folder that cannot be written to: removing the file fails (not as root).
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = std::fs::write(dir.join(".probe"), b"x").is_ok();
+    let _ = std::fs::remove_file(dir.join(".probe"));
+    r.tap_msg(&Msg::Shelf(Sh::AskDelete(id)));
+    r.tap_msg(&Msg::Shelf(Sh::Delete(id)));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        return; // running as root: no way to make a failing disk here
+    }
+    let note = r.app.shelf.notice.clone().expect("a message");
+    assert!(note.starts_with("Could not delete: "), "{note}");
+    assert!(path.exists() && r.app.book(id).is_some());
+    assert!(r.app.all(Sort::Recent).iter().any(|b| b.id == id));
+    // OK dismisses it.
+    r.tap_msg(&Msg::Shelf(Sh::CloseNotice));
+    assert!(r.app.shelf.notice.is_none());
+}
+
+/// Needs the engine's `set_hidden` and `hidden`.
+#[test]
+fn hide_removes_from_the_list_and_show_brings_it_back() {
+    let mut r = Rig::new();
+    let (id, path) = menu_on_first(&mut r);
+    let title = r.app.lib.book(id).unwrap().title;
+    let total = r.app.all(Sort::Recent).len();
+    r.tap_msg(&Msg::Shelf(Sh::Hide(id)));
+    assert!(r.app.shelf.notice.is_none(), "{:?}", r.app.shelf.notice);
+    assert!(path.exists(), "the file stays");
+    assert_eq!(r.app.all(Sort::Recent).len(), total - 1);
+    assert!(r.app.shelf_books().iter().all(|b| b.id != id));
+    assert!(r.app.search_hay().len() == total - 1);
+    // It is listed on the Hidden screen, reached from the options sheet.
+    r.tap_msg(&Msg::OpenOptions);
+    r.tap_msg(&Msg::Shelf(Sh::OpenHidden));
+    assert_eq!(r.app.screen, Screen::Hidden);
+    r.redraw();
+    r.find(&Msg::Shelf(Sh::Menu(id)));
+    assert!(r.app.hidden().items.iter().any(|(b, why)| b.title == title && *why == rosie_library::HiddenWhy::User));
+    // A tap on the row opens a small sheet with Show.
+    r.tap_msg(&Msg::Shelf(Sh::Menu(id)));
+    r.tap_msg(&Msg::Shelf(Sh::Show(id)));
+    assert!(r.app.hidden().items.iter().all(|(b, _)| b.id != id));
+    assert_eq!(r.app.all(Sort::Recent).len(), total);
+    // Back on the Library it is there again.
+    r.key(Key::Back);
+    assert_eq!(r.app.screen, Screen::Root(Tab::Library));
+    assert!(r.app.shelf_books().iter().any(|b| b.id == id));
+}
+
+#[test]
+fn hidden_screen_has_a_friendly_empty_state() {
+    let mut r = Rig::new();
+    r.app.show(Screen::Hidden);
+    r.redraw();
+    if r.app.hidden().items.is_empty() {
+        assert!(r.find_all(|m| matches!(m, Msg::Shelf(Sh::Menu(_)))).is_empty());
+    }
+}
+
+/// Deleting a book of Rosie's Calibre store takes it out of that store too.
+#[test]
+fn delete_updates_the_calibre_store() {
+    use rosie_calibre::{CalibreBook, DeviceStorage, DirStorage};
+    let mut r = Rig::new();
+    let books = r.p.system.paths().books;
+    let dir = books.join("Calibre");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = std::fs::read_dir(books.join("Ursula K. Le Guin")).unwrap().flatten().next().unwrap().path();
+    let bytes = std::fs::read(&src).unwrap();
+    let book = CalibreBook { lpath: "Wireless Book.epub".into(), metadata: Default::default() };
+    DirStorage::new(&dir).unwrap().store_book(&book, &mut bytes.as_slice(), bytes.len() as u64).unwrap();
+    crate::index::scan(&mut r.app.lib).unwrap();
+    r.app.changed();
+    let id = r.app.all(Sort::Title).iter().find(|b| b.path.ends_with("Wireless Book.epub")).expect("scanned").id;
+    r.app.update(Msg::Shelf(Sh::AskDelete(id)));
+    r.app.update(Msg::Shelf(Sh::Delete(id)));
+    assert!(r.app.shelf.notice.is_none(), "{:?}", r.app.shelf.notice);
+    assert!(!dir.join("Wireless Book.epub").exists());
+    assert!(DirStorage::new(&dir).unwrap().books().unwrap().is_empty(), "forgotten by the store");
+    let list = std::fs::read_to_string(dir.join("metadata.calibre")).unwrap();
+    assert!(!list.contains("Wireless Book.epub"), "{list}");
+}
+
+// ------------------------------------------------------------------ big libraries
+
+/// A page of the Library builds a page of cells and fetches a page of covers, however
+/// many books there are; page turns do not grow the cover cache beyond its bound.
+#[test]
+fn big_library_builds_only_the_page_shown() {
+    let root = mock::TempRoot::new("big");
+    let (mut p, _st) = sim::headless_in(root.path());
+    crate::perf::write_big_library(&p.system.paths().books, 800);
+    let mut app = App::new(&p, true);
+    assert_eq!(app.all(Sort::Title).len(), 800);
+    app.show(Screen::Root(Tab::Library));
+    app.redraw(&mut p, Change::Screen).unwrap();
+    let i = app.paged.get().unwrap();
+    assert!(i.per_page > 0 && i.per_page <= 12, "{i:?}");
+    assert_eq!((i.shown, i.pages), (i.per_page, 800usize.div_ceil(i.per_page)));
+    let held = app.covers.borrow().len();
+    assert!(held <= 2 * i.shown, "{held} covers for {} cells", i.shown);
+    // Turn through every page of both layouts; the cache stays bounded.
+    for layout in [Layout::Covers, Layout::List] {
+        app.layout = layout;
+        app.page = 0;
+        for _ in 0..40 {
+            app.update(Msg::PageNext);
+            app.redraw(&mut p, Change::Content).unwrap();
+            let i = app.paged.get().unwrap();
+            assert!(i.shown <= i.per_page && i.per_page <= 12);
+        }
+        assert!(app.covers.borrow().len() <= 300, "{}", app.covers.borrow().len());
+    }
+    // Search narrows by an in-memory list and shows a page of results.
+    app.show(Screen::Search);
+    for c in "Number 00010".chars() {
+        app.update(Msg::Key(KeyPress::Char(c)));
+    }
+    app.redraw(&mut p, Change::Content).unwrap();
+    assert_eq!(app.search.results.len(), 1);
+    // The groups are prepared once: the series list does not ask the library per row.
+    app.show(Screen::Root(Tab::Library));
+    app.view = View::Series;
+    app.redraw(&mut p, Change::Screen).unwrap();
+    assert!(app.paged.get().unwrap().pages > 1);
+}
+
+#[test]
+fn indexing_status_line_texts() {
+    let mut r = Rig::new();
+    r.app.idx.fake = Some(rosie_library::Indexing { done: 0, total: 0, listing: Some(1204) });
+    assert_eq!(crate::index::status_text(&r.app).as_deref(), Some("Finding books\u{2026} 1,204 found"));
+    r.app.idx.fake = Some(rosie_library::Indexing { done: 120, total: 900, listing: None });
+    assert_eq!(crate::index::status_text(&r.app).as_deref(), Some("Reading covers 120 of 900"));
+    r.app.show(Screen::Root(Tab::Library));
+    r.redraw();
+    // Books stay on screen while it runs.
+    r.first_book();
+    r.app.idx.fake = None;
+    assert_eq!(crate::index::status_text(&r.app), None);
+}
+
+#[test]
+fn an_empty_library_says_how_to_add_books() {
+    let root = mock::TempRoot::new("empty");
+    let (mut p, _st) = sim::headless_in(root.path());
+    std::fs::create_dir_all(p.system.paths().books).unwrap();
+    let mut app = App::new(&p, true);
+    app.show(Screen::Root(Tab::Library));
+    app.redraw(&mut p, Change::Screen).unwrap();
+    assert!(app.paged.get().is_none(), "no list, a message");
+    assert_eq!(app.all(Sort::Recent).len(), 0);
 }

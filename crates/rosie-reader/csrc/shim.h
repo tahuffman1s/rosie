@@ -29,6 +29,8 @@ int rr_focus(rr_doc *d, int chapter, int page_in, double offset);
 int rr_settle(rr_doc *d, int page, int jump);
 /* Lays out every chapter now (exact page numbers at once, no thread). 0, or -1. */
 int rr_count_all(rr_doc *d);
+/* Never start the background page counter for this document (rr_focus lays out its chapter only). */
+void rr_no_counter(rr_doc *d);
 /* 1 while background counting has not been taken in. */
 int rr_pending(rr_doc *d);
 /* Takes in finished background counts; 1 if page numbers changed (find the page again). */

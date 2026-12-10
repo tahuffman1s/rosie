@@ -35,6 +35,9 @@
 //! | `EROS_SD_STATE`, `EROS_SD_MOUNT` | `<sys root>/run/eros/sd`, `/mnt/sd` (the SD card; see `system`) |
 //! | `EROS_SDMOUNT_CMD`, `EROS_LED_CMD` | `eros-sdmount` (`eject` / `mount`), `eros-led` (`apply`) |
 //! | `EROS_USB_STATE`, `EROS_USBDRIVE_CMD` | `<sys root>/run/eros/usb`, `eros-usbdrive` (`connect` / `disconnect`; USB drive mode, see `system`) |
+//! | `EROS_IIO_DIR` | `/sys/bus/iio/devices` (the accelerometer; see `accel`) |
+//! | `EROS_USBHOST_ALLOW` | `/sys/module/wusb3801/parameters/allow_source` (USB host gate; absent: no host mode; see `usbhost`) |
+//! | `EROS_TYPEC_DIR` | `/sys/class/typec` (`port0/power_role`, `port0/port0-partner`; see `usbhost`) |
 //! | `EROS_DATA_ROOT` | `/mnt/ext1` (books; Rosie's data in `eros/rosie`) |
 //! | `EROS_SYS_ROOT` | empty; prefix for `/proc`, `/sys`, `/etc`, `/var`, `/run` reads |
 //! | `EROS_RTC_DEV` | `/dev/rtc0` |
@@ -44,6 +47,7 @@ use crate::Platform;
 use std::io;
 use std::path::PathBuf;
 
+pub mod accel;
 pub mod battery;
 pub mod display;
 pub mod input;
@@ -51,6 +55,7 @@ pub mod ioctl;
 pub mod light;
 pub mod power;
 pub mod system;
+pub mod usbhost;
 pub mod wifi;
 pub mod wifi_adapter;
 
@@ -85,6 +90,8 @@ pub fn open() -> io::Result<Platform> {
         display: Box::new(display),
         input: Box::new(input),
         light,
+        accel: accel::ErosAccel::open(&env_path("EROS_IIO_DIR", "/sys/bus/iio/devices")).map(|a| Box::new(a) as Box<dyn crate::Accel>),
+        usbhost: usbhost::ErosUsbHost::from_env().map(|u| Box::new(u) as Box<dyn crate::UsbHost>),
         battery,
         power,
         clock: Box::new(system::ErosClock::from_env()),

@@ -3,7 +3,7 @@ use super::*;
 use crate::app::Tab;
 use rosie_platform::sim::{self, SimHandle};
 use rosie_platform::{Event, Key, WifiStatus};
-use rosie_update::system::{BootPackage, SystemAsset, SystemImage};
+use rosie_update::system::{BootPackage, BootPlan, SystemAsset, SystemImage};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
@@ -54,6 +54,14 @@ struct Fake {
     version: Option<String>,
     check: Mutex<Box<dyn Fn() -> sys::Result<CheckOutcome> + Send>>,
     boot: bool,
+    /// `boot.changed` in the manifest.
+    changed: AtomicBool,
+    /// What `boot-status` answers: `Ok(None)` is an old updater.
+    plan: Mutex<Result<Option<BootPlan>, String>>,
+    plans: AtomicUsize,
+    /// `want_boot` of the last download; whether the last install got a boot package.
+    want_boot: Mutex<Option<bool>>,
+    install_boot: Mutex<Option<bool>>,
     hold: AtomicBool,
     install_fails: AtomicBool,
     checks: AtomicUsize,
@@ -79,6 +87,11 @@ impl Fake {
             version: Some("1.3.2".into()),
             check: Mutex::new(Box::new(|| Ok(CheckOutcome::Available(release("1.4.0"))))),
             boot,
+            changed: AtomicBool::new(true),
+            plan: Mutex::new(Ok(None)),
+            plans: AtomicUsize::new(0),
+            want_boot: Mutex::new(None),
+            install_boot: Mutex::new(None),
             hold: AtomicBool::new(false),
             install_fails: AtomicBool::new(false),
             checks: AtomicUsize::new(0),
@@ -87,6 +100,9 @@ impl Fake {
             confirms: AtomicUsize::new(0),
             reboots: AtomicUsize::new(0),
         })
+    }
+    fn set_plan(&self, needed: bool, migration: bool) {
+        *self.plan.lock().unwrap() = Ok(Some(BootPlan { needed, migration, reason: "test".into() }));
     }
     fn set_check(&self, f: impl Fn() -> sys::Result<CheckOutcome> + Send + 'static) {
         *self.check.lock().unwrap() = Box::new(f);
@@ -107,13 +123,18 @@ impl Backend for Fake {
             version: r.version.to_string(),
             notes_md: String::new(),
             system: SystemImage { url: "http://x/img".into(), size: 231_000_000, sha256: "0".into(), sha256_uncompressed: String::new() },
-            boot: self.boot.then(|| BootPackage { url: "http://x/boot".into(), size: 1_200_000, sha256: "0".into(), changed: true }),
+            boot: self.boot.then(|| BootPackage { url: "http://x/boot".into(), size: 1_200_000, sha256: "0".into(), changed: self.changed.load(Ordering::SeqCst), sha256_slot: String::new(), layout: Some(1) }),
             min_rosie: None,
         };
         Ok(FetchedManifest { manifest, manifest_path: staging.join("m.json"), sig_path: staging.join("m.json.minisig") })
     }
-    fn download(&self, m: &UpdateManifest, staging: &Path, progress: &mut dyn FnMut(u64, u64), cancel: &AtomicBool) -> sys::Result<Downloaded> {
+    fn boot_plan(&self, _: &FetchedManifest) -> sys::Result<Option<BootPlan>> {
+        self.plans.fetch_add(1, Ordering::SeqCst);
+        self.plan.lock().unwrap().clone().map_err(SystemError::Unsupported)
+    }
+    fn download(&self, m: &UpdateManifest, want_boot: bool, staging: &Path, progress: &mut dyn FnMut(u64, u64), cancel: &AtomicBool) -> sys::Result<Downloaded> {
         self.downloads.fetch_add(1, Ordering::SeqCst);
+        *self.want_boot.lock().unwrap() = Some(want_boot);
         let total = m.system.size;
         progress(total / 10, total);
         if self.hold.load(Ordering::SeqCst) {
@@ -126,15 +147,18 @@ impl Backend for Fake {
             }
         }
         progress(total, total);
-        Ok(Downloaded { image: staging.join("i.img.gz"), boot: None })
+        Ok(Downloaded { image: staging.join("i.img.gz"), boot: want_boot.then(|| staging.join("b.pkg")) })
     }
-    fn install(&self, _: &FetchedManifest, _: &Downloaded, progress: &mut dyn FnMut(u8)) -> sys::Result<()> {
+    fn install(&self, _: &FetchedManifest, dl: &Downloaded, ev: &mut dyn FnMut(InstallEvent)) -> sys::Result<()> {
         self.installs.fetch_add(1, Ordering::SeqCst);
-        progress(40);
+        *self.install_boot.lock().unwrap() = Some(dl.boot.is_some());
+        ev(InstallEvent::Stage("write".into()));
+        ev(InstallEvent::Progress(40));
         if self.install_fails.load(Ordering::SeqCst) {
             return Err(SystemError::Install("exit 3: slot B is not writable".into()));
         }
-        progress(100);
+        ev(InstallEvent::Stage("boot-write".into()));
+        ev(InstallEvent::Progress(100));
         Ok(())
     }
     fn confirm_good(&self) -> sys::Result<bool> {
@@ -422,6 +446,67 @@ fn auto_check_sets_the_badge_and_never_downloads() {
     assert!(!badge(&r.app));
 }
 
+/// An automatic check asks the device about the kernel (boot-status) like a manual one, and keeps
+/// the answer: the idle page then says what a manual check would offer.
+fn auto_rig(boot: bool) -> Rig {
+    let mut r = Rig::new(boot);
+    r.app.settings.wifi.status = Some(WifiStatus { state: WifiState::Connected, ssid: None, ip: None, mac: None, signal: None });
+    r
+}
+fn run_auto(r: &mut Rig) {
+    tick(&mut r.app, &mut r.p);
+    assert!(r.app.settings.upd.wants_tick(), "the check started by itself");
+    r.settle(|u| !u.wants_tick());
+}
+
+#[test]
+fn auto_check_asks_the_device_about_the_kernel() {
+    // device says needed although the manifest says unchanged
+    let mut r = auto_rig(true);
+    r.fake.changed.store(false, Ordering::SeqCst);
+    r.fake.set_plan(true, false);
+    run_auto(&mut r);
+    assert_eq!(r.fake.plans.load(Ordering::SeqCst), 1, "boot-status asked by the automatic check");
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE_BOOT), Some("kernel"));
+    assert_eq!(r.fake.downloads.load(Ordering::SeqCst), 0);
+    assert_eq!(r.phase(), Phase::Idle);
+    // the manual check that follows offers the same thing
+    r.check_available();
+    assert!(r.app.settings.upd.boot_changed());
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE_BOOT), Some("kernel"));
+
+    // device says not needed although the manifest says changed
+    let mut r = auto_rig(true);
+    r.fake.set_plan(false, false);
+    run_auto(&mut r);
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE_BOOT), Some(""));
+    r.check_available();
+    assert!(!r.app.settings.upd.boot_changed());
+
+    // the one-time migration
+    let mut r = auto_rig(true);
+    r.fake.set_plan(true, true);
+    run_auto(&mut r);
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE_BOOT), Some("migration"));
+    r.open();
+    assert_eq!(r.phase(), Phase::Idle);
+
+    // an older updater (no boot-status): the manifest's boot.changed, as a manual check
+    let mut r = auto_rig(true);
+    run_auto(&mut r);
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE_BOOT), Some("kernel"));
+}
+
+#[test]
+fn auto_check_that_cannot_install_here_stays_silent() {
+    let mut r = auto_rig(true);
+    *r.fake.plan.lock().unwrap() = Err("this release needs boot layout 2".into());
+    run_auto(&mut r);
+    assert_eq!(r.phase(), Phase::Idle, "silent, like any failed automatic check");
+    assert!(!badge(&r.app), "nothing offered that a manual check would refuse");
+    assert_eq!(r.fake.downloads.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn a_failed_auto_check_is_silent_and_not_retried_at_once() {
     let mut r = Rig::new(false);
@@ -515,4 +600,144 @@ fn screenshots() {
     r.send(Msg::ConfirmBoot);
     r.settle(|u| u.phase == Phase::Done);
     r.shot("update-done");
+}
+
+// ---------------------------------------------------------------- the device decides
+
+#[test]
+fn old_updater_falls_back_to_boot_changed() {
+    // Ok(None) from boot-status: boot.changed decides.
+    let mut r = Rig::new(true);
+    r.check_available();
+    assert_eq!(r.fake.plans.load(Ordering::SeqCst), 1);
+    assert!(r.app.settings.upd.plan.is_none() && r.app.settings.upd.boot_changed());
+    assert!(!r.app.settings.upd.migration());
+    r.send(Msg::Install);
+    assert_eq!(r.phase(), Phase::BootConfirm);
+    r.send(Msg::ConfirmBoot);
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(*r.fake.want_boot.lock().unwrap(), Some(true));
+    assert_eq!(*r.fake.install_boot.lock().unwrap(), Some(true));
+    // unchanged and no plan: no boot package
+    let mut r = Rig::new(true);
+    r.fake.changed.store(false, Ordering::SeqCst);
+    r.check_available();
+    r.send(Msg::Install);
+    assert!(matches!(r.phase(), Phase::Downloading { .. }));
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(*r.fake.install_boot.lock().unwrap(), Some(false));
+}
+
+#[test]
+fn the_plan_overrides_boot_changed_both_ways() {
+    // changed=false but the device needs the kernel: confirm, download and install with it.
+    let mut r = Rig::new(true);
+    r.fake.changed.store(false, Ordering::SeqCst);
+    r.fake.set_plan(true, false);
+    r.check_available();
+    assert!(r.app.settings.upd.boot_changed());
+    assert_eq!(r.app.settings.upd.download_size(), Some(231_000_000 + 1_200_000));
+    r.send(Msg::Install);
+    assert_eq!(r.phase(), Phase::BootConfirm);
+    r.send(Msg::ConfirmBoot);
+    assert_eq!(r.phase(), Phase::Downloading { done: 0, total: 231_000_000 + 1_200_000 });
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(*r.fake.want_boot.lock().unwrap(), Some(true));
+    assert_eq!(*r.fake.install_boot.lock().unwrap(), Some(true));
+    // changed=true but the device has this kernel already: straight to the pipeline, no --boot.
+    let mut r = Rig::new(true);
+    r.fake.set_plan(false, false);
+    r.check_available();
+    assert!(!r.app.settings.upd.boot_changed());
+    assert_eq!(r.app.settings.upd.download_size(), Some(231_000_000));
+    r.send(Msg::Install);
+    assert_eq!(r.phase(), Phase::Downloading { done: 0, total: 231_000_000 });
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(*r.fake.want_boot.lock().unwrap(), Some(false));
+    assert_eq!(*r.fake.install_boot.lock().unwrap(), Some(false));
+}
+
+#[test]
+fn confirm_screen_has_an_ordinary_and_a_migration_variant() {
+    let mut r = Rig::new(true);
+    r.fake.set_plan(true, false);
+    r.check_available();
+    r.send(Msg::Install);
+    assert_eq!(r.phase(), Phase::BootConfirm);
+    assert!(!r.app.settings.upd.migration());
+    let (h, b) = boot_copy(r.app.settings.upd.migration());
+    assert!(h.contains("replaces the kernel") && b.contains("kept") && b.contains("20 seconds") && !b.contains("USB"), "{h} {b}");
+    r.shot("update-boot-confirm");
+
+    let mut r = Rig::new(true);
+    r.fake.set_plan(true, true);
+    r.check_available();
+    r.send(Msg::Install);
+    assert_eq!(r.phase(), Phase::BootConfirm);
+    assert!(r.app.settings.upd.migration());
+    let (h, b) = boot_copy(r.app.settings.upd.migration());
+    assert!(h.contains("one time") && b.contains("start-up chooser") && b.contains("USB"), "{h} {b}");
+    r.shot("update-boot-confirm-migration");
+    // A migration that is not needed is no migration.
+    r.app.settings.upd.plan = Some(BootPlan { needed: false, migration: true, reason: String::new() });
+    assert!(!r.app.settings.upd.migration());
+}
+
+#[test]
+fn boot_status_error_is_an_install_error_and_nothing_is_downloaded() {
+    let mut r = Rig::new(true);
+    *r.fake.plan.lock().unwrap() = Err("needs boot layout 2; update from the USB image".into());
+    r.open();
+    r.send(Msg::Check);
+    r.settle(|u| matches!(u.phase, Phase::Failed { .. }));
+    let Phase::Failed { msg, retry } = r.phase() else { unreachable!() };
+    assert_eq!(msg, "This update cannot be installed on this device: needs boot layout 2; update from the USB image.");
+    assert_eq!(retry, Retry::Check);
+    assert_eq!(r.fake.downloads.load(Ordering::SeqCst), 0);
+    let at = |t: i64| format!("<{t}>");
+    assert_eq!(
+        friendly(&SystemError::Unsupported("too old.".into()), 0, &at),
+        "This update cannot be installed on this device: too old."
+    );
+    assert!(friendly(&SystemError::Install("x".into()), 0, &at).ends_with("The current system is unchanged."));
+}
+
+#[test]
+fn stage_names_become_status_text() {
+    assert_eq!(stage_text("write"), Some("Writing the system"));
+    assert_eq!(stage_text("verify-written"), Some("Checking the system"));
+    assert_eq!(stage_text("boot-check"), Some("Checking the kernel package"));
+    assert_eq!(stage_text("boot-write"), Some("Writing the kernel"));
+    assert_eq!(stage_text("boot-verify"), Some("Checking the kernel"));
+    assert_eq!(stage_text("boot-selector"), Some("Installing the start-up chooser (one time)"));
+    assert_eq!(stage_text("boot-activate"), Some("Finishing"));
+    assert_eq!(stage_text("activate"), Some("Finishing"));
+    for unknown in ["start", "verify-signature", "select-slot", "check-size", "something-new"] {
+        assert_eq!(stage_text(unknown), None, "{unknown}");
+    }
+}
+
+#[test]
+fn install_stage_updates_the_status_and_unknown_stages_keep_it() {
+    let mut r = Rig::new(false);
+    r.check_available();
+    r.app.settings.upd.phase = Phase::Installing(10);
+    let fmt = |t: i64| format!("<{t}>");
+    // before the bar is up the text is kept but nothing is redrawn
+    r.app.settings.upd.phase = Phase::Verifying;
+    assert!(apply(&mut r.app, Ev::Stage("write".into()), 0, &fmt).is_none());
+    assert_eq!(r.app.settings.upd.stage_text, Some("Writing the system"));
+    r.app.settings.upd.phase = Phase::Installing(10);
+    assert!(apply(&mut r.app, Ev::Stage("boot-write".into()), 0, &fmt).is_some());
+    assert_eq!(r.app.settings.upd.stage_text, Some("Writing the kernel"));
+    assert!(apply(&mut r.app, Ev::Stage("something-new".into()), 0, &fmt).is_none());
+    assert_eq!(r.app.settings.upd.stage_text, Some("Writing the kernel"));
+    // the same stage again is not worth a redraw
+    assert!(apply(&mut r.app, Ev::Stage("boot-write".into()), 0, &fmt).is_none());
+    // a full run ends on the last known stage
+    let mut r = Rig::new(false);
+    r.check_available();
+    r.send(Msg::Install);
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(r.app.settings.upd.stage_text, Some("Writing the kernel"));
 }

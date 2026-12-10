@@ -82,6 +82,10 @@ pub enum Waveform {
     A2,
     /// Fast, 4 greys.
     Du4,
+    /// Fast two-level mode: the panel shows the area thresholded at 128 (below: black,
+    /// else white). The area must later get a quality (non-Fast) refresh; the planner
+    /// schedules that.
+    Fast,
 }
 
 /// One area to show, and how.
@@ -111,6 +115,19 @@ pub trait Display {
     fn present(&mut self, frame: &Frame, refresh: &[Refresh]) -> io::Result<()>;
     /// Wait until every update started so far has finished (or the timeout passes).
     fn wait_idle(&mut self, timeout: Duration) -> io::Result<()>;
+    /// What the panel can do right now (may change with temperature).
+    fn caps(&mut self) -> DisplayCaps {
+        DisplayCaps::default()
+    }
+}
+
+/// What a display can do at the moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayCaps {
+    /// `Waveform::Fast` is available.
+    pub fast: bool,
+    /// Panel temperature in degrees C at the last measurement, when known.
+    pub temperature: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +160,29 @@ pub trait Input {
     /// Events that have arrived, waiting up to `timeout` for the first one (`None`:
     /// wait as long as it takes). An empty list means the timeout passed.
     fn poll(&mut self, timeout: Option<Duration>) -> io::Result<Vec<Event>>;
+}
+
+/// An accelerometer. One call is one one-shot conversion (sysfs reads make the chip
+/// measure), so it is cheap but not free: callers poll slowly, never in a loop.
+pub trait Accel {
+    /// Acceleration in m/s^2 along the sensor's own axes (at rest, gravity: about 9.8 in
+    /// total), with the mount matrix applied when the kernel gives one.
+    fn read(&mut self) -> io::Result<[f32; 3]>;
+}
+
+/// USB host mode: the USB-C port powers an accessory (keyboard, mouse, page-turn pedal)
+/// and becomes the host. The kernel gate defaults to "forbidden".
+pub trait UsbHost {
+    /// The kernel can do host mode at all (otherwise the setting is hidden).
+    fn available(&self) -> bool;
+    /// Allow (`true`) or forbid the port to power an accessory; forbidding cuts VBUS at once.
+    fn set_allowed(&mut self, on: bool) -> io::Result<()>;
+    /// An accessory is attached and the port is the power source.
+    fn powered(&self) -> bool;
+    /// Battery discharge current in mA, only while the device runs on the battery
+    /// (`None`: on external power, or not readable). The board has no over-current signal;
+    /// Rosie watches this while `powered`.
+    fn discharge_ma(&self) -> Option<u32>;
 }
 
 pub trait Light {
@@ -187,6 +227,26 @@ pub trait Power {
     fn suspend(&mut self) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+    /// Arm the RTC wake alarm for the next sleep at this Unix time (`None`: clear it).
+    fn set_wake_alarm(&mut self, _at_unix: Option<i64>) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// Why the last `suspend` returned.
+    fn last_wake(&self) -> WakeReason {
+        WakeReason::Other
+    }
+    /// Put the lights back that an alarm wake left off (`suspend` keeps them off then).
+    fn restore_lights(&mut self) {}
+}
+
+/// What ended a sleep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WakeReason {
+    /// The RTC alarm armed with `set_wake_alarm` went off.
+    Alarm,
+    /// A key, the touch panel, or unknown.
+    #[default]
+    Other,
 }
 
 /// Run `f` again while it fails with EBUSY: up to `retries` more times, `gap` apart.
@@ -335,7 +395,52 @@ pub struct WifiStatus {
     pub signal: Option<u8>,
 }
 
+/// The Wi-Fi chip's firmware as the system reports it (eros: `/run/eros/wifi-firmware`).
+/// The text is a one-line detail for people (may be empty).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirmwareState {
+    Ok(String),
+    /// This device has no firmware.
+    Missing(String),
+    /// The stored copy is damaged.
+    Invalid(String),
+    /// The files are there but the driver did not start with them.
+    Error(String),
+}
+
+impl FirmwareState {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, FirmwareState::Ok(_))
+    }
+    pub fn detail(&self) -> &str {
+        match self {
+            FirmwareState::Ok(d)
+            | FirmwareState::Missing(d)
+            | FirmwareState::Invalid(d)
+            | FirmwareState::Error(d) => d,
+        }
+    }
+}
+
 pub trait Wifi {
+    /// The firmware state when the system reports one (`None`: it does not, so Wi-Fi
+    /// behaves as without this mechanism).
+    fn firmware(&self) -> Option<FirmwareState> {
+        None
+    }
+    /// An import of the firmware can be started.
+    fn can_import_firmware(&self) -> bool {
+        false
+    }
+    /// Start importing the firmware from the SD card or the data partition. Returns at
+    /// once; `poll_import` reports the result.
+    fn import_firmware(&mut self) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// `Some` once, when a started import has finished.
+    fn poll_import(&mut self) -> Option<FirmwareState> {
+        None
+    }
     fn enabled(&self) -> bool;
     /// Radio and supplicant on or off.
     fn set_enabled(&mut self, on: bool) -> io::Result<()>;
@@ -399,6 +504,9 @@ pub struct SshWifi {
 /// Why SSH over Wi-Fi cannot be turned on.
 pub const SSH_NO_KEYS: &str = "No authorized_keys file";
 
+/// A free-space query (`path` -> (total, free)) that may run on any thread.
+pub type SpaceFn = std::sync::Arc<dyn Fn(&Path) -> Option<(u64, u64)> + Send + Sync>;
+
 pub trait System {
     fn paths(&self) -> Paths;
     fn info(&self) -> DeviceInfo;
@@ -424,9 +532,15 @@ pub trait System {
     fn sd_mount(&mut self) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
-    /// (total, free) bytes of the file system at `path`.
+    /// (total, free) bytes of the file system at `path`. Synchronous: on a FAT32 card the
+    /// first call after a mount reads the whole FAT and can block for many seconds, so the
+    /// UI thread must use [`System::space_fn`] on a worker thread instead.
     fn space(&self, path: &Path) -> Option<(u64, u64)> {
         storage::space(path)
+    }
+    /// The same query as [`System::space`] as a function that can move to another thread.
+    fn space_fn(&self) -> SpaceFn {
+        std::sync::Arc::new(storage::space)
     }
     /// USB drive mode: what `/run/eros/usb` says; `None` on a platform without it.
     /// Cheap (a small file read), so it can be polled.
@@ -471,6 +585,10 @@ pub struct Platform {
     pub display: Box<dyn Display>,
     pub input: Box<dyn Input>,
     pub light: Option<Box<dyn Light>>,
+    /// The accelerometer, when the kernel has a driver for it.
+    pub accel: Option<Box<dyn Accel>>,
+    /// USB host mode, when the kernel has it (`None`: no such feature).
+    pub usbhost: Option<Box<dyn UsbHost>>,
     pub battery: Option<Box<dyn Battery>>,
     pub power: Option<Box<dyn Power>>,
     pub clock: Box<dyn Clock>,

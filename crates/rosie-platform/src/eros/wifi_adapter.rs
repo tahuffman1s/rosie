@@ -10,11 +10,17 @@
 //! Environment: `EROS_WIFI_IFACE` (default `wlan0`), `EROS_RFKILL_DIR`,
 //! `EROS_NET_DIR`, `EROS_WPA_CTRL`, `EROS_WPA_LOCAL_DIR`, `EROS_DHCP_CMD` (see `wifi`).
 //!
+//! Firmware: eros keeps the chip's firmware per device and `eros-wififw` reports its state
+//! in `EROS_WIFI_FW_STATE` (default `/run/eros/wifi-firmware`: line 1 `ok`, `missing`,
+//! `invalid` or `error`, line 2 a detail). When it is not `ok` there is no `wlan0`, and
+//! `open` still returns the adapter so the UI can explain it and offer
+//! `EROS_WIFI_FW_IMPORT_CMD` (default `/sbin/eros-wififw import`, when that exists).
+//!
 //! `connect` selects the network, which makes the supplicant disable the others until
 //! the next `RECONNECT`; saved networks stay saved.
 
 use super::wifi::{best_per_ssid, dhcp_command, Network, Security, WpaCtrl};
-use crate::{Wifi, WifiNetwork, WifiState, WifiStatus};
+use crate::{FirmwareState, Wifi, WifiNetwork, WifiState, WifiStatus};
 use std::io;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -33,6 +39,49 @@ pub struct WifiConfig {
     pub off_cmd: Option<String>,
     pub dhcp_cmd: String,
     pub reply_timeout: Duration,
+    /// The firmware state file (absent on an older eros).
+    pub fw_state: PathBuf,
+    /// Imports the firmware; its last stdout line is `STATE DETAIL`.
+    pub fw_import_cmd: Option<String>,
+}
+
+/// Parse the state file: line 1 the state word, line 2 the detail. `None` for an empty
+/// file or an unknown word (then Wi-Fi behaves as without the mechanism).
+pub fn parse_fw_state(text: &str) -> Option<FirmwareState> {
+    let mut lines = text.lines();
+    let word = lines.next()?.trim();
+    let detail = lines.next().unwrap_or("").trim();
+    fw_state_from(word, detail)
+}
+
+fn fw_state_from(word: &str, detail: &str) -> Option<FirmwareState> {
+    let d = detail.to_string();
+    match word {
+        "ok" => Some(FirmwareState::Ok(d)),
+        "missing" => Some(FirmwareState::Missing(d)),
+        "invalid" => Some(FirmwareState::Invalid(d)),
+        "error" => Some(FirmwareState::Error(d)),
+        _ => None,
+    }
+}
+
+/// The outcome of an import from its exit status and stdout: the last non-empty line is
+/// `STATE DETAIL`. Only a zero exit with `ok` counts as success.
+pub fn parse_import_output(success: bool, stdout: &str) -> FirmwareState {
+    let last = stdout.lines().rev().map(str::trim).find(|l| !l.is_empty());
+    let parsed = last.and_then(|l| {
+        let (word, detail) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+        fw_state_from(word, detail.trim())
+    });
+    match (parsed, success) {
+        (Some(s @ FirmwareState::Ok(_)), true) => s,
+        (Some(FirmwareState::Ok(d)), false) => {
+            FirmwareState::Error(format!("the import failed after reporting ok {d}").trim().into())
+        }
+        (Some(s), _) => s,
+        (None, true) => FirmwareState::Error("the import gave no result".into()),
+        (None, false) => FirmwareState::Error("the import failed".into()),
+    }
 }
 
 impl WifiConfig {
@@ -55,6 +104,12 @@ impl WifiConfig {
             off_cmd: cmd("EROS_WIFI_OFF_CMD").or_else(|| tool("down")),
             dhcp_cmd: env_or("EROS_DHCP_CMD", ""),
             reply_timeout: Duration::from_secs(4),
+            fw_state: env_path("EROS_WIFI_FW_STATE", "/run/eros/wifi-firmware"),
+            fw_import_cmd: cmd("EROS_WIFI_FW_IMPORT_CMD").or_else(|| {
+                std::path::Path::new("/sbin/eros-wififw")
+                    .exists()
+                    .then(|| "/sbin/eros-wififw import".to_string())
+            }),
         }
     }
 }
@@ -77,6 +132,10 @@ pub struct ErosWifi {
     dhcp_failed: bool,
     /// The on/off command is running (it never blocks the caller): target state and process.
     switching: Option<(bool, Child)>,
+    /// The firmware import is running (stdout piped).
+    importing: Option<Child>,
+    /// Its finished result, until `poll_import` hands it out.
+    imported: Option<FirmwareState>,
 }
 
 /// dBm to 0..=100: -50 and better is 100, -100 and worse is 0.
@@ -93,13 +152,12 @@ fn conn_lost(e: &io::Error) -> bool {
 }
 
 impl ErosWifi {
-    /// `Some` when the interface exists.
+    /// `Some` when the interface exists, or when the system says the firmware is
+    /// unusable (then there is no interface, and the page explains why).
     pub fn open() -> Option<ErosWifi> {
         let cfg = WifiConfig::from_env();
-        cfg.net_dir
-            .join(&cfg.iface)
-            .exists()
-            .then(|| ErosWifi::new(cfg))
+        let fw_bad = read_fw_state(&cfg.fw_state).is_some_and(|s| !s.is_ok());
+        (cfg.net_dir.join(&cfg.iface).exists() || fw_bad).then(|| ErosWifi::new(cfg))
     }
 
     pub fn new(cfg: WifiConfig) -> ErosWifi {
@@ -112,7 +170,13 @@ impl ErosWifi {
             dhcp_for: None,
             dhcp_failed: false,
             switching: None,
+            importing: None,
+            imported: None,
         }
+    }
+
+    fn fw_problem(&self) -> Option<FirmwareState> {
+        read_fw_state(&self.cfg.fw_state).filter(|s| !s.is_ok())
     }
 
     /// Reap the finished on/off command. A failure lands in `failed`; a finished
@@ -222,7 +286,54 @@ impl ErosWifi {
     }
 }
 
+fn read_fw_state(path: &std::path::Path) -> Option<FirmwareState> {
+    parse_fw_state(&std::fs::read_to_string(path).ok()?)
+}
+
 impl Wifi for ErosWifi {
+    fn firmware(&self) -> Option<FirmwareState> {
+        read_fw_state(&self.cfg.fw_state)
+    }
+
+    fn can_import_firmware(&self) -> bool {
+        self.cfg.fw_import_cmd.is_some()
+    }
+
+    fn import_firmware(&mut self) -> io::Result<()> {
+        use std::process::Stdio;
+        let Some(cmd) = self.cfg.fw_import_cmd.clone() else {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        };
+        if self.importing.is_some() {
+            return Ok(());
+        }
+        self.imported = None;
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        self.importing = Some(child);
+        Ok(())
+    }
+
+    fn poll_import(&mut self) -> Option<FirmwareState> {
+        if let Some(child) = self.importing.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut child = self.importing.take().unwrap();
+                let mut out = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = o.read_to_string(&mut out);
+                }
+                self.imported = Some(parse_import_output(status.success(), &out));
+            }
+        }
+        self.imported.take()
+    }
+
     fn enabled(&self) -> bool {
         if let Some((on, _)) = &self.switching {
             return *on;
@@ -236,6 +347,12 @@ impl Wifi for ErosWifi {
     }
 
     fn set_enabled(&mut self, on: bool) -> io::Result<()> {
+        // No firmware, no interface: starting the radio would only fail (and be retried).
+        if on {
+            if self.fw_problem().is_some() {
+                return Err(io::Error::other("The Wi-Fi firmware is missing or unusable"));
+            }
+        }
         self.ctrl = None;
         if !on {
             self.stop_dhcp();
@@ -262,6 +379,9 @@ impl Wifi for ErosWifi {
     }
 
     fn scan(&mut self) -> io::Result<()> {
+        if self.fw_problem().is_some() {
+            return Ok(());
+        }
         self.reap_switch();
         if self.switching.as_ref().is_some_and(|s| s.0) {
             return Ok(()); // the first scan starts when the switch-on finishes
@@ -289,6 +409,9 @@ impl Wifi for ErosWifi {
 
     fn status(&mut self) -> io::Result<WifiStatus> {
         let mac = self.mac();
+        if self.fw_problem().is_some() {
+            return Ok(WifiStatus { state: WifiState::Off, ssid: None, ip: None, mac, signal: None });
+        }
         let mut out = WifiStatus {
             state: WifiState::Off,
             ssid: None,
@@ -465,6 +588,7 @@ impl Wifi for ErosWifi {
 
 impl Drop for ErosWifi {
     fn drop(&mut self) {
+
         self.stop_dhcp();
     }
 }
@@ -535,6 +659,8 @@ mod tests {
                 off_cmd: None,
                 dhcp_cmd: format!("touch {}/dhcp-{{iface}}", self.dir.display()),
                 reply_timeout: Duration::from_secs(2),
+                fw_state: self.dir.join("wifi-firmware"),
+                fw_import_cmd: None,
             })
         }
 
@@ -677,6 +803,101 @@ mod tests {
         }
         assert!(w.switching.is_none());
         assert!(w.failed.as_deref().unwrap().contains("boom"));
+    }
+
+    #[test]
+    fn firmware_state_file_parsing() {
+        use FirmwareState::*;
+        let p = parse_fw_state;
+        assert_eq!(p("ok\nfrom the eMMC\n"), Some(Ok("from the eMMC".into())));
+        assert_eq!(p("ok"), Some(Ok(String::new())));
+        assert_eq!(p("missing\n"), Some(Missing(String::new())));
+        assert_eq!(
+            p("invalid\nfw_B100.bin: CRC mismatch\n"),
+            Some(Invalid("fw_B100.bin: CRC mismatch".into()))
+        );
+        assert_eq!(p("error\n driver did not start \n"), Some(Error("driver did not start".into())));
+        assert_eq!(p(""), None);
+        assert_eq!(p("\n\n"), None);
+        assert_eq!(p("banana\nok\n"), None);
+        assert_eq!(p("\0\u{1}garbage"), None);
+    }
+
+    #[test]
+    fn import_output_last_line_decides() {
+        use FirmwareState::*;
+        let p = parse_import_output;
+        assert_eq!(p(true, "checking\nok from /mnt/sd/b288wifi\n"), Ok("from /mnt/sd/b288wifi".into()));
+        assert_eq!(p(false, "missing\n"), Missing(String::new()));
+        assert_eq!(p(false, "x\ninvalid fw_B100.bin: CRC mismatch\n\n"), Invalid("fw_B100.bin: CRC mismatch".into()));
+        assert_eq!(p(false, "error driver did not start"), Error("driver did not start".into()));
+        assert!(matches!(p(true, ""), Error(_)));
+        assert!(matches!(p(false, "  \n"), Error(_)));
+        assert!(matches!(p(true, "unknown thing\n"), Error(_)));
+        // Non-zero exit never counts as ok.
+        assert!(matches!(p(false, "ok fine\n"), Error(_)));
+    }
+
+    #[test]
+    fn open_needs_the_interface_or_a_bad_firmware_state() {
+        let f = Fake::new(|_| "FAIL\n".into());
+        let w = f.wifi();
+        assert_eq!(w.firmware(), None);
+        assert!(!w.can_import_firmware());
+        std::fs::write(f.dir.join("wifi-firmware"), "ok\n").unwrap();
+        assert_eq!(w.firmware(), Some(FirmwareState::Ok(String::new())));
+        assert!(w.fw_problem().is_none());
+        std::fs::write(f.dir.join("wifi-firmware"), "missing\n").unwrap();
+        assert!(w.fw_problem().is_some());
+    }
+
+    #[test]
+    fn switch_on_without_firmware_fails_at_once_and_spawns_nothing() {
+        let f = Fake::new(|_| "FAIL\n".into());
+        let mut w = f.wifi();
+        w.cfg.on_cmd = Some(format!("touch {}/on-ran", f.dir.display()));
+        std::fs::write(f.dir.join("wifi-firmware"), "missing\n").unwrap();
+        assert!(w.set_enabled(true).is_err());
+        assert!(w.switching.is_none());
+        w.scan().unwrap();
+        assert_eq!(w.status().unwrap().state, WifiState::Off);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!f.dir.join("on-ran").exists());
+        assert!(f.cmds().is_empty());
+    }
+
+    fn import_with(f: &Fake, cmd: &str) -> (Option<FirmwareState>, ErosWifi) {
+        let mut w = f.wifi();
+        w.cfg.fw_import_cmd = Some(cmd.into());
+        assert!(w.can_import_firmware());
+        let t = Instant::now();
+        w.import_firmware().unwrap();
+        assert!(t.elapsed() < Duration::from_millis(500));
+        for _ in 0..200 {
+            if let Some(r) = w.poll_import() {
+                return (Some(r), w);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (None, w)
+    }
+
+    #[test]
+    fn import_runs_in_the_background_and_reports_the_last_line() {
+        let f = Fake::new(|_| "FAIL\n".into());
+        let (r, mut w) = import_with(&f, "echo found it; sleep 0.2; echo ok from /mnt/sd/b288wifi");
+        assert_eq!(r, Some(FirmwareState::Ok("from /mnt/sd/b288wifi".into())));
+        assert_eq!(w.poll_import(), None); // handed out once
+        let (r, _) = import_with(&f, "echo missing; exit 1");
+        assert_eq!(r, Some(FirmwareState::Missing(String::new())));
+        let (r, _) = import_with(&f, "echo 'invalid fw_B100.bin: CRC mismatch'; exit 1");
+        assert_eq!(r, Some(FirmwareState::Invalid("fw_B100.bin: CRC mismatch".into())));
+        let (r, _) = import_with(&f, "echo error driver did not start; exit 1");
+        assert_eq!(r, Some(FirmwareState::Error("driver did not start".into())));
+        let (r, _) = import_with(&f, "true");
+        assert!(matches!(r, Some(FirmwareState::Error(_))));
+        let (r, _) = import_with(&f, "exit 4");
+        assert!(matches!(r, Some(FirmwareState::Error(_))));
     }
 
     #[test]

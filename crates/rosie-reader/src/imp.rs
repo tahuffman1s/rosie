@@ -34,6 +34,7 @@ extern "C" {
     fn rr_focus(d: *mut RrDoc, chapter: c_int, page_in: c_int, offset: c_double) -> c_int;
     fn rr_settle(d: *mut RrDoc, page: c_int, jump: c_int) -> c_int;
     fn rr_count_all(d: *mut RrDoc) -> c_int;
+    fn rr_no_counter(d: *mut RrDoc);
     fn rr_pending(d: *mut RrDoc) -> c_int;
     fn rr_refine(d: *mut RrDoc) -> c_int;
     fn rr_chapter_counts(d: *mut RrDoc, out: *mut c_int, max: c_int) -> c_int;
@@ -239,6 +240,14 @@ impl Inner {
         }
         self.store_counts();
         Ok(())
+    }
+
+    /// For a book opened only to draw its first page: no background counting of the other
+    /// chapters (they would be read for nothing) and no page-count cache written.
+    pub fn first_page_only(&mut self) {
+        // SAFETY: d is live.
+        unsafe { rr_no_counter(self.d) };
+        self.cache = None;
     }
 
     /// Sets the layout without laying anything out (see `focus`). Page counts saved for these

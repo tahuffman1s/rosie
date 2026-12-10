@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::os::raw::c_ulong;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::{Event, Key, TouchPhase};
@@ -42,6 +42,11 @@ struct RawEvent {
 }
 
 const RAW_SIZE: usize = std::mem::size_of::<RawEvent>();
+
+/// `EVIOCGID` = `_IOR('E', 0x02, struct input_id)`; the struct is four u16, bus type first.
+const EVIOCGID: u32 = 0x8008_4502;
+/// `BUS_USB`.
+const BUS_USB: u16 = 0x03;
 
 /// `EVIOCSCLOCKID` = `_IOW('E', 0xa0, int)`.
 const EVIOCSCLOCKID: u32 = 0x4004_45a0;
@@ -100,6 +105,11 @@ impl Slot {
 
 struct Device {
     file: File,
+    /// The node it was opened from (`None`: handed in by the caller). Hotplug rescans skip
+    /// nodes that are open already.
+    path: Option<PathBuf>,
+    /// On the USB bus: its keys use [`map_key_usb`], not the built-in table.
+    usb: bool,
     buf: Vec<u8>,
     slots: [Slot; MAX_SLOTS],
     cur: Option<usize>,
@@ -107,8 +117,9 @@ struct Device {
 }
 
 impl Device {
-    fn new(file: File) -> Device {
-        Device { file, buf: Vec::new(), slots: [Slot::EMPTY; MAX_SLOTS], cur: Some(0), dropped: false }
+    fn new(file: File, path: Option<PathBuf>) -> Device {
+        let usb = bus_type(&file) == Some(BUS_USB);
+        Device { file, path, usb, buf: Vec::new(), slots: [Slot::EMPTY; MAX_SLOTS], cur: Some(0), dropped: false }
     }
 
     /// Read everything available. Returns false when the device is gone (EOF or error).
@@ -163,7 +174,9 @@ impl Device {
                 if (0x100..=0x15f).contains(&code) {
                     return;
                 }
-                out.push_back(Event::Key { key: map_key(code), down: raw.value == 1, time_ms });
+                raw_log_push(code, raw.value == 1);
+                let key = if self.usb { map_key_usb(code) } else { map_key(code) };
+                out.push_back(Event::Key { key, down: raw.value == 1, time_ms });
             }
             EV_ABS if !self.dropped => self.abs(raw.code, raw.value),
             _ => {}
@@ -259,12 +272,108 @@ const KEY_TABLE: &[(u16, Key)] = &[
     (116, Key::Power),
 ];
 
+// The evdev code behind each key event, for the Developer "Key test" page: `Event::Key`
+// carries only the mapped `Key`. Recorded only while a page asks for it, in event order
+// (one entry per `Event::Key`).
+static RAW_LOG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RAW_LOG: std::sync::Mutex<Vec<(u16, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Start or stop recording raw key codes (stopping also clears them).
+pub fn raw_log(on: bool) {
+    RAW_LOG_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        RAW_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// The recorded `(code, down)` pairs since the last call, oldest first.
+pub fn raw_log_take() -> Vec<(u16, bool)> {
+    std::mem::take(&mut *RAW_LOG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn raw_log_push(code: u16, down: bool) {
+    if RAW_LOG_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut l = RAW_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if l.len() < 64 {
+            l.push((code, down));
+        }
+    }
+}
+
+/// The first evdev code that maps to `key` (when the raw code is not known).
+pub fn canonical_code(key: Key) -> Option<u16> {
+    match key {
+        Key::Other(c) => Some(c),
+        k => KEY_TABLE.iter().find(|(_, m)| *m == k).map(|(c, _)| *c),
+    }
+}
+
+/// The bus type of an event device (`None` when the ioctl fails: not an event device).
+fn bus_type(f: &File) -> Option<u16> {
+    let mut id = [0u16; 4];
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGID as _, id.as_mut_ptr()) };
+    (r >= 0).then_some(id[0])
+}
+
+/// Keys of a USB keyboard, presenter or page-turn pedal. Unlike the bezel keys (whose device
+/// tree names are the other way round, see `KEY_TABLE`) these mean what their names say:
+/// page up / left / up turn back, page down / right / down / space turn forward.
+const USB_KEY_TABLE: &[(u16, Key)] = &[
+    (104, Key::PageBack),    // KEY_PAGEUP
+    (105, Key::PageBack),    // KEY_LEFT
+    (103, Key::PageBack),    // KEY_UP
+    (109, Key::PageForward), // KEY_PAGEDOWN
+    (106, Key::PageForward), // KEY_RIGHT
+    (108, Key::PageForward), // KEY_DOWN
+    (57, Key::PageForward),  // KEY_SPACE
+    (28, Key::Enter),        // KEY_ENTER
+    (96, Key::Enter),        // KEY_KPENTER
+    (1, Key::Back),          // KEY_ESC
+    (102, Key::Home),        // KEY_HOME
+    (127, Key::Menu),        // KEY_COMPOSE
+    (139, Key::Menu),        // KEY_MENU
+];
+
+/// evdev code from a USB device to Rosie key. Everything else (letters, shift, a keyboard's
+/// own power or volume keys) is `Key::Other(code)`: never Power.
+pub fn map_key_usb(code: u16) -> Key {
+    USB_KEY_TABLE.iter().find(|(c, _)| *c == code).map(|(_, k)| *k).unwrap_or(Key::Other(code))
+}
+
 fn map_key(code: u16) -> Key {
     KEY_TABLE.iter().find(|(c, _)| *c == code).map(|(_, k)| *k).unwrap_or(Key::Other(code))
 }
 
+/// Open an event node non-blocking, on the monotonic clock. `None` when it cannot be opened.
+fn open_node(path: &Path) -> Option<File> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path).ok()?;
+    let clock: libc::c_int = libc::CLOCK_MONOTONIC;
+    // Best effort; fails harmlessly on anything that is not an event device.
+    unsafe { libc::ioctl(f.as_raw_fd(), EVIOCSCLOCKID as _, &clock as *const libc::c_int) };
+    Some(f)
+}
+
+/// An inotify descriptor watching `dir` for new entries (`None` if inotify is unavailable).
+fn watch_dir(dir: &Path) -> Option<File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: fd is a fresh descriptor that nothing else owns.
+    let f = unsafe { File::from_raw_fd(fd) };
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let w = unsafe { libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_CREATE | libc::IN_MOVED_TO) };
+    (w >= 0).then_some(f)
+}
+
 pub struct ErosInput {
     devices: Vec<Device>,
+    /// The directory the devices came from and its inotify watch: nodes that appear later
+    /// (a USB keyboard) are opened, nodes that vanish are dropped by their hang-up.
+    dir: Option<PathBuf>,
+    notify: Option<File>,
     adjust: Adjust,
     pending: VecDeque<Event>,
 }
@@ -283,35 +392,53 @@ impl ErosInput {
             }
         }
         nodes.sort();
-        let mut files = Vec::new();
+        let mut devices = Vec::new();
         for (_, path) in nodes {
-            let opened = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-                .open(&path);
-            if let Ok(f) = opened {
-                let clock: libc::c_int = libc::CLOCK_MONOTONIC;
-                // Best effort; fails harmlessly on anything that is not an event device.
-                unsafe { libc::ioctl(f.as_raw_fd(), EVIOCSCLOCKID as _, &clock as *const libc::c_int) };
-                files.push(f);
+            if let Some(f) = open_node(&path) {
+                devices.push(Device::new(f, Some(path)));
             }
         }
-        if files.is_empty() {
+        if devices.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no input devices in {}", dir.display()),
             ));
         }
-        Ok(Self::from_files(files, touch_adjust))
+        let mut me = Self::from_devices(devices, touch_adjust);
+        me.dir = Some(dir.to_path_buf());
+        me.notify = watch_dir(dir);
+        Ok(me)
+    }
+
+    fn from_devices(devices: Vec<Device>, touch_adjust: &str) -> Self {
+        ErosInput { devices, dir: None, notify: None, adjust: Adjust::parse(touch_adjust), pending: VecDeque::new() }
+    }
+
+    /// Open the `event*` nodes of the watched directory that are not open yet.
+    fn rescan(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut nodes: Vec<(u32, PathBuf)> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().to_str()?.strip_prefix("event")?.parse::<u32>().ok()?;
+                Some((n, e.path()))
+            })
+            .collect();
+        nodes.sort();
+        for (_, path) in nodes {
+            if self.devices.iter().any(|d| d.path.as_deref() == Some(path.as_path())) {
+                continue;
+            }
+            if let Some(f) = open_node(&path) {
+                self.devices.push(Device::new(f, Some(path)));
+            }
+        }
     }
 
     /// For tests and callers that opened the devices themselves (non-blocking).
     pub fn from_files(files: Vec<File>, touch_adjust: &str) -> Self {
-        ErosInput {
-            devices: files.into_iter().map(Device::new).collect(),
-            adjust: Adjust::parse(touch_adjust),
-            pending: VecDeque::new(),
-        }
+        Self::from_devices(files.into_iter().map(|f| Device::new(f, None)).collect(), touch_adjust)
     }
 
     /// Same, from raw descriptors (ownership passes to the returned value).
@@ -332,7 +459,7 @@ impl crate::Input for ErosInput {
                 return Ok(self.pending.drain(..).collect());
             }
             let remaining = timeout.map(|t| t.saturating_sub(start.elapsed()));
-            if self.devices.is_empty() {
+            if self.devices.is_empty() && self.notify.is_none() {
                 return match remaining {
                     None => Err(io::Error::new(io::ErrorKind::NotFound, "no input devices left")),
                     Some(r) => {
@@ -351,6 +478,11 @@ impl crate::Input for ErosInput {
                 .iter()
                 .map(|d| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 })
                 .collect();
+            // The hotplug watch comes last.
+            let ndev = fds.len();
+            if let Some(n) = &self.notify {
+                fds.push(libc::pollfd { fd: n.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            }
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
             if n < 0 {
                 let e = io::Error::last_os_error();
@@ -366,7 +498,19 @@ impl crate::Input for ErosInput {
                 continue;
             }
             let mut gone = Vec::new();
+            let mut rescan = false;
             for (i, pfd) in fds.iter().enumerate() {
+                if i >= ndev {
+                    if pfd.revents != 0 {
+                        // Empty the watch (the events themselves do not matter), then look.
+                        if let Some(n) = self.notify.as_mut() {
+                            let mut sink = [0u8; 1024];
+                            while matches!(n.read(&mut sink), Ok(k) if k > 0) {}
+                        }
+                        rescan = true;
+                    }
+                    continue;
+                }
                 if pfd.revents == 0 {
                     continue;
                 }
@@ -382,6 +526,9 @@ impl crate::Input for ErosInput {
             }
             for i in gone.into_iter().rev() {
                 self.devices.remove(i);
+            }
+            if rescan {
+                self.rescan();
             }
             if self.pending.is_empty() {
                 if let Some(t) = timeout {
@@ -654,6 +801,8 @@ mod tests {
         // A writer that came and went: the fifo reports hang-up and is dropped.
         let _ = inp.poll(Some(Duration::from_millis(20))).unwrap();
         assert!(inp.devices.is_empty());
+        // Without the hotplug watch nothing can ever arrive: an unbounded wait is an error.
+        inp.notify = None;
         assert!(inp.poll(None).is_err());
         assert!(inp.poll(Some(Duration::from_millis(10))).unwrap().is_empty());
     }
@@ -674,5 +823,48 @@ mod tests {
     fn empty_dir_is_an_error() {
         let rig = Rig::new("empty", 0);
         assert!(ErosInput::open_dir(&rig.dir, "").is_err());
+    }
+
+    #[test]
+    fn usb_keys_mean_what_they_say() {
+        let k = map_key_usb;
+        for c in [104, 105, 103] {
+            assert_eq!(k(c), Key::PageBack, "{c}");
+        }
+        for c in [109, 106, 108, 57] {
+            assert_eq!(k(c), Key::PageForward, "{c}");
+        }
+        assert_eq!((k(28), k(96), k(1), k(102)), (Key::Enter, Key::Enter, Key::Back, Key::Home));
+        assert_eq!((k(127), k(139)), (Key::Menu, Key::Menu));
+        // Not inherited from the bezel table: no inversion, no Power, no volume paging.
+        assert_eq!(map_key(104), Key::PageForward);
+        assert_eq!(k(116), Key::Other(116));
+        assert_eq!(k(115), Key::Other(115));
+        assert_eq!(k(30), Key::Other(30));
+    }
+
+    #[test]
+    fn device_that_appears_later_is_picked_up() {
+        let rig = Rig::new("hotplug", 1);
+        let mut inp = ErosInput::open_dir(&rig.dir, "").unwrap();
+        let _w0 = rig.writer(0);
+        assert_eq!(inp.devices.len(), 1);
+        // A new node appears (a USB keyboard): the next poll opens it.
+        let p = CString::new(rig.dir.join("event7").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
+        assert!(inp.poll(Some(Duration::from_millis(100))).unwrap().is_empty());
+        assert_eq!(inp.devices.len(), 2);
+        let mut w = OpenOptions::new().write(true).open(rig.dir.join("event7")).unwrap();
+        w.write_all(&rec(1, 0, EV_KEY, 28, 1)).unwrap();
+        assert_eq!(inp.poll(T).unwrap(), vec![Event::Key { key: Key::Enter, down: true, time_ms: 1000 }]);
+        // It goes away again: hang-up drops it, the built-in one stays.
+        drop(w);
+        let _ = inp.poll(Some(Duration::from_millis(50))).unwrap();
+        assert_eq!(inp.devices.len(), 1);
+        // Plugged in again under the same name.
+        std::fs::remove_file(rig.dir.join("event7")).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
+        let _ = inp.poll(Some(Duration::from_millis(100))).unwrap();
+        assert_eq!(inp.devices.len(), 2);
     }
 }

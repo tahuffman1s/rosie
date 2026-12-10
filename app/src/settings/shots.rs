@@ -121,6 +121,8 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
         shot(app, p, state, out, &format!("screentest-{n}"))?;
     }
     go(app, p, Page::DeviceInfo)?;
+    // The free space comes from a worker thread; a still waits for it.
+    crate::sd::settle_space(app, p);
     shot(app, p, state, out, "device-info")?;
     app.page = 1;
     shot(app, p, state, out, "device-info-2")?;

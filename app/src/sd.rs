@@ -9,6 +9,7 @@ use rosie_platform::{Paths, Platform};
 use rosie_ui::refresh::Change;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 /// How often the idle app looks at the state file (a small read).
@@ -45,6 +46,28 @@ impl Source {
     }
 }
 
+/// Which volume a free-space answer is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vol {
+    Internal,
+    Sd,
+}
+
+/// What one volume's free-space query is up to. `key` is (mount path, epoch) of the value
+/// shown; `running` is a worker thread that has not answered yet (one at a time: a FAT32
+/// card's first statvfs takes 12-21 s and queued ones would only pile up behind it).
+#[derive(Default)]
+struct Slot {
+    key: Option<(PathBuf, u64)>,
+    running: bool,
+}
+
+struct SpaceAnswer {
+    vol: Vol,
+    key: (PathBuf, u64),
+    value: Option<(u64, u64)>,
+}
+
 pub struct State {
     /// Where the card is mounted on this platform; `None` when there is no SD slot.
     pub root: Option<PathBuf>,
@@ -53,14 +76,25 @@ pub struct State {
     /// Result of the last eject / mount, for the Storage page.
     pub note: Option<String>,
     pub light: StatusLight,
-    /// (total, free) of the internal volume and of the card, loaded by `load_space`.
+    /// (total, free) of the internal volume and of the card, loaded in the background by
+    /// `load_space` (never on the UI thread: see `request_space`). `None` while
+    /// `space_checking` or when the platform cannot say.
     pub internal_space: Option<(u64, u64)>,
     pub sd_space: Option<(u64, u64)>,
     pub(crate) last: Option<Instant>,
+    /// Bumped whenever a cached free-space value may be wrong: the card came, went or was
+    /// remounted, or Rosie wrote to / deleted from a volume (`space_changed`).
+    epoch: u64,
+    internal_path: PathBuf,
+    internal_slot: Slot,
+    sd_slot: Slot,
+    space_tx: Sender<SpaceAnswer>,
+    space_rx: Receiver<SpaceAnswer>,
 }
 
 impl State {
     pub fn new(p: &Platform) -> State {
+        let (space_tx, space_rx) = channel();
         State {
             root: p.system.sd_mount_point(),
             state: p.system.sd_state(),
@@ -69,7 +103,32 @@ impl State {
             internal_space: None,
             sd_space: None,
             last: None,
+            epoch: 0,
+            internal_path: p.system.paths().books,
+            internal_slot: Slot::default(),
+            sd_slot: Slot::default(),
+            space_tx,
+            space_rx,
         }
+    }
+
+    fn sd_path(&self) -> Option<&PathBuf> {
+        self.root.as_ref().filter(|_| self.mounted())
+    }
+
+    /// A free-space query is running in the background (`App::wants_tick`).
+    pub fn space_running(&self) -> bool {
+        self.internal_slot.running || self.sd_slot.running
+    }
+
+    /// The internal volume's value has not arrived yet (show "Checking...").
+    pub fn internal_checking(&self) -> bool {
+        self.internal_space.is_none() && self.internal_slot.key.as_ref() != Some(&(self.internal_path.clone(), self.epoch))
+    }
+
+    /// The card is mounted and its value has not arrived yet (show "Checking...").
+    pub fn sd_checking(&self) -> bool {
+        self.sd_path().is_some_and(|r| self.sd_space.is_none() && self.sd_slot.key.as_ref() != Some(&(r.clone(), self.epoch)))
     }
 
     /// The device has an SD slot Rosie knows about.
@@ -176,25 +235,121 @@ pub fn poll(app: &mut App, p: &mut Platform, force: bool) -> bool {
         }
     }
     app.changed();
-    load_space(app, p);
+    // A new mount: the old card's numbers are wrong and the new one's are asked for when a
+    // screen shows them (`tick`, `load_space`), not here: this runs on the UI thread.
+    space_changed(app);
+    app.sd.sd_space = None;
     true
 }
 
-/// Free space of both volumes, for the Storage page.
+/// Something may have changed how much room a volume has: the card came, went or was
+/// remounted, or Rosie wrote to / deleted from storage (Calibre received or deleted a
+/// book, a book was deleted from the library). Drops the cached free space; a screen that
+/// shows it asks again in the background. Cheap, call it freely.
+pub fn space_changed(app: &mut App) {
+    app.sd.epoch += 1;
+}
+
+/// Free space of both volumes, for the Storage and Device info pages. Never blocks: the
+/// numbers are asked for on worker threads (a statvfs on a FAT32 card reads the whole FAT
+/// the first time after a mount, 12-21 s on a 1 TB card), kept per mount and epoch, and
+/// delivered by `tick`. Until then `internal_space` / `sd_space` hold the previous value
+/// (or `None`, shown as "Checking...").
 pub fn load_space(app: &mut App, p: &Platform) {
-    let books = p.system.paths().books;
-    app.sd.internal_space = p.system.space(&books);
-    app.sd.sd_space = match (&app.sd.root, app.sd.mounted()) {
-        (Some(r), true) => p.system.space(r),
-        _ => None,
-    };
+    request_space(app, p);
+}
+
+fn request_space(app: &mut App, p: &Platform) {
+    let epoch = app.sd.epoch;
+    let want = [
+        (Vol::Internal, Some(app.sd.internal_path.clone())),
+        (Vol::Sd, app.sd.sd_path().cloned()),
+    ];
+    for (vol, path) in want {
+        let slot = match vol {
+            Vol::Internal => &mut app.sd.internal_slot,
+            Vol::Sd => &mut app.sd.sd_slot,
+        };
+        let Some(path) = path else { continue };
+        let key = (path.clone(), epoch);
+        if slot.running || slot.key.as_ref() == Some(&key) {
+            continue;
+        }
+        slot.running = true;
+        let (f, tx) = (p.system.space_fn(), app.sd.space_tx.clone());
+        let spawned = std::thread::Builder::new().name("rosie-space".into()).spawn(move || {
+            let value = f(&path);
+            let _ = tx.send(SpaceAnswer { vol, key, value });
+        });
+        if spawned.is_err() {
+            match vol {
+                Vol::Internal => app.sd.internal_slot.running = false,
+                Vol::Sd => app.sd.sd_slot.running = false,
+            }
+        }
+    }
+}
+
+/// Take the workers' answers; `true` when a number that is current arrived.
+fn collect_space(app: &mut App) -> bool {
+    let mut fresh = false;
+    while let Ok(a) = app.sd.space_rx.try_recv() {
+        let (slot, now) = match a.vol {
+            Vol::Internal => (&mut app.sd.internal_slot, Some(app.sd.internal_path.clone())),
+            Vol::Sd => (&mut app.sd.sd_slot, app.sd.root.clone().filter(|_| app.sd.state.as_ref().is_some_and(|s| s.is_mounted()))),
+        };
+        slot.running = false;
+        // An answer for a card that has since been ejected or swapped is dropped; the next
+        // look (the page is open, or opened) asks again.
+        if a.key.1 != app.sd.epoch || now.as_ref() != Some(&a.key.0) {
+            continue;
+        }
+        slot.key = Some(a.key);
+        match a.vol {
+            Vol::Internal => app.sd.internal_space = a.value,
+            Vol::Sd => app.sd.sd_space = a.value,
+        }
+        fresh = true;
+    }
+    fresh
+}
+
+/// A screen that shows free space is open.
+fn shows_space(app: &App) -> bool {
+    matches!(app.screen, Screen::Setting(crate::settings::Page::Storage | crate::settings::Page::DeviceInfo))
+}
+
+/// For `App::wants_tick`: wake up to collect a free-space answer.
+pub fn wants_tick(app: &App) -> bool {
+    app.sd.space_running()
+}
+
+/// Tests and still renders: wait (up to 10 s) for the free-space queries of the open
+/// screen to answer, then collect them. The app itself never waits.
+pub fn settle_space(app: &mut App, p: &Platform) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if shows_space(app) {
+            request_space(app, p);
+        }
+        collect_space(app);
+        if !app.sd.space_running() || Instant::now() > until {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// For `App::tick`: notice a card coming or going. Redraws unless a book is open.
 pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
     let was_reading = matches!(app.screen, Screen::Reader(_) | Screen::Contents(_));
+    // Free space that arrived (or went stale) for a page that shows it.
+    let arrived = collect_space(app);
+    if shows_space(app) {
+        request_space(app, p);
+    }
     if !poll(app, p, false) {
-        return Ok(None);
+        return Ok((arrived && shows_space(app)).then_some(Change::Content));
     }
     let reading = matches!(app.screen, Screen::Reader(_) | Screen::Contents(_));
     Ok(match (was_reading, reading) {

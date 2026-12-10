@@ -11,11 +11,7 @@ pub fn first_page(path: &Path, format: Format) -> Option<Vec<u8>> {
         return None;
     }
     let reflow = Reflow::default();
-    let doc = Document::open(path, &reflow).ok()?;
-    if doc.page_count() == 0 {
-        return None;
-    }
-    let img = doc.cover(reflow.width, reflow.height).ok()?;
+    let img = Document::first_page(path, &reflow, reflow.width, reflow.height).ok()?;
     let grey = image::GrayImage::from_raw(img.width, img.height, img.pixels)?;
     let mut out = std::io::Cursor::new(Vec::new());
     grey.write_to(&mut out, image::ImageFormat::Png).ok()?;

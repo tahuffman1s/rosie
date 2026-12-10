@@ -1,5 +1,6 @@
 //! Cover thumbnails: decode, grey, fit, save as PNG.
 
+use super::cio;
 use crate::ThumbSizes;
 use image::imageops::FilterType;
 use image::GrayImage;
@@ -7,24 +8,21 @@ use std::path::{Path, PathBuf};
 
 /// `cover.jpg` / `cover.png` in a book's directory (Calibre layout).
 pub fn dir_cover(dir: &Path) -> Option<Vec<u8>> {
-    for name in ["cover.jpg", "cover.jpeg", "cover.png"] {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                if e.file_name().to_string_lossy().to_ascii_lowercase() == name {
-                    if let Ok(b) = std::fs::read(e.path()) {
-                        return Some(b);
-                    }
-                }
-            }
+    // One pass over the folder for all three names, in this order of preference.
+    let mut found: [Option<PathBuf>; 3] = [None, None, None];
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if let Some(i) = ["cover.jpg", "cover.jpeg", "cover.png"].iter().position(|k| *k == n) {
+            found[i].get_or_insert_with(|| e.path());
         }
     }
-    None
+    found.into_iter().flatten().find_map(|p| cio::read(&p).ok())
 }
 
 /// A cover image saved next to the book under the book's file name (`Title.epub` with
 /// `Title.jpg`), as the eros Calibre plugin does when Calibre sends a book over USB.
 pub fn sidecar_cover(book: &Path) -> Option<Vec<u8>> {
-    ["jpg", "jpeg", "png"].iter().find_map(|ext| std::fs::read(book.with_extension(ext)).ok())
+    ["jpg", "jpeg", "png"].iter().find_map(|ext| cio::read(&book.with_extension(ext)).ok())
 }
 
 /// The cover the wireless Calibre connection stored for a book: `<root>/.covers/<lpath>.jpg`.
@@ -32,7 +30,7 @@ pub fn wireless_cover(root: &Path, book: &Path) -> Option<Vec<u8>> {
     let rel = book.strip_prefix(root).ok()?;
     let mut name = root.join(".covers").join(rel).into_os_string();
     name.push(".jpg");
-    std::fs::read(name).ok()
+    cio::read(Path::new(&name)).ok()
 }
 
 pub fn thumb_paths(thumbs_dir: &Path, id: i64) -> (PathBuf, PathBuf) {
@@ -107,10 +105,10 @@ pub fn make_thumbs(bytes: &[u8], thumbs_dir: &Path, id: i64, sizes: ThumbSizes) 
     let (hw, hh) = fit(w, h, sizes.hero.0.max(1), sizes.hero.1.max(1));
     let (gw, gh) = fit(w, h, sizes.grid.0.max(1), sizes.grid.1.max(1));
     let big = scale(&grey, hw, hh);
-    drop(grey);
     save_png(&big, &hero)?;
-    // The grid one from the hero one when that is at least as big (much less to read).
-    let small = if hw >= gw && hh >= gh { scale(&big, gw, gh) } else { scale(&decode_grey(bytes)?, gw, gh) };
+    // The grid one from the hero one when that is at least as big (much less to read), else
+    // from the same decode (the cover is decoded once either way).
+    let small = if hw >= gw && hh >= gh { scale(&big, gw, gh) } else { scale(&grey, gw, gh) };
     save_png(&small, &grid)?;
     Some((grid, hero))
 }

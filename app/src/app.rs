@@ -2,8 +2,9 @@
 //! and the input loop. Elm-like; screens live in `screens/`.
 use crate::screens;
 use crate::screens::{reader, search};
-use rosie_library::{Book, BookId, Config, Group, Library, Sort, Status, ThumbSizes};
-use rosie_platform::{BatteryState, Event, Platform};
+use crate::covers::Covers;
+use rosie_library::{Book, BookId, Config, Folder, Group, HiddenWhy, Library, ScanReport, Sort, Status, ThumbSizes};
+use rosie_platform::{BatteryState, Event, Platform, Refresh};
 use rosie_ui::canvas::{Canvas, GreyImage};
 use rosie_ui::gesture::{Dir, Gesture, Recognizer};
 use rosie_ui::refresh::{Change, Planner};
@@ -67,6 +68,8 @@ pub enum Screen {
     /// The table of contents of the open book.
     Contents(BookId),
     Search,
+    /// Books the user hid and files the filter dropped (`Library::hidden`).
+    Hidden,
     /// A settings page below the Settings tab (`crate::settings`).
     Setting(crate::settings::Page),
     // Feature screens (each module owns its `Page`).
@@ -78,18 +81,21 @@ pub enum Screen {
     Readx(crate::readx::Page),
 }
 
+/// What the Library groups the books by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    Grid,
-    List,
+    Books,
     Authors,
     Series,
     Collections,
     Folders,
 }
 
-impl View {
-    pub const ALL: [View; 6] = [View::Grid, View::List, View::Authors, View::Series, View::Collections, View::Folders];
+/// How the Library draws books.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Covers,
+    List,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,10 +116,14 @@ pub enum Msg {
     OpenFolder(std::path::PathBuf),
     SeeAll,
     SetView(View),
+    SetLayout(Layout),
     SetFilter(Filter),
     SetSource(crate::sd::Source),
-    OpenSort,
+    /// The Library's options sheet.
+    OpenOptions,
     SetSort(Sort),
+    /// Book actions of the Library (`crate::shelf`).
+    Shelf(crate::shelf::Msg),
     ToggleFinished(BookId),
     ToggleLight,
     Brightness(u8),
@@ -124,6 +134,8 @@ pub enum Msg {
     OpenSearch,
     /// A key of the on-screen keyboard (Search).
     Key(rosie_ui::widget::KeyPress),
+    /// Screen-update settings (`crate::eink`).
+    Eink(crate::eink::Msg),
     ShowKeyboard,
     /// A tap in the reader's page zones: no pressed feedback.
     ReaderTurn(i32),
@@ -151,12 +163,37 @@ impl Msg {
     }
 }
 
-/// Query results, kept until the library changes.
+type ShelfKey = (Sort, Filter, crate::sd::Source);
+
+/// The first books of a series or collection and its author, for the group lists.
+#[derive(Clone, Default)]
+pub struct GroupInfo {
+    pub author: String,
+    pub firsts: Vec<Book>,
+}
+
+/// The hidden books and the rows of the Hidden screen.
+pub struct HiddenList {
+    pub items: Vec<(Book, HiddenWhy)>,
+}
+
+/// Query results and lists prepared for the screens, kept until the library changes.
 #[derive(Default)]
 struct Cache {
     all: HashMap<Sort, Rc<Vec<Book>>>,
+    /// The Books view: `all` with the filter and the storage choice applied.
+    shelf: Option<(ShelfKey, Rc<Vec<Book>>)>,
     authors: Option<Rc<Vec<Group>>>,
     series: Option<Rc<Vec<Group>>>,
+    tags: Option<Rc<Vec<Group>>>,
+    series_info: Option<Rc<HashMap<String, GroupInfo>>>,
+    tag_info: Option<Rc<HashMap<String, GroupInfo>>>,
+    /// Books of one author / series / collection (`'a'`, `'s'`, `'c'` and the name).
+    of: HashMap<(char, String), Rc<Vec<Book>>>,
+    folders: HashMap<Option<PathBuf>, Rc<Folder>>,
+    /// Lowercase search text of each book of `all(Sort::Title)`.
+    hay: Option<Rc<Vec<String>>>,
+    hidden: Option<Rc<HiddenList>>,
 }
 
 pub const FULL_CYCLE: [u32; 4] = [4, 8, 16, 0];
@@ -171,8 +208,8 @@ pub struct App {
     pub data_dir: PathBuf,
     cache: RefCell<Cache>,
     pub text: Text,
-    covers: HashMap<(i64, u32, u32), Rc<GreyImage>>,
-    thumbs: HashMap<(i64, bool), Option<Rc<GreyImage>>>,
+    /// Shared with the virtual lists, which fetch covers while they lay out.
+    pub(crate) covers: Rc<RefCell<Covers>>,
     pub(crate) idx: crate::index::State,
     pub reader: Option<reader::Reader>,
     /// Body text size of the reader, in points.
@@ -194,11 +231,17 @@ pub struct App {
     /// Written by a `Paged` widget at layout: its page count wins over `pages`.
     pub paged: rosie_ui::widget::PageSink,
     pub view: View,
+    pub layout: Layout,
     pub filter: Filter,
     /// Internal storage, the SD card or both (Library).
     pub source: crate::sd::Source,
     pub sort: Sort,
+    /// Generic "a sheet is open" flag some settings pages use (Library sheets are in `shelf`).
     pub sort_open: bool,
+    /// The Library's sheets (options, book actions, delete confirmation).
+    pub shelf: crate::shelf::State,
+    /// Counts library changes; screens with prepared lists compare it.
+    pub gen: u64,
 
     pub light_on: bool,
     pub brightness: u8,
@@ -209,12 +252,15 @@ pub struct App {
     pub settings: crate::settings::State,
     /// When `Power::suspend` last returned (power-key debounce, `settings::WAKE_IGNORE`).
     pub last_wake: Option<Instant>,
+    /// Overnight maintenance (`crate::overnight`): while headless nothing is drawn.
+    pub(crate) overnight: crate::overnight::State,
     /// The button map and press state (`<books>/eros/keymap.toml`, see `crate::keymap`).
     pub keys: crate::keymap::Keys,
     /// Saved settings (`<data>/settings.txt`), one key prefix per feature.
     pub prefs: crate::prefs::Prefs,
     pub typo: crate::typo::State,
     pub quick: crate::quick::State,
+    pub orient: crate::orient::State,
     pub timeset: crate::timeset::State,
     pub cal: crate::cal::State,
     pub apps: crate::apps::State,
@@ -222,6 +268,8 @@ pub struct App {
     pub sd: crate::sd::State,
     /// USB drive mode (`crate::usb`).
     pub usb: crate::usb::State,
+    /// USB accessories (`crate::usbhost`).
+    pub usbhost: crate::usbhost::State,
 
     /// Status bar clock, from `Platform::clock` (set on every redraw).
     time: String,
@@ -253,15 +301,18 @@ impl App {
             data_dir: paths.data.clone(),
             cache: RefCell::new(Cache::default()),
             text,
-            covers: HashMap::new(),
-            thumbs: HashMap::new(),
+            covers: Rc::new(RefCell::new(Covers::default())),
             idx: Default::default(),
             reader: None,
             font_pt: prefs.get_or("reader.font_pt", 11.0f32).clamp(reader::MIN_PT, reader::MAX_PT),
             search: search::State::default(),
             canvas: Canvas::new(w, h),
             shown: vec![255; (w * h) as usize],
-            planner: Planner::new(w, h),
+            planner: {
+                let mut pl = Planner::new(w, h);
+                pl.set_policy(crate::eink::policy(&prefs));
+                pl
+            },
             rec: Recognizer::new(),
             tree: None,
             pressed: None,
@@ -270,11 +321,14 @@ impl App {
             page: 0,
             pages: 1,
             paged: Default::default(),
-            view: View::Grid,
+            view: View::Books,
+            layout: Layout::Covers,
             filter: Filter::All,
             source: crate::sd::Source::All,
             sort: Sort::Recent,
             sort_open: false,
+            shelf: Default::default(),
+            gen: 0,
             light_on: b > 0,
             brightness: if b > 0 { b } else { 60 },
             warmth: wm,
@@ -283,14 +337,17 @@ impl App {
             full_cycle: 1,
             settings: crate::settings::State::new(p),
             last_wake: None,
+            overnight: Default::default(),
             typo: crate::typo::State::new(p, &prefs),
             quick: crate::quick::State::new(p, &prefs),
+            orient: crate::orient::State::new(p),
             timeset: crate::timeset::State::new(p, &prefs),
             cal: crate::cal::State::new(p, &prefs),
             apps: crate::apps::State::new(p, &prefs),
             readx: crate::readx::State::new(p, &prefs),
             sd: crate::sd::State::new(p),
             usb: crate::usb::State::new(p),
+            usbhost: crate::usbhost::State::new(p),
             prefs,
             time: clock_text(p),
             now: p.clock.unix(),
@@ -311,32 +368,50 @@ impl App {
     /// of the real one while the storage is exported). Cached results and covers go.
     pub(crate) fn swap_library(&mut self, lib: Library) -> Library {
         self.changed();
-        self.covers.clear();
-        self.thumbs.clear();
+        self.covers.borrow_mut().clear();
         std::mem::replace(&mut self.lib, lib)
     }
 
     /// Drop the cached covers of books whose cover or metadata changed.
     pub(crate) fn evict_covers(&mut self, ids: &[BookId]) {
-        self.covers.retain(|k, _| !ids.iter().any(|i| i.0 == k.0));
-        self.thumbs.retain(|k, _| !ids.iter().any(|i| i.0 == k.0));
+        self.covers.borrow_mut().evict(ids);
     }
 
     /// Forget cached query results (after a change to the library).
     pub fn changed(&mut self) {
         *self.cache.borrow_mut() = Cache::default();
+        self.gen += 1;
     }
 
     pub fn book(&self, id: BookId) -> Option<Book> {
         self.lib.book(id).ok()
     }
 
+    /// Every book, sorted; hidden ones are not in it.
     pub fn all(&self, sort: Sort) -> Rc<Vec<Book>> {
         if let Some(v) = self.cache.borrow().all.get(&sort) {
             return v.clone();
         }
         let v = Rc::new(self.lib.all(sort).unwrap_or_default());
         self.cache.borrow_mut().all.insert(sort, v.clone());
+        v
+    }
+
+    /// The Books view: sorted, with the Show filter and the storage choice applied.
+    pub fn shelf_books(&self) -> Rc<Vec<Book>> {
+        let key = (self.sort, self.filter, self.source);
+        if let Some((k, v)) = &self.cache.borrow().shelf {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let all = self.all(self.sort);
+        let v = if self.filter == Filter::All && self.source == crate::sd::Source::All {
+            all
+        } else {
+            Rc::new(all.iter().filter(|b| self.filter.keeps(b.status) && self.source.keeps(self.sd.on_sd(&b.path))).cloned().collect())
+        };
+        self.cache.borrow_mut().shelf = Some((key, v.clone()));
         v
     }
 
@@ -358,6 +433,92 @@ impl App {
         v
     }
 
+    /// Tags and Calibre collections.
+    pub fn tags(&self) -> Rc<Vec<Group>> {
+        if let Some(v) = &self.cache.borrow().tags {
+            return v.clone();
+        }
+        let v = Rc::new(self.lib.tags().unwrap_or_default());
+        self.cache.borrow_mut().tags = Some(v.clone());
+        v
+    }
+
+    /// First covers and author of every series, from one pass over the library.
+    pub fn series_info(&self) -> Rc<HashMap<String, GroupInfo>> {
+        if let Some(v) = &self.cache.borrow().series_info {
+            return v.clone();
+        }
+        let v = Rc::new(crate::screens::library::group_info(&self.all(Sort::Title), false));
+        self.cache.borrow_mut().series_info = Some(v.clone());
+        v
+    }
+
+    pub fn tag_info(&self) -> Rc<HashMap<String, GroupInfo>> {
+        if let Some(v) = &self.cache.borrow().tag_info {
+            return v.clone();
+        }
+        let v = Rc::new(crate::screens::library::group_info(&self.all(Sort::Title), true));
+        self.cache.borrow_mut().tag_info = Some(v.clone());
+        v
+    }
+
+    /// Books of one author (`'a'`), series (`'s'`) or collection (`'c'`).
+    pub fn books_of(&self, kind: char, name: &str) -> Rc<Vec<Book>> {
+        let key = (kind, name.to_string());
+        if let Some(v) = self.cache.borrow().of.get(&key) {
+            return v.clone();
+        }
+        let v = Rc::new(match kind {
+            'a' => self.lib.by_author(name).unwrap_or_default(),
+            's' => self.lib.by_series(name).unwrap_or_default(),
+            _ => crate::screens::library::collection_books(self, name),
+        });
+        self.cache.borrow_mut().of.insert(key, v.clone());
+        v
+    }
+
+    pub fn folder(&self, dir: Option<&Path>) -> Rc<Folder> {
+        let key = dir.map(Path::to_path_buf);
+        if let Some(v) = self.cache.borrow().folders.get(&key) {
+            return v.clone();
+        }
+        let v = Rc::new(self.lib.folder(dir).unwrap_or(Folder { path: key.clone(), folders: vec![], books: vec![] }));
+        self.cache.borrow_mut().folders.insert(key, v.clone());
+        v
+    }
+
+    /// Lowercase text to search in, one entry per book of `all(Sort::Title)`.
+    pub fn search_hay(&self) -> Rc<Vec<String>> {
+        if let Some(v) = &self.cache.borrow().hay {
+            return v.clone();
+        }
+        let v: Vec<String> = self
+            .all(Sort::Title)
+            .iter()
+            .map(|b| {
+                let mut s = b.title.to_lowercase();
+                for t in b.authors.iter().chain(b.series.iter().map(|s| &s.name)).chain(b.tags.iter()) {
+                    s.push('\n');
+                    s.push_str(&t.to_lowercase());
+                }
+                s
+            })
+            .collect();
+        let v = Rc::new(v);
+        self.cache.borrow_mut().hay = Some(v.clone());
+        v
+    }
+
+    /// Hidden books: those the user hid first, then those the filter dropped.
+    pub fn hidden(&self) -> Rc<HiddenList> {
+        if let Some(v) = &self.cache.borrow().hidden {
+            return v.clone();
+        }
+        let v = Rc::new(HiddenList { items: self.lib.hidden().unwrap_or_default() });
+        self.cache.borrow_mut().hidden = Some(v.clone());
+        v
+    }
+
     /// The book being read most recently.
     pub fn current(&self) -> Option<Book> {
         self.lib.continue_reading(1).ok().and_then(|v| v.into_iter().next())
@@ -367,30 +528,19 @@ impl App {
         self.lib.recently_added(n).unwrap_or_default()
     }
 
-    /// A cover scaled for `w` x `h`: the library's grey thumbnail (the grid one, or the
-    /// hero one for big covers), else a placeholder with the title.
+    /// A cover scaled for `w` x `h` (see `Covers::get`).
     pub fn cover(&mut self, b: &Book, w: u32, h: u32) -> Rc<GreyImage> {
-        let key = (b.id.0, w, h);
-        if let Some(c) = self.covers.get(&key) {
-            return c.clone();
-        }
-        if b.cover_thumb.is_none() {
-            self.lib.want_cover(b.id);
-        }
-        let img = self.thumb(b, w > 220).unwrap_or_else(|| Rc::new(crate::widgets::placeholder(&mut self.text, &b.title, w, h)));
-        self.covers.insert(key, img.clone());
+        let covers = self.covers.clone();
+        let img = covers.borrow_mut().get(&mut self.text, b, w, h);
+        self.want_covers();
         img
     }
 
-    fn thumb(&mut self, b: &Book, hero: bool) -> Option<Rc<GreyImage>> {
-        self.thumbs
-            .entry((b.id.0, hero))
-            .or_insert_with(|| {
-                let path = if hero { b.cover_hero.as_ref().or(b.cover_thumb.as_ref()) } else { b.cover_thumb.as_ref() }?;
-                let g = image::open(path).ok()?.to_luma8();
-                Some(Rc::new(GreyImage { width: g.width(), height: g.height(), pixels: g.into_raw() }))
-            })
-            .clone()
+    /// Tell the library which covers the screen lacks, so it makes them next.
+    pub(crate) fn want_covers(&mut self) {
+        for id in self.covers.borrow_mut().take_wanted() {
+            self.lib.want_cover(id);
+        }
     }
 
     /// Screen size in pixels.
@@ -441,6 +591,7 @@ impl App {
             Screen::Reader(_) => reader::view(self),
             Screen::Contents(_) => reader::contents_view(self),
             Screen::Search => search::view(self),
+            Screen::Hidden => screens::library::hidden_view(self),
             Screen::Setting(pg) => crate::settings::view(self, pg),
             Screen::Root(Tab::Apps) => crate::apps::view(self, crate::apps::Page::Main),
             Screen::Typo(pg) => crate::typo::view(self, pg),
@@ -450,13 +601,13 @@ impl App {
             Screen::Apps(pg) => crate::apps::view(self, pg),
             Screen::Readx(pg) => crate::readx::view(self, pg),
         };
-        if self.sort_open && self.screen == Screen::Root(Tab::Library) {
-            root = screens::library::with_sort_sheet(self, root);
+        if self.shelf.any() {
+            root = crate::shelf::overlays(self, root);
         }
         if self.quick.open {
             root = crate::quick::overlay(self, root);
         }
-        crate::usb::overlay_over(self, root)
+        crate::usb::overlay_over(self, crate::usbhost::overlay_over(self, root))
     }
 
     // ---------------------------------------------------------------- update
@@ -483,6 +634,7 @@ impl App {
         self.stack.push((prev, self.page));
         self.page = 0;
         self.sort_open = false;
+        self.shelf.close();
     }
 
     /// Leave a book that is open (save the place) before going elsewhere.
@@ -505,6 +657,7 @@ impl App {
         self.stack.clear();
         self.page = 0;
         self.sort_open = false;
+        self.shelf.close();
         match s {
             Screen::Reader(id) => {
                 self.screen = Screen::Reader(id);
@@ -523,6 +676,7 @@ impl App {
         self.screen = Screen::Root(t);
         self.page = 0;
         self.sort_open = false;
+        self.shelf.close();
     }
 
     pub fn update(&mut self, msg: Msg) -> Change {
@@ -530,11 +684,13 @@ impl App {
             Msg::Swallow => Change::Content,
             Msg::Dismiss => {
                 self.sort_open = false;
+                self.shelf.close();
                 Change::Content
             }
             Msg::Tab(t) => {
                 if self.screen == Screen::Root(t) {
                     self.sort_open = false;
+                    self.shelf.close();
                     return Change::Content;
                 }
                 let was_open = self.close_book();
@@ -556,6 +712,9 @@ impl App {
                 }
                 if self.sort_open {
                     self.sort_open = false;
+                    return Change::Content;
+                }
+                if self.shelf.back() {
                     return Change::Content;
                 }
                 let leaving_book = matches!(self.screen, Screen::Reader(_));
@@ -628,7 +787,7 @@ impl App {
             }
             Msg::SeeAll => {
                 self.root(Tab::Library);
-                self.view = View::Grid;
+                self.view = View::Books;
                 self.filter = Filter::All;
                 self.source = crate::sd::Source::All;
                 self.sort = Sort::Added;
@@ -649,16 +808,18 @@ impl App {
                 self.page = 0;
                 Change::Content
             }
-            Msg::OpenSort => {
-                self.sort_open = true;
-                Change::Content
-            }
-            Msg::SetSort(s) => {
-                self.sort = s;
-                self.sort_open = false;
+            Msg::SetLayout(l) => {
+                self.layout = l;
                 self.page = 0;
                 Change::Content
             }
+            Msg::OpenOptions => crate::shelf::open_options(self),
+            Msg::SetSort(s) => {
+                self.sort = s;
+                self.page = 0;
+                Change::Content
+            }
+            Msg::Shelf(m) => crate::shelf::update(self, m),
             Msg::ToggleFinished(id) => {
                 if let Some(b) = self.book(id) {
                     let now = if b.status == Status::Finished { Status::New } else { Status::Finished };
@@ -667,6 +828,7 @@ impl App {
                     }
                     self.changed();
                 }
+                self.shelf.close();
                 Change::Content
             }
             Msg::ToggleLight => {
@@ -685,7 +847,7 @@ impl App {
                 Change::Content
             }
             // Routed by `dispatch` (they need the platform).
-            Msg::Set(_) | Msg::Typo(_) | Msg::Quick(_) | Msg::Timeset(_) | Msg::Cal(_) | Msg::Apps(_) | Msg::Readx(_) => Change::Content,
+            Msg::Set(_) | Msg::Typo(_) | Msg::Quick(_) | Msg::Timeset(_) | Msg::Cal(_) | Msg::Apps(_) | Msg::Readx(_) | Msg::Eink(_) => Change::Content,
             Msg::CycleSleep => {
                 crate::idle::cycle(self);
                 Change::Content
@@ -702,7 +864,7 @@ impl App {
         if matches!(self.screen, Screen::Reader(_)) {
             return reader::turn(self, d);
         }
-        if self.sort_open {
+        if self.sort_open || self.shelf.any() {
             return Change::Content;
         }
         let max = self.pages.saturating_sub(1);
@@ -722,6 +884,10 @@ impl App {
 
     /// Build the tree, draw it, and present what changed.
     pub fn redraw(&mut self, p: &mut Platform, change: Change) -> io::Result<()> {
+        // Overnight maintenance runs on the sleep image: nothing may be drawn.
+        if self.overnight.headless {
+            return Ok(());
+        }
         if let Some(b) = p.battery.as_ref().and_then(|b| b.state()) {
             self.battery = Some(b);
         }
@@ -732,7 +898,11 @@ impl App {
         let mut c = Canvas::new(w, h);
         widget::render(&mut tree, &mut self.text, &mut c);
         self.sync_pages();
-        let plan = self.planner.plan(&self.shown, &c.pixels, change);
+        self.want_covers();
+        let caps = p.display.caps();
+        self.planner.set_panel(caps.fast, caps.temperature);
+        let plan = self.planner.plan_at(&self.shown, &c.pixels, change, self.now_ms());
+        crate::eink::log("redraw", self.planner.decisions());
         if !plan.is_empty() {
             crate::rotate::present(p, self.quick.rotated, &c, &plan)?;
         }
@@ -743,12 +913,47 @@ impl App {
         Ok(())
     }
 
+    /// The refresh policy's settings changed (`crate::eink`).
+    pub(crate) fn set_refresh_policy(&mut self, pol: rosie_ui::refresh::Policy) {
+        self.planner.set_policy(pol);
+    }
+
+    /// Deferred refreshes that are due now (`None`: nothing).
+    pub(crate) fn planner_tick(&mut self, now: u64) -> Option<Vec<Refresh>> {
+        let plan = self.planner.tick(now, &self.shown);
+        (!plan.is_empty()).then_some(plan)
+    }
+
+    pub(crate) fn refresh_decisions(&self) -> &[rosie_ui::refresh::Decision] {
+        self.planner.decisions()
+    }
+
+    /// A fast-mode area still waits for its clean-up.
+    #[cfg(test)]
+    pub(crate) fn cleanup_pending(&self) -> bool {
+        self.planner.cleanup_pending()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_pixels(&self) -> &[u8] {
+        &self.shown
+    }
+
+    /// Presents what is on the panel now (`shown`, pressed feedback included) again with
+    /// `plan`: a clean-up changes the mode, not the picture.
+    pub(crate) fn present_canvas(&mut self, p: &mut Platform, plan: &[Refresh]) -> io::Result<()> {
+        let mut c = Canvas::new(self.canvas.width, self.canvas.height);
+        c.pixels.copy_from_slice(&self.shown);
+        crate::rotate::present(p, self.quick.rotated, &c, plan)
+    }
+
     /// Invert `r` on the panel at once (A2).
     fn press(&mut self, p: &mut Platform, r: Rect) -> io::Result<()> {
         let mut c = Canvas::new(self.canvas.width, self.canvas.height);
         c.pixels.copy_from_slice(&self.canvas.pixels);
         c.invert_rect(r);
-        let plan = self.planner.plan_rects(&[r], &c.pixels, Change::Pressed);
+        let plan = self.planner.plan_rects_at(&[r], &c.pixels, Change::Pressed, self.now_ms());
+        crate::eink::log("press", self.planner.decisions());
         if !plan.is_empty() {
             crate::rotate::present(p, self.quick.rotated, &c, &plan)?;
         }
@@ -762,7 +967,8 @@ impl App {
         let Some(r) = self.pressed.take() else {
             return Ok(());
         };
-        let plan = self.planner.plan_rects(&[r], &self.canvas.pixels, Change::Pressed);
+        let plan = self.planner.plan_rects_at(&[r], &self.canvas.pixels, Change::Pressed, self.now_ms());
+        crate::eink::log("unpress", self.planner.decisions());
         if !plan.is_empty() {
             crate::rotate::present(p, self.quick.rotated, &self.canvas, &plan)?;
         }
@@ -779,7 +985,9 @@ impl App {
             return self.unpress(p);
         }
         let mut msg = msg;
+        let hint = crate::eink::hint(&msg);
         let routed = match std::mem::replace(&mut msg, Msg::Swallow) {
+            Msg::Eink(m) => Some(crate::eink::update(self, p, m)?),
             Msg::Set(m) => Some(crate::settings::update(self, p, m)?),
             Msg::Typo(m) => Some(crate::typo::update(self, p, m)?),
             Msg::Quick(m) => Some(crate::quick::update(self, p, m)?),
@@ -793,7 +1001,7 @@ impl App {
             }
         };
         if let Some(change) = routed {
-            return self.redraw(p, change);
+            return self.redraw(p, crate::eink::apply(hint, change));
         }
         if matches!(msg, Msg::Tab(Tab::Home | Tab::Library | Tab::Settings)) {
             // A card put in or taken out is seen at once when the user comes back here.
@@ -802,7 +1010,7 @@ impl App {
         if msg == Msg::Tab(Tab::Settings) {
             crate::settings::refresh(self, p);
         }
-        let change = self.update(msg);
+        let change = crate::eink::apply(hint, self.update(msg));
         let in_reader = matches!(self.screen, Screen::Reader(_));
         if self.light_dirty {
             self.light_dirty = false;
@@ -867,7 +1075,11 @@ impl App {
     pub fn step(&mut self, p: &mut Platform, timeout: Option<Duration>) -> io::Result<bool> {
         let kctx = crate::keymap::context(&self.screen);
         let now = self.now_ms();
-        let deadline = [self.rec.next_deadline_ms(now), self.keys.next_deadline_ms(now, kctx)].into_iter().flatten().min().map(Duration::from_millis);
+        let deadline = [self.rec.next_deadline_ms(now), self.keys.next_deadline_ms(now, kctx), self.planner.next_deadline_ms(now)]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(Duration::from_millis);
         let wait = match (timeout, deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -891,11 +1103,15 @@ impl App {
                 any = true;
                 crate::keymap::run(self, p, a)?;
             }
+            // Fast-mode areas whose activity stopped get their quality update.
+            any |= crate::eink::tick(self, p)?;
             return Ok(any);
         }
         // Any input restarts the auto-sleep countdown.
         self.idle_from = self.now_ms();
         self.lib.hold_background(crate::index::HOLD);
+        let mut raws = crate::orient::raw_codes(self);
+        let mut shown = false;
         for ev in events {
             let ev = crate::rotate::event(self.quick.rotated, self.canvas.width, self.canvas.height, ev);
             match ev {
@@ -913,12 +1129,23 @@ impl App {
                     self.last_at = Instant::now();
                     self.skew_ms = 0;
                     self.idle_from = self.now_ms();
+                    // The Developer key test shows keys instead of acting on them.
+                    if matches!(self.screen, Screen::Setting(crate::settings::Page::KeyTest)) {
+                        crate::orient::note_key(self, raws.next(), key, down);
+                        shown = true;
+                    }
+                    if crate::orient::swallows(self, key) {
+                        continue;
+                    }
                     let kctx = crate::keymap::context(&self.screen);
                     for a in self.keys.feed(key, down, time_ms, kctx) {
                         crate::keymap::run(self, p, a)?;
                     }
                 }
             }
+        }
+        if shown && matches!(self.screen, Screen::Setting(crate::settings::Page::KeyTest)) {
+            self.redraw(p, Change::Content)?;
         }
         Ok(true)
     }
@@ -929,6 +1156,7 @@ impl App {
         crate::quick::start(self, p);
         crate::settings::start(self, p);
         crate::timeset::start(self, p);
+        crate::usbhost::start(self, p);
         self.redraw(p, Change::Screen)?;
         loop {
             // Wake every second only while something is busy; otherwise wake rarely (the Wi-Fi
@@ -949,6 +1177,16 @@ impl App {
                 (a, b) => a.or(b),
             };
             let timeout = match (timeout, crate::usb::poll_timeout(self)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            // Auto-rotate reads the accelerometer every 1.5 s while it is on (and awake).
+            let timeout = match (timeout, crate::orient::poll_timeout(self)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            // USB accessories: a look at the port every 2 s only while the setting is on.
+            let timeout = match (timeout, crate::usbhost::poll_timeout(self)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -974,13 +1212,14 @@ impl App {
             || crate::apps::wants_tick(self)
             || crate::readx::wants_tick(self)
             || crate::index::wants_tick(self)
+            || crate::sd::wants_tick(self)
             || crate::screens::reader::wants_tick(self)
     }
 
     /// Let every feature look at its background work; redraw once if any asks.
     pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
         let mut change: Option<Change> = None;
-        for f in [crate::usb::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick, crate::screens::reader::tick] {
+        for f in [crate::usb::tick, crate::usbhost::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::orient::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick, crate::screens::reader::tick] {
             if let Some(c) = f(self, p)? {
                 change = Some(match change {
                     Some(Change::Screen) | None => c,
@@ -1016,7 +1255,9 @@ pub(crate) fn open_library(paths: &rosie_platform::Paths, sources: (Vec<PathBuf>
         let mut lib = Library::open(cfg).map_err(|e| eprintln!("rosie: library: {e}")).ok()?;
         lib.set_sources(sources.0.clone(), sources.1.clone());
         match crate::index::scan(&mut lib) {
-            Ok(r) => eprintln!("rosie: library: {} new, {} changed, {} gone, {} unchanged", r.added, r.updated, r.removed, r.unchanged),
+            // Under `scan_background` the counts come later (`index::tick`).
+            Ok(r) if r != ScanReport::default() => eprintln!("rosie: library: {} new, {} changed, {} gone, {} unchanged", r.added, r.updated, r.removed, r.unchanged),
+            Ok(_) => {}
             Err(e) => eprintln!("rosie: scan: {e}"),
         }
         Some(lib)

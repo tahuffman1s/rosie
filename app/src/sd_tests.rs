@@ -120,6 +120,9 @@ fn insert_shows_the_books_and_eject_removes_them() {
     // The Library offers the source filter now.
     r.app.screen = Screen::Root(Tab::Library);
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    assert!(!r.find(&Msg::SetSource(Source::Sd)), "the storage choice is in the options sheet");
+    r.app.update(Msg::OpenOptions);
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
     assert!(r.find(&Msg::SetSource(Source::Sd)));
     r.app.update(Msg::SetSource(Source::Sd));
     assert_eq!(r.app.source, Source::Sd);
@@ -231,8 +234,123 @@ fn storage_page_and_root_rows() {
     let mut r = Rig::new();
     r.insert();
     r.app.dispatch(&mut r.p, Msg::Set(SMsg::Open(Page::Storage))).unwrap();
+    sd::settle_space(&mut r.app, &r.p);
     assert!(r.app.sd.internal_space.is_some() && r.app.sd.sd_space.is_some());
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
     assert!(r.find(&Msg::Set(SMsg::Storage(crate::settings::storage::Msg::Eject))));
     assert_eq!(r.app.sd.summary(), "SD card: ready");
+}
+
+// ---- free space is never asked for on the UI thread
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+impl Rig {
+    fn slow(&self, ms: u64) {
+        self.st.borrow().space_delay_ms.store(ms, Ordering::SeqCst);
+    }
+    fn calls(&self) -> usize {
+        self.st.borrow().space_calls.load(Ordering::SeqCst)
+    }
+    /// Tick until the background answers are in (the way the event loop does).
+    fn wait_space(&mut self) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.app.wants_tick() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            self.app.tick(&mut self.p).unwrap();
+        }
+    }
+}
+
+#[test]
+fn card_insert_and_storage_page_do_not_wait_for_free_space() {
+    let mut r = Rig::new();
+    r.slow(3000);
+    let t = Instant::now();
+    r.insert();
+    r.app.dispatch(&mut r.p, Msg::Set(SMsg::Open(Page::Storage))).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(2000), "the UI thread waited for statvfs: {:?}", t.elapsed());
+    // The placeholder, and the loop is told to wake for the answer.
+    assert!(r.app.sd.internal_checking() && r.app.sd.sd_checking());
+    assert!(r.app.sd.sd_space.is_none() && r.app.wants_tick());
+    // Then the values arrive by tick, and the page can be redrawn with them.
+    r.wait_space();
+    assert!(!r.app.wants_tick());
+    assert!(r.app.sd.internal_space.is_some() && r.app.sd.sd_space.is_some());
+    assert!(!r.app.sd.sd_checking());
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
+}
+
+#[test]
+fn answer_arrives_as_a_content_change() {
+    let mut r = Rig::new();
+    r.insert();
+    r.app.dispatch(&mut r.p, Msg::Set(SMsg::Open(Page::Storage))).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut got = None;
+    while got.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+        got = sd::tick(&mut r.app, &mut r.p).unwrap();
+    }
+    assert_eq!(got, Some(Change::Content));
+    assert!(r.app.sd.sd_space.is_some());
+}
+
+#[test]
+fn free_space_is_cached_per_mount_and_dropped_by_changes() {
+    let mut r = Rig::new();
+    r.insert();
+    r.app.dispatch(&mut r.p, Msg::Set(SMsg::Open(Page::Storage))).unwrap();
+    r.wait_space();
+    assert_eq!(r.calls(), 2, "internal and card, once each");
+    // Leaving and reopening the page: a cache hit, no new query.
+    r.app.dispatch(&mut r.p, Msg::Back).unwrap();
+    r.app.dispatch(&mut r.p, Msg::Set(SMsg::Open(Page::Storage))).unwrap();
+    r.wait_space();
+    assert_eq!(r.calls(), 2);
+    assert!(r.app.sd.sd_space.is_some() && !r.app.wants_tick());
+    // Rosie wrote to a volume: asked again (both volumes, one query each).
+    sd::space_changed(&mut r.app);
+    r.tick();
+    r.wait_space();
+    assert_eq!(r.calls(), 4);
+    // The card taken out: its number goes at once and nothing is asked for it.
+    r.st.borrow_mut().sd_remove();
+    r.tick();
+    assert!(r.app.sd.sd_space.is_none() && !r.app.sd.sd_checking());
+    r.wait_space();
+    // A card put in again is a new mount: asked again, and "Checking..." until it answers.
+    let before = r.calls();
+    r.slow(200);
+    r.insert();
+    assert!(r.app.sd.sd_space.is_none() && r.app.sd.sd_checking());
+    r.wait_space();
+    assert!(r.app.sd.sd_space.is_some());
+    assert!(r.calls() > before);
+}
+
+#[test]
+fn an_answer_for_an_ejected_card_is_dropped() {
+    let mut r = Rig::new();
+    r.slow(300);
+    r.insert();
+    r.app.dispatch(&mut r.p, Msg::Set(SMsg::Open(Page::Storage))).unwrap();
+    r.set(crate::settings::storage::Msg::Eject);
+    assert!(!r.app.sd.mounted());
+    r.slow(0);
+    r.wait_space();
+    assert!(r.app.sd.sd_space.is_none(), "the old card's number was kept");
+    assert!(!r.app.sd.sd_checking());
+}
+
+#[test]
+fn no_free_space_query_without_a_screen_that_shows_it() {
+    let mut r = Rig::new();
+    r.insert();
+    r.app.dispatch(&mut r.p, Msg::Tab(Tab::Library)).unwrap();
+    r.app.dispatch(&mut r.p, Msg::Tab(Tab::Settings)).unwrap();
+    r.tick();
+    assert_eq!(r.calls(), 0);
+    assert!(!r.app.wants_tick());
 }

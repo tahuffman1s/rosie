@@ -115,6 +115,10 @@ pub struct DirStorage {
     root: PathBuf,
     state: State,
     quota: u64,
+    /// Bytes of the stored books, counted once (a stat per book) and kept up to date by
+    /// `store_book` and `delete_book`, so `free_space` (asked before every book and by
+    /// Calibre's FREE_SPACE) does not stat every file of a big library each time.
+    used: std::cell::Cell<Option<u64>>,
 }
 
 const STATE_FILE: &str = ".rosie-calibre.json";
@@ -132,7 +136,7 @@ impl DirStorage {
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e),
         };
-        Ok(DirStorage { root, state, quota: 4 << 30 })
+        Ok(DirStorage { root, state, quota: 4 << 30, used: std::cell::Cell::new(None) })
     }
 
     /// Pretend the device has `bytes` of capacity (total and free space are derived from it).
@@ -200,7 +204,17 @@ impl DirStorage {
     }
 
     fn used(&self) -> u64 {
-        self.state.books.keys().filter_map(|l| fs::metadata(self.root.join(l)).ok()).map(|m| m.len()).sum()
+        if let Some(u) = self.used.get() {
+            return u;
+        }
+        let u = self.state.books.keys().filter_map(|l| fs::metadata(self.root.join(l)).ok()).map(|m| m.len()).sum();
+        self.used.set(Some(u));
+        u
+    }
+
+    /// Size of a stored book's file, if it is one of ours.
+    fn stored_len(&self, lpath: &str) -> Option<u64> {
+        self.state.books.contains_key(lpath).then(|| fs::metadata(self.root.join(lpath)).map_or(0, |m| m.len()))
     }
 }
 
@@ -226,6 +240,7 @@ impl DeviceStorage for DirStorage {
             fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("part");
+        let old = self.stored_len(&book.lpath);
         let copied = fs::File::create(&tmp).and_then(|mut f| io::copy(&mut data.take(len), &mut f));
         match copied {
             Ok(n) if n == len => fs::rename(&tmp, &path)?,
@@ -239,6 +254,9 @@ impl DeviceStorage for DirStorage {
             }
         }
         self.state.books.insert(book.lpath.clone(), book.metadata.clone());
+        if let Some(u) = self.used.get() {
+            self.used.set(Some(u.saturating_sub(old.unwrap_or(0)) + len));
+        }
         self.save()
     }
     fn store_cover(&mut self, lpath: &str, jpeg: &[u8]) -> io::Result<()> {
@@ -258,6 +276,10 @@ impl DeviceStorage for DirStorage {
     }
     fn delete_book(&mut self, lpath: &str) -> io::Result<()> {
         let path = self.path(lpath)?;
+        let gone = self.stored_len(lpath);
+        if let (Some(u), Some(n)) = (self.used.get(), gone) {
+            self.used.set(Some(u.saturating_sub(n)));
+        }
         let known = self.state.books.remove(lpath).is_some();
         self.state.read.remove(lpath);
         let _ = fs::remove_file(self.cover_path(lpath));
@@ -345,6 +367,28 @@ mod tests {
         let b2 = CalibreBook { lpath: "short.pdf".into(), metadata: Map::new() };
         assert!(st.store_book(&b2, &mut Gen(10), 20).is_err());
         assert!(!dir.join("short.pdf").exists() && !dir.join("short.part").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_space_is_counted_once_and_kept_up_to_date() {
+        let dir = std::env::temp_dir().join(format!("rosie-cal-used-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = DirStorage::new(&dir).unwrap().with_quota(1000);
+        let put = |st: &mut DirStorage, l: &str, n: usize| {
+            let b = CalibreBook { lpath: l.into(), metadata: Map::new() };
+            st.store_book(&b, &mut vec![1u8; n].as_slice(), n as u64).unwrap();
+        };
+        assert_eq!(st.free_space(), 1000);
+        put(&mut st, "a.epub", 100);
+        put(&mut st, "b.epub", 50);
+        assert_eq!(st.free_space(), 850);
+        put(&mut st, "a.epub", 30); // replaced
+        assert_eq!(st.free_space(), 920);
+        st.delete_book("b.epub").unwrap();
+        assert_eq!(st.free_space(), 970);
+        // The cache agrees with a fresh count of the files.
+        assert_eq!(DirStorage::new(&dir).unwrap().with_quota(1000).free_space(), 970);
         let _ = fs::remove_dir_all(&dir);
     }
 

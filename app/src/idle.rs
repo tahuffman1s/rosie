@@ -76,7 +76,7 @@ pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<()> {
         return crate::settings::sleep_now(app, p);
     }
     if clock_visible(app) && crate::timeset::clock_text(&app.timeset, p) != app.time() {
-        app.redraw(p, Change::Content)?;
+        app.redraw(p, Change::Status)?;
     }
     Ok(())
 }

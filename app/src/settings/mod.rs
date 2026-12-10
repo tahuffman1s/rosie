@@ -8,8 +8,8 @@ mod shots;
 pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
-mod update;
-mod wifi;
+pub(crate) mod update;
+pub(crate) mod wifi;
 
 use crate::app::{App, Msg as AppMsg, Screen};
 use parts::*;
@@ -42,6 +42,10 @@ pub enum Page {
     Developer,
     Logs,
     ScreenTest,
+    /// Live accelerometer reading and auto-rotate calibration.
+    Orientation,
+    /// Shows each button press with its evdev code.
+    KeyTest,
     Version,
     DeviceInfo,
     /// Internal storage and the SD card.
@@ -67,6 +71,10 @@ pub enum Msg {
     Storage(storage::Msg),
     /// USB drive mode (`crate::usb`).
     Usb(crate::usb::Msg),
+    /// Cycle the overnight-tasks setting (`crate::overnight`).
+    Overnight,
+    /// USB accessories (`crate::usbhost`).
+    UsbHost(crate::usbhost::Msg),
 }
 
 pub struct State {
@@ -109,14 +117,19 @@ pub fn detect_wifi(app: &mut App, p: &mut Platform) -> bool {
 
 pub fn wants_tick(app: &App) -> bool {
     // Fast ticks only while Wi-Fi is changing; the slow status poll is App::run's idle timeout.
-    wifi::busy(app) || update::wants_tick(app)
+    wifi::busy(app) || update::wants_tick(app) || crate::orient::on_orientation_page(app)
 }
 
 pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
     let busy = wifi::tick(app, p) | wifi::probe_tick(app, p);
     let polled = wifi::poll(app, p);
     let upd = update::tick(app, p);
-    Ok(if busy || polled { Some(Change::Content) } else { upd })
+    // The Orientation page shows the live reading (once a second via `wants_tick`).
+    let ori = crate::orient::on_orientation_page(app).then(|| {
+        crate::orient::refresh(app, p);
+        Change::Content
+    });
+    Ok(if busy || polled { Some(Change::Content) } else { upd.or(ori) })
 }
 
 /// Applies the saved Wi-Fi on/off (`wifi.on`; airplane mode wins); once before the first redraw.
@@ -156,6 +169,7 @@ pub fn root_view(app: &mut App) -> E {
     } else {
         "Off".to_string()
     };
+    let pol = crate::eink::policy(&app.prefs);
     let refresh = match app.full_every() {
         0 => "never".to_string(),
         n => format!("{n} pages"),
@@ -177,6 +191,10 @@ pub fn root_view(app: &mut App) -> E {
         ("Display", vec![
             section("Display"),
             list_row("Full refresh every").trailing(Trailing::Text(refresh)).on_tap(AppMsg::CycleFull).el(),
+            list_row("Screen speed").trailing(Trailing::Text(crate::eink::bias_label(pol.bias).into())).on_tap(AppMsg::Eink(crate::eink::Msg::CycleBias)).el(),
+            list_row("Fast mode").trailing(Trailing::Text(crate::eink::on_off(pol.fast).into())).on_tap(AppMsg::Eink(crate::eink::Msg::ToggleFast)).el(),
+            list_row("Black/white mode").trailing(Trailing::Text(crate::eink::on_off(pol.du).into())).on_tap(AppMsg::Eink(crate::eink::Msg::ToggleDu)).el(),
+            list_row("Auto clear ghosting").trailing(Trailing::Text(crate::eink::on_off(pol.flash_promote).into())).on_tap(AppMsg::Eink(crate::eink::Msg::ToggleGhost)).el(),
             nav_row("Boot logo", Some(custom(m.img.has(Kind::Logo))), open(Page::Images(Kind::Logo)), false),
             nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), false),
             list_row("Sleep after").trailing(Trailing::Text(crate::idle::label(app))).on_tap(AppMsg::CycleSleep).el(),
@@ -186,6 +204,8 @@ pub fn root_view(app: &mut App) -> E {
             section("Device"),
             nav_row("Storage", storage::row_value(app), open(Page::Storage), false),
             crate::usb::settings_row(app),
+            crate::overnight::settings_row(app, set(Msg::Overnight)),
+            crate::usbhost::settings_row(app),
             nav_row("Status light", Some(app.sd.light.label().to_string()), open(Page::StatusLight), false),
             nav_row("Device info", None, open(Page::DeviceInfo), false),
             nav_row("System update", update::row_value(app), open(Page::Update), false),
@@ -242,6 +262,8 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::Developer => dev::developer_view(app),
         Page::Logs => dev::logs_view(app),
         Page::ScreenTest => dev::test_view(app),
+        Page::Orientation => dev::orientation_view(app),
+        Page::KeyTest => dev::key_test_view(app),
         Page::Version => dev::version_view(app),
         Page::DeviceInfo => dev::info_view(app),
         Page::Update => update::view(app),
@@ -283,11 +305,17 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Search(m) => search::update(app, p, m),
         Msg::Storage(m) => storage::update(app, p, m),
         Msg::Usb(m) => crate::usb::update(app, p, m),
+        Msg::UsbHost(m) => crate::usbhost::update(app, p, m),
+        Msg::Overnight => {
+            crate::overnight::cycle(app);
+            Ok(Change::Content)
+        }
     }
 }
 
 fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
     app.sort_open = false;
+    app.shelf.close();
     let mut change = Change::Screen;
     match &pg {
         Page::Wifi => {
@@ -308,8 +336,18 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
         Page::StatusLight => app.sd.note = None,
         Page::Search => search::on_open(app),
         Page::Logs => app.settings.dev.load_logs(p),
-        Page::Version | Page::DeviceInfo => app.settings.dev.load_info(p),
+        Page::Version | Page::DeviceInfo => {
+            app.settings.dev.load_info(p);
+            if pg == Page::DeviceInfo {
+                crate::sd::load_space(app, p);
+            }
+        }
         Page::ScreenTest => change = Change::LeaveBook,
+        Page::Orientation => {
+            app.orient.note = None;
+            crate::orient::refresh(app, p);
+        }
+        Page::KeyTest => crate::orient::key_test_open(app),
         _ => {}
     }
     app.push(Screen::Setting(pg.clone()));
@@ -342,8 +380,8 @@ pub fn sleep_now(app: &mut App, p: &mut Platform) -> io::Result<()> {
     let slept = shown
         .and_then(|_| p.display.wait_idle(Duration::from_secs(10)))
         .and_then(|_| match p.power.as_mut() {
-            Some(pw) => {
-                let r = pw.suspend();
+            Some(_) => {
+                let r = crate::overnight::sleep(app, p);
                 app.last_wake = Some(std::time::Instant::now());
                 // The network may have come or gone while asleep.
                 wifi::refresh_status(app, p);

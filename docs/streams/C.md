@@ -78,7 +78,7 @@ views need MuPDF text (PDF, EPUB, ...); DjVu and comics give empty lists, and fo
   (the `backend!` macro for `&self` methods, `relayout` by hand), plus an extension
   check at the top of `Document::open`.
 - Format limits:
-  - AZW3 / KF8 (`src/kf8.rs`, a port of what KindleUnpack does): PalmDOC text with
+  - AZW3 / KF8 (`src/kf8.rs`, derived from KindleUnpack, GPL-3.0; see the attribution at the top of the file): PalmDOC text with
     trailing entries stripped, FDST flows, SKEL/FRAG indexes rebuild the XHTML parts,
     `kindle:embed/flow/pos` links rewritten, EXTH to OPF, NCX index to the TOC; the
     result is a stored-zip EPUB opened by MuPDF from memory. Used for pure KF8 files and

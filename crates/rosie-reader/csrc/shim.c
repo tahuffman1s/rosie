@@ -11,6 +11,7 @@ struct rr_doc {
 	fz_context *ctx;
 	fz_document *doc;
 	int reflowable;
+	int no_job;      /* rr_no_counter(): never start the background counter */
 	int pages;
 	char css[8192];
 	char err[512];
@@ -435,6 +436,7 @@ static void job_start(rr_doc *d, int focus)
 	pthread_attr_t at;
 	int i, missing = 0;
 	job_stop(d);
+	if (d->no_job) return;
 	for (i = 0; i < d->nch; i++) missing += !d->exact[i];
 	if (!missing) return;
 	j = calloc(1, sizeof *j);
@@ -668,7 +670,8 @@ int rr_focus(rr_doc *d, int ch, int page_in, double offset)
 					if (!d->exact[i]) { d->cnt[i] = (int)(d->old_cnt[i] * r + 0.5); if (d->cnt[i] < 1) d->cnt[i] = 1; }
 				done = 1;
 			}
-			if (!done && d->epub) {
+			/* (Sizing the chapters inflates every one of them: not for a cover.) */
+			if (!done && d->epub && !d->no_job) {
 				int *sz = calloc((size_t)d->nch, sizeof(int));
 				if (sz) {
 					rr_epub_chapter_sizes(d->ctx, d->doc, sz, d->nch);
@@ -762,6 +765,10 @@ int rr_count_all(rr_doc *d)
 	fz_catch(d->ctx) { set_err(d, fz_caught_message(d->ctx)); rc = -1; }
 	return rc;
 }
+
+/* For a document opened only to draw its first page (the library's cover): rr_focus then lays
+ * out its chapter and nothing else is read or counted. */
+void rr_no_counter(rr_doc *d) { d->no_job = 1; }
 
 /* 1 while the counter has not been taken in by rr_refine() yet. */
 int rr_pending(rr_doc *d) { return d->job != NULL; }

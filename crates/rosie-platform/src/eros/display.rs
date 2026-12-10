@@ -1,13 +1,13 @@
 //! Screen: /dev/fb0 mmap'ed, portrait -> panel rotation, EROS_IOC_UPDATE. Task "display".
 
 use super::ioctl::{self, EinkIoctl, FdIoctl, UpdateReq};
-use crate::{Display, Frame, Rect, Refresh, Waveform};
+use crate::{Display, DisplayCaps, Frame, Rect, Refresh, Waveform};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TILE: usize = 32;
 
@@ -21,7 +21,14 @@ pub struct ErosDisplay {
     panel_h: u32,
     marker: u32,
     first: bool,
+    /// The kernel refused waveform 8 (EINVAL): no Fast for the rest of the process.
+    no_fast: bool,
+    /// The last INFO answer and when it was read.
+    info: Option<(ioctl::Info, Instant)>,
 }
+
+/// How long an INFO answer is reused.
+const INFO_MAX_AGE: Duration = Duration::from_secs(10);
 
 /// Portrait rect -> panel rect: (x, y, w, h) -> (y, H - x - w, h, w).
 pub fn portrait_to_panel_rect(r: Rect, panel_h: u32) -> Rect {
@@ -67,6 +74,8 @@ impl ErosDisplay {
             panel_h,
             marker: 0,
             first: true,
+            no_fast: false,
+            info: Some((info, Instant::now())),
         })
     }
 
@@ -79,7 +88,9 @@ impl ErosDisplay {
     }
 
     /// Copy a (clipped, non-empty) portrait rect of `frame` into the mapping, rotated.
-    fn copy_rect(&mut self, frame: &Frame, r: Rect) {
+    /// Returns whether every pixel of the rect is 0 or 255.
+    fn copy_rect(&mut self, frame: &Frame, r: Rect) -> bool {
+        let mut bilevel = true;
         // SAFETY: the mapping is map_len bytes, exclusively ours.
         let fb = unsafe { std::slice::from_raw_parts_mut(self.map, self.map_len) };
         let fw = frame.width as usize;
@@ -94,12 +105,58 @@ impl ErosDisplay {
                 for y in ty..ty1 {
                     let src = &frame.pixels[y * fw..y * fw + fw];
                     for x in tx..tx1 {
-                        fb[(last_row - x) * self.stride + y] = src[x];
+                        let v = src[x];
+                        bilevel &= v == 0 || v == 255;
+                        fb[(last_row - x) * self.stride + y] = v;
                     }
                 }
                 tx = tx1;
             }
             ty = ty1;
+        }
+        bilevel
+    }
+
+    /// INFO, at most every 10 s unless `force`.
+    fn read_info(&mut self, force: bool) -> Option<ioctl::Info> {
+        if !force {
+            if let Some((i, at)) = &self.info {
+                if at.elapsed() < INFO_MAX_AGE {
+                    return Some(*i);
+                }
+            }
+        }
+        match self.io.info() {
+            Ok(i) => {
+                self.info = Some((i, Instant::now()));
+                Some(i)
+            }
+            Err(_) => self.info.map(|(i, _)| i),
+        }
+    }
+
+    fn fast_ok(&self) -> bool {
+        !self.no_fast && self.info.is_some_and(|(i, _)| i.frames[8] > 0)
+    }
+
+    /// A Fast request: waveform 8 when the panel has it, else DU (all pixels black or
+    /// white) or partial GC16. An EINVAL (old kernel) turns Fast off for good and the same
+    /// rect is resent with the fallback.
+    fn send_fast(&mut self, mut req: UpdateReq, bilevel: bool) -> io::Result<()> {
+        self.read_info(false);
+        let fallback = if bilevel { ioctl::WF_DU } else { ioctl::WF_GC16 };
+        if !self.fast_ok() {
+            req.waveform = fallback;
+            return self.send(req);
+        }
+        match self.send(req) {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                self.no_fast = true;
+                self.read_info(true);
+                req.waveform = fallback;
+                self.send(req)
+            }
+            r => r,
         }
     }
 
@@ -135,6 +192,7 @@ fn waveform_id(w: Waveform) -> u32 {
         Waveform::Gl16 => ioctl::WF_GC16,
         Waveform::A2 => ioctl::WF_A2,
         Waveform::Du4 => ioctl::WF_DU4,
+        Waveform::Fast => ioctl::WF_FAST,
     }
 }
 
@@ -189,7 +247,7 @@ impl Display for ErosDisplay {
             if r.is_empty() {
                 continue;
             }
-            self.copy_rect(frame, r);
+            let bilevel = self.copy_rect(frame, r);
             let p = portrait_to_panel_rect(r, self.panel_h);
             let req = UpdateReq {
                 x: p.x as u32,
@@ -201,9 +259,20 @@ impl Display for ErosDisplay {
                 marker: 0,
                 reserved: 0,
             };
-            self.send(req)?;
+            if rf.waveform == Waveform::Fast {
+                self.send_fast(req, bilevel)?;
+            } else {
+                self.send(req)?;
+            }
         }
         Ok(())
+    }
+    fn caps(&mut self) -> DisplayCaps {
+        let info = self.read_info(false);
+        DisplayCaps {
+            fast: self.fast_ok(),
+            temperature: info.map(|i| i.temperature),
+        }
     }
     fn wait_idle(&mut self, timeout: Duration) -> io::Result<()> {
         let ms = timeout.as_millis().min(60000) as u32;
@@ -240,6 +309,10 @@ mod tests {
     }
 
     fn fix() -> Fix {
+        fix_with(0, false)
+    }
+
+    fn fix_with(fast_frames: u32, reject_fast: bool) -> Fix {
         static N: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "rosie-fb-test-{}-{}",
@@ -249,6 +322,8 @@ mod tests {
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
         f.set_len((W * H) as u64).unwrap();
         let rec = RecordingIoctl::new();
+        rec.fast_frames.set(fast_frames);
+        rec.reject_fast.set(reject_fast);
         let calls = rec.calls.clone();
         let busy = rec.busy.clone();
         let d = ErosDisplay::with_ioctl(f, Box::new(rec)).unwrap();
@@ -400,6 +475,67 @@ mod tests {
         let c = f.calls.borrow().clone();
         assert_eq!(c[0], Call::Wait { marker: 0xffff_ffff, timeout_ms: 60000 });
         assert_eq!(c[1], Call::Wait { marker: 0xffff_ffff, timeout_ms: 250 });
+    }
+
+    fn fast_req(f: &mut Fix, p: &[u8]) {
+        f.d.present(&frame(p), &[rf(Rect::new(0, 0, 8, 8), Waveform::Fast, false)]).unwrap();
+    }
+
+    #[test]
+    fn fast_sends_waveform_8() {
+        let mut f = fix_with(5, false);
+        let p = pattern();
+        f.d.present(&frame(&p), &[]).unwrap();
+        fast_req(&mut f, &p);
+        let u = updates(&f);
+        assert_eq!(u.last().unwrap().waveform, 8);
+        assert_eq!(u.len(), 3);
+    }
+
+    #[test]
+    fn fast_einval_resends_fallback_and_sticks() {
+        let mut f = fix_with(5, true);
+        let p = pattern(); // many greys
+        f.d.present(&frame(&p), &[]).unwrap();
+        fast_req(&mut f, &p);
+        let u = updates(&f);
+        assert_eq!(u.len(), 4);
+        assert_eq!((u[2].waveform, u[3].waveform), (8, ioctl::WF_GC16));
+        assert_eq!((u[2].x, u[2].y, u[2].width, u[2].height), (u[3].x, u[3].y, u[3].width, u[3].height));
+        assert_eq!(u[3].flags, 0);
+        assert!(!f.d.caps().fast);
+        // later Fast goes straight to the fallback
+        fast_req(&mut f, &p);
+        let u = updates(&f);
+        assert_eq!(u.len(), 5);
+        assert_eq!(u[4].waveform, ioctl::WF_GC16);
+        // a black-and-white rect falls back to DU
+        let bw: Vec<u8> = (0..W * H).map(|i| if i % 3 == 0 { 0 } else { 255 }).collect();
+        fast_req(&mut f, &bw);
+        assert_eq!(updates(&f).last().unwrap().waveform, ioctl::WF_DU);
+    }
+
+    #[test]
+    fn fast_unsupported_uses_fallback_without_trying() {
+        let mut f = fix_with(0, false);
+        let p = pattern();
+        f.d.present(&frame(&p), &[]).unwrap();
+        fast_req(&mut f, &p);
+        let u = updates(&f);
+        assert_eq!(u.len(), 3);
+        assert_eq!(u[2].waveform, ioctl::WF_GC16);
+    }
+
+    #[test]
+    fn caps_reports_frames_and_temperature() {
+        let mut f = fix_with(0, false);
+        assert_eq!(f.d.caps(), DisplayCaps { fast: false, temperature: Some(22) });
+        let mut g = fix_with(3, false);
+        assert_eq!(g.d.caps(), DisplayCaps { fast: true, temperature: Some(22) });
+        // INFO is cached: no further call within 10 s
+        let n = g.calls.borrow().iter().filter(|c| **c == Call::Info).count();
+        g.d.caps();
+        assert_eq!(g.calls.borrow().iter().filter(|c| **c == Call::Info).count(), n);
     }
 
     #[test]

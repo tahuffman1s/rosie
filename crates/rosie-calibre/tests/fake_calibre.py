@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """A fake Calibre (server side of the smart device protocol) for tests.
 
-It follows calibre's src/calibre/devices/smart_device_app/driver.py closely:
-framing (_read_string_from_net / _send_byte_string / _call_client), the
-handshake in open(), books(), upload_books()/_put_file(), sync_booklists(),
-delete_books(), get_file() and synchronize_with_db()'s read-sync rules, and the
-UDP broadcast responder in ConnectionListener.run().
+Derived from calibre's src/calibre/devices/smart_device_app/driver.py
+(https://github.com/kovidgoyal/calibre): the framing (_read_string_from_net,
+_send_byte_string, _call_client), the handshake in open(), books(),
+upload_books()/_put_file(), sync_booklists(), delete_books(), get_file(),
+synchronize_with_db()'s read-sync rules and the UDP broadcast responder in
+ConnectionListener.run() are translated or adapted from that file, with the
+same names and, for the framing, the same code.
+calibre is Copyright (C) Kovid Goyal and calibre contributors (driver.py: Charles
+Haley); licensed GPL-3.0 (calibre's LICENSE; the file carries no header of its
+own). Incorporated into this AGPL-3.0-or-later work under GPL-3.0 section 13.
 
 usage: fake_calibre.py [options] UDP_PORT...
   --password PW           require this password (like the driver's option)

@@ -12,4 +12,6 @@ Early work in progress. See [docs/DESIGN.md](docs/DESIGN.md).
     cargo run -p rosie -- --sim out/                      # screens as PNG
     cargo build --release --target armv7-unknown-linux-musleabihf   # the device
 
+Copyright (C) 2026 Travis Huffman and the Rosie contributors. Licensed under AGPL-3.0-or-later; see [LICENSE](LICENSE).
+
 License: AGPL-3.0-or-later (Rosie embeds MuPDF). Vendored third-party files: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Icons: [docs/icons.md](docs/icons.md).

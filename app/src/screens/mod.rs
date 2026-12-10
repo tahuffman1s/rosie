@@ -19,9 +19,27 @@ pub fn gap(px: u32) -> E {
     sized(None, Some(px), spacer_el()).el()
 }
 
+/// A small grey icon for the end of a row.
+pub fn icon_el(i: Icon) -> E {
+    icon(i).grey(INK_2).el()
+}
+
+/// 1204 as "1,204".
+pub fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The status bar with clock, Wi-Fi and battery.
 pub fn status(app: &App) -> E {
-    let mut sb = status_bar(app.time()).wifi(app.wifi_on).airplane(app.quick.airplane);
+    let mut sb = status_bar(app.time()).wifi(app.wifi_on).airplane(app.quick.airplane).usb(app.usbhost.powered);
     if let Some(b) = app.battery() {
         sb = sb.battery(b.percent, b.charging);
     }

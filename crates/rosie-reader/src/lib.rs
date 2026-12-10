@@ -181,6 +181,29 @@ impl Document {
         Ok(Document { inner: Backend::Mupdf(imp::Inner::open(path, reflow)?) })
     }
 
+    /// The first page drawn to fit `width` x `height` (`cover` of a fully opened book), for
+    /// thumbnails, reading no more of the book than that page needs: a reflowable book lays
+    /// out its first chapter only (`open` counts every chapter, which reads the whole file).
+    /// A blank first page (FB2 starts with one) takes the general path.
+    pub fn first_page(path: &Path, reflow: &Reflow, width: u32, height: u32) -> Result<GreyImage> {
+        if !djvu::is_djvu(path) {
+            let mut inner = imp::Inner::open_lazy(path, reflow)?;
+            if !inner.is_reflowable() {
+                return Document { inner: Backend::Mupdf(inner) }.cover(width, height);
+            }
+            inner.first_page_only();
+            let p = inner.focus(&Location { chapter: 0, offset: 0.0 })?;
+            let doc = Document { inner: Backend::Mupdf(inner) };
+            if doc.page_count() > 0 {
+                let img = doc.render(p, width, height)?;
+                if img.pixels.iter().any(|&p| p < 250) {
+                    return Ok(img);
+                }
+            }
+        }
+        Document::open(path, reflow)?.cover(width, height)
+    }
+
     /// True for everything except PDF and comics (EPUB, FB2, MOBI, TXT, HTML, DOCX, RTF).
     pub fn is_reflowable(&self) -> bool {
         backend!(self, b => b.is_reflowable())

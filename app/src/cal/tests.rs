@@ -165,7 +165,7 @@ fn server_replies_fill_the_listing_and_downloads_rescan() {
     let _ = view(&mut t.app, Page::Detail(1));
     // A book file lands in the books folder; the download reply makes Rosie rescan.
     let before = t.app.lib.all(Sort::Title).unwrap().len();
-    std::fs::write(t.app.cal.books_dir.join("Dl.txt"), "A downloaded book.").unwrap();
+    std::fs::write(t.app.cal.books_dir.join("Dl.txt"), "A downloaded book. ".repeat(200)).unwrap();
     t.app.cal.srv.reply.send(SMsg::Downloaded { id: 1, res: Ok("Dl.txt".into()) }).unwrap();
     poll_server(&mut t.app);
     assert_eq!(t.app.lib.all(Sort::Title).unwrap().len(), before + 1);

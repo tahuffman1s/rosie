@@ -24,6 +24,10 @@ pub enum Msg {
     ToggleSshWifi,
     /// Next screen-test pattern.
     TestNext,
+    /// Orientation page: record the calibration from a fresh reading.
+    Calibrate,
+    /// Orientation page: forget the calibration.
+    ResetCalibration,
 }
 
 pub struct Model {
@@ -120,6 +124,14 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             }
             Ok(Change::Content)
         }
+        Msg::Calibrate => {
+            crate::orient::calibrate_now(app, p);
+            Ok(Change::Content)
+        }
+        Msg::ResetCalibration => {
+            crate::orient::reset_calibration(app);
+            Ok(Change::Content)
+        }
         Msg::TestNext => {
             app.page = (app.page + 1) % TEST_PAGES;
             // Every pattern is drawn with a full GC16 refresh.
@@ -199,6 +211,18 @@ pub fn developer_view(app: &mut App) -> E {
         false,
     ));
     col = col.push(nav_row(
+        "Orientation",
+        None,
+        set(SMsg::Open(Page::Orientation)),
+        false,
+    ));
+    col = col.push(nav_row(
+        "Key test",
+        None,
+        set(SMsg::Open(Page::KeyTest)),
+        false,
+    ));
+    col = col.push(nav_row(
         "Version info",
         None,
         set(SMsg::Open(Page::Version)),
@@ -264,6 +288,60 @@ pub fn logs_view(app: &mut App) -> E {
     }
     let body = column(vec![header("Logs").back(AppMsg::Back).el(), gap(S as u32)]).flex(1, list.el());
     crate::screens::frame(app, body.el(), None, false)
+}
+
+// ---------------------------------------------------------------- orientation and key test
+
+pub fn orientation_view(app: &mut App) -> E {
+    use crate::orient as o;
+    let calib = o::calib(app);
+    let mut col = column(vec![header("Orientation").back(AppMsg::Back).el(), gap(S as u32)]);
+    if !app.orient.has_accel {
+        col = col.push(note("No accelerometer found (needs an eros kernel with the SC7A20 driver)", BODY));
+        return crate::screens::frame(app, col.el(), None, false);
+    }
+    match (app.orient.last, &app.orient.err) {
+        (Some(v), _) => {
+            col = col.push(kv("x", &format!("{:+.2} m/s\u{b2}", v[0])));
+            col = col.push(kv("y", &format!("{:+.2} m/s\u{b2}", v[1])));
+            col = col.push(kv("z", &format!("{:+.2} m/s\u{b2}", v[2])));
+            let state = match calib {
+                Some(c) => o::classify(v, c).name(),
+                None => "needs calibration",
+            };
+            col = col.push(kv("State", state));
+        }
+        (None, Some(e)) => col = col.push(note(format!("Could not read the sensor: {e}"), BODY)),
+        (None, None) => col = col.push(note("No reading yet.", BODY)),
+    }
+    col = col.push(kv("Auto-rotate", if o::auto_on(app) { "on" } else { "off" }));
+    let cal = match calib {
+        Some(c) => format!("axis {} ({}), sign {:+}", c.axis, ["x", "y", "z"][c.axis], c.sign as i32),
+        None => "not calibrated".to_string(),
+    };
+    col = col.push(kv("Calibration", &cal));
+    col = col.push(note("Hold the device upright (portrait, as you read it) and tap", BODY));
+    col = col.push(padding((M, MARGIN, M, MARGIN), primary("Calibrate", d(Msg::Calibrate)).el()).el());
+    if let Some(n) = &app.orient.note {
+        col = col.push(note(n.clone(), BODY));
+    }
+    col = col.push(padding((0, MARGIN, M, MARGIN), secondary("Reset calibration", d(Msg::ResetCalibration)).el()).el());
+    crate::screens::frame(app, col.el(), None, false)
+}
+
+pub fn key_test_view(app: &mut App) -> E {
+    let mut col = column(vec![
+        header("Key test").back(AppMsg::Back).el(),
+        gap(S as u32),
+        note("Press each button once. Expected: page back 109, page forward 104, home 114, power 116.", BODY),
+    ]);
+    if app.orient.keys.is_empty() {
+        col = col.push(note("No key pressed yet.", BODY.color(INK_2)));
+    }
+    for k in &app.orient.keys {
+        col = col.push(padding((0, MARGIN, 0, MARGIN), sized(None, Some(44), label(k.text(), BODY).lines(1).el()).el()).el());
+    }
+    crate::screens::frame(app, col.el(), None, false)
 }
 
 // ---------------------------------------------------------------- screen test
@@ -399,6 +477,8 @@ pub fn version_view(app: &mut App) -> E {
         kv("eros", &i.os),
         kv("Kernel", &i.kernel),
         kv("Licence", "AGPL-3.0-or-later"),
+        kv("Source code", "https://github.com/tahuffman1s/rosie"),
+        kv("Other licences", "/usr/share/licenses"),
     ]);
     crate::screens::frame(app, col.el(), None, false)
 }
@@ -418,11 +498,20 @@ pub fn info_view(app: &mut App) -> E {
             .unwrap_or_default();
         rows.push(("Memory".into(), format!("{}{free}", size(t * 1024))));
     }
-    for (name, total, free) in &i.storage {
+    for (n, (name, total, free)) in i.storage.iter().enumerate() {
         rows.push((
             name.clone(),
             format!("{} free of {}", size(*free), size(*total)),
         ));
+        // The card sits after the internal storage; its number comes from a worker thread.
+        if n == 0 && app.sd.root.is_some() && app.sd.mounted() {
+            let v = match app.sd.sd_space {
+                Some((t, f)) => format!("{} free of {}", size(f), size(t)),
+                None if app.sd.sd_checking() => "Checking\u{2026}".to_string(),
+                None => "Unknown".to_string(),
+            };
+            rows.push(("SD card".into(), v));
+        }
     }
     rows.push(("Screen".into(), i.screen.clone()));
     if let Some(mac) = &i.wifi_mac {

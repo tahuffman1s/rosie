@@ -1,10 +1,10 @@
 //! Metadata readers: Calibre JSON / OPF sidecars, EPUB, FB2, plus the cover bytes.
 
-use super::more;
+use super::zipdir::Zip;
+use super::{cio, more};
 use crate::Format;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Default, Clone, Debug)]
@@ -52,7 +52,8 @@ impl Meta {
 pub struct Extracted {
     /// `None` when the file could not be parsed.
     pub meta: Option<Meta>,
-    pub cover: Option<Vec<u8>>,
+    /// Reads the book's own cover when called; `None` when the book has none.
+    pub cover: Option<CoverFn>,
 }
 
 pub fn derive_sort_title(title: &str) -> String {
@@ -484,12 +485,8 @@ pub fn parse_opf(xml: &str) -> Option<Opf> {
 
 // ---- helpers for zip ----
 
-pub(super) fn read_entry<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
-    let f = z.by_name(name).ok()?;
-    let mut buf = Vec::new();
-    f.take(64 << 20).read_to_end(&mut buf).ok()?;
-    Some(buf)
-}
+/// Largest entry read from a zip book (inflated).
+pub(super) const MAX_ENTRY: u64 = 64 << 20;
 
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -527,6 +524,12 @@ fn resolve(base_dir: &str, href: &str) -> String {
 
 // ---- formats ----
 
+/// Reads the book's own cover when asked (the file stays open until then, so it is not
+/// opened or scanned twice).
+pub type CoverFn = Box<dyn FnOnce() -> Option<Vec<u8>>>;
+
+/// Reads the metadata of a book file and prepares its cover. Nothing but what that needs
+/// is read: the cover itself only when the returned `cover` is called.
 pub fn read_book(path: &Path, format: Format) -> Extracted {
     let r = match format {
         Format::Epub => read_epub(path),
@@ -546,18 +549,21 @@ pub fn read_book(path: &Path, format: Format) -> Extracted {
 }
 
 fn read_epub(path: &Path) -> Option<Extracted> {
-    let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
-    let container = String::from_utf8(read_entry(&mut z, "META-INF/container.xml")?).ok()?;
+    let mut z = Zip::open(path)?;
+    let container = String::from_utf8(z.read("META-INF/container.xml", MAX_ENTRY)?).ok()?;
     let opf_path = {
         let doc = parse_xml(&container)?;
         let rf = doc.descendants().find(|n| name_is(n, "rootfile"))?;
         rf.attribute("full-path")?.to_string()
     };
-    let opf_xml = String::from_utf8_lossy(&read_entry(&mut z, &opf_path)?).into_owned();
+    let opf_xml = String::from_utf8_lossy(&z.read(&opf_path, MAX_ENTRY)?).into_owned();
     let opf = parse_opf(&opf_xml)?;
-    let dir = opf_path.rsplit_once('/').map(|x| x.0).unwrap_or("");
-    let cover = opf.cover_href.as_deref().and_then(|h| {
-        read_entry(&mut z, &resolve(dir, h)).or_else(|| read_entry(&mut z, &resolve("", h)))
+    let dir = opf_path.rsplit_once('/').map(|x| x.0).unwrap_or("").to_string();
+    let cover: Option<CoverFn> = opf.cover_href.map(|h| {
+        Box::new(move || {
+            let first = resolve(&dir, &h);
+            z.read(&first, MAX_ENTRY).or_else(|| z.read(&resolve("", &h), MAX_ENTRY))
+        }) as CoverFn
     });
     Some(Extracted { meta: Some(opf.meta), cover })
 }
@@ -570,44 +576,189 @@ fn is_image_name(n: &str) -> bool {
 /// Largest cover image entry read from a comic (uncompressed bytes).
 const MAX_COVER_BYTES: u64 = 24 << 20;
 
+/// Order of page names as a reader shows them: case ignored, runs of digits by value
+/// (`page2` before `page10`).
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
+    while let (Some(&c), Some(&d)) = (x.first(), y.first()) {
+        if c.is_ascii_digit() && d.is_ascii_digit() {
+            let (nx, ny) = (x.iter().take_while(|c| c.is_ascii_digit()).count(), y.iter().take_while(|c| c.is_ascii_digit()).count());
+            let (dx, dy) = (x[..nx].iter().position(|&c| c != b'0').map_or(&x[nx..nx], |p| &x[p..nx]), y[..ny].iter().position(|&c| c != b'0').map_or(&y[ny..ny], |p| &y[p..ny]));
+            let o = dx.len().cmp(&dy.len()).then_with(|| dx.cmp(dy));
+            if o != std::cmp::Ordering::Equal {
+                return o;
+            }
+            (x, y) = (&x[nx..], &y[ny..]);
+        } else if c != d {
+            return c.cmp(&d);
+        } else {
+            (x, y) = (&x[1..], &y[1..]);
+        }
+    }
+    x.len().cmp(&y.len())
+}
+
 fn read_cbz(path: &Path) -> Option<Extracted> {
-    let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
-    let mut names: Vec<String> = z
-        .file_names()
-        .filter_map(|n| n.ok())
-        .filter(|n| !n.ends_with('/') && !n.starts_with("__MACOSX") && is_image_name(n))
-        .map(|s| s.to_string())
-        .collect();
-    names.sort_by_key(|n| n.to_ascii_lowercase());
-    // The first page only, and not one too big to decode on the device.
-    let cover = names
-        .first()
-        .filter(|n| z.by_name(n).map(|e| e.size() <= MAX_COVER_BYTES).unwrap_or(false))
-        .and_then(|n| read_entry(&mut z, n));
-    let info = z.file_names().filter_map(|n| n.ok()).find(|n| n.eq_ignore_ascii_case("ComicInfo.xml")).map(|n| n.to_string());
+    let mut z = Zip::open(path)?;
+    let names = z.names();
+    // The first page by name, from the directory alone, and not one too big to decode on
+    // the device.
+    let first = names
+        .iter()
+        .filter(|(n, _)| !n.ends_with('/') && !n.starts_with("__MACOSX") && is_image_name(n))
+        .min_by(|a, b| natural_cmp(&a.0, &b.0))
+        .filter(|(_, size)| *size <= MAX_COVER_BYTES)
+        .map(|(n, _)| n.clone());
+    let info = names.iter().find(|(n, _)| n.eq_ignore_ascii_case("ComicInfo.xml")).map(|(n, _)| n.clone());
     let meta = info
-        .and_then(|n| read_entry(&mut z, &n))
+        .and_then(|n| z.read(&n, MAX_ENTRY))
         .and_then(|b| more::comic_info(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
+    let cover: Option<CoverFn> = first.map(|n| Box::new(move || z.read(&n, MAX_COVER_BYTES)) as CoverFn);
     Some(Extracted { meta: Some(meta), cover })
 }
 
+/// FB2 starts with its `<description>`: the head of the file gives the metadata, and the
+/// cover (a base64 `<binary>` after the text) is looked for only when asked for.
 fn read_fb2(path: &Path) -> Option<Extracted> {
-    parse_fb2(&String::from_utf8(std::fs::read(path).ok()?).ok()?)
+    use std::io::Read;
+    let mut f = cio::open(path).ok()?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = 16 << 10;
+    let end = loop {
+        let at = buf.len();
+        buf.resize(at + chunk, 0);
+        let n = f.read(&mut buf[at..]).ok()?;
+        buf.truncate(at + n);
+        if let Some(e) = description_end(&buf, at.saturating_sub(32)) {
+            break e;
+        }
+        if n == 0 {
+            return None;
+        }
+        chunk = 64 << 10;
+    };
+    let root = root_tag(&buf)?;
+    let mut head = buf[..end].to_vec();
+    head.extend_from_slice(format!("</{root}>").as_bytes());
+    let doc_xml = String::from_utf8(head).ok()?;
+    let doc = parse_xml(&doc_xml)?;
+    let (meta, cover_id) = fb2_info(&doc)?;
+    let rest = buf.split_off(end);
+    let cover: Option<CoverFn> = cover_id.map(|id| Box::new(move || scan_binary(f, rest, &id)) as CoverFn);
+    Some(Extracted { meta: Some(meta), cover })
+}
+
+/// Where the first `</description>` (any prefix) ends in `b`, searching from `from`.
+fn description_end(b: &[u8], from: usize) -> Option<usize> {
+    const KEY: &[u8] = b"description>";
+    let mut at = from;
+    while let Some(i) = b.get(at..)?.windows(KEY.len()).position(|w| w == KEY) {
+        let end = at + i + KEY.len();
+        let mut p = at + i;
+        while p > 0 && (b[p - 1].is_ascii_alphanumeric() || matches!(b[p - 1], b':' | b'_' | b'-')) {
+            p -= 1;
+        }
+        if p >= 2 && &b[p - 2..p] == b"</" {
+            return Some(end);
+        }
+        at = end;
+    }
+    None
+}
+
+/// The name of the document's root element as written (with its prefix).
+fn root_tag(b: &[u8]) -> Option<String> {
+    let mut i = 0;
+    while let Some(p) = b[i..].iter().position(|&c| c == b'<') {
+        let s = i + p + 1;
+        if b.get(s).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+            let e = b[s..].iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))?;
+            return String::from_utf8(b[s..s + e].to_vec()).ok();
+        }
+        i = s;
+    }
+    None
+}
+
+/// The decoded content of `<binary id="id">` read on from `f`; `buf` is what was read past
+/// the description already. The file is read once, front to back, 256 KiB at a time.
+fn scan_binary(mut f: cio::Counted, mut buf: Vec<u8>, id: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    use std::io::Read;
+    const CHUNK: usize = 256 << 10;
+    let mut eof = false;
+    let mut more = |buf: &mut Vec<u8>| -> bool {
+        if eof {
+            return false;
+        }
+        let at = buf.len();
+        buf.resize(at + CHUNK, 0);
+        let n = f.read(&mut buf[at..]).unwrap_or(0);
+        buf.truncate(at + n);
+        eof = n == 0;
+        n > 0
+    };
+    let find = |b: &[u8], from: usize, key: &[u8]| b.get(from..).and_then(|s| s.windows(key.len()).position(|w| w == key)).map(|i| i + from);
+    let mut at = 0;
+    loop {
+        let Some(t) = find(&buf, at, b"binary") else {
+            // Keep the last bytes (a tag may straddle two chunks) and read on.
+            let keep = buf.len().saturating_sub(16);
+            buf.drain(..keep);
+            at = 0;
+            if !more(&mut buf) {
+                return None;
+            }
+            continue;
+        };
+        // A `<binary` (or `<prefix:binary`) tag, not the word in some text.
+        if t == 0 || !matches!(buf[t - 1], b'<' | b':') {
+            at = t + 6;
+            continue;
+        }
+        let gt = loop {
+            if let Some(g) = find(&buf, t, b">") {
+                break g;
+            }
+            if !more(&mut buf) {
+                return None;
+            }
+        };
+        let tag = String::from_utf8_lossy(&buf[t..gt]).into_owned();
+        if !["\"", "'"].iter().any(|q| tag.contains(&format!("id={q}{id}{q}"))) {
+            at = gt + 1;
+            continue;
+        }
+        let end = loop {
+            if let Some(e) = find(&buf, gt + 1, b"<") {
+                break e;
+            }
+            if !more(&mut buf) {
+                break buf.len();
+            }
+        };
+        let raw: Vec<u8> = buf[gt + 1..end].iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+        return base64::engine::general_purpose::STANDARD.decode(raw).ok();
+    }
 }
 
 fn read_fbz(path: &Path) -> Option<Extracted> {
-    let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
-    let name = z.file_names().filter_map(|n| n.ok()).find(|n| n.to_ascii_lowercase().ends_with(".fb2"))?.to_string();
-    parse_fb2(&String::from_utf8(read_entry(&mut z, &name)?).ok()?)
+    let mut z = Zip::open(path)?;
+    let name = z.names().into_iter().map(|n| n.0).find(|n| n.to_ascii_lowercase().ends_with(".fb2"))?;
+    let xml = String::from_utf8(z.read(&name, MAX_ENTRY)?).ok()?;
+    let doc = parse_xml(&xml)?;
+    let (meta, cover_id) = fb2_info(&doc)?;
+    let cover = cover_id.and_then(|id| fb2_binary(&doc, &id));
+    Some(Extracted { meta: Some(meta), cover: cover.map(|c| Box::new(move || Some(c)) as CoverFn) })
 }
 
-fn parse_fb2(xml: &str) -> Option<Extracted> {
-    let doc = parse_xml(xml)?;
+/// Title, authors, ... and the id of the cover `<binary>` from an FB2 document's description.
+fn fb2_info(doc: &Document) -> Option<(Meta, Option<String>)> {
     let desc = doc.descendants().find(|n| name_is(n, "description"))?;
     let ti = child(desc, "title-info")?;
-    let mut m = Meta::default();
-    m.title = child(ti, "book-title").and_then(text);
+    let mut m = Meta { title: child(ti, "book-title").and_then(text), ..Default::default() };
     for a in ti.children().filter(|n| name_is(n, "author")) {
         let parts: Vec<String> = ["first-name", "middle-name", "last-name"]
             .iter()
@@ -626,14 +777,28 @@ fn parse_fb2(xml: &str) -> Option<Extracted> {
             m.series_index = seq.attribute("number").and_then(|n| n.trim().parse().ok());
         }
     }
-    let cover = child(ti, "coverpage")
+    let cover_id = child(ti, "coverpage")
         .and_then(|cp| cp.descendants().find(|n| name_is(n, "image")))
-        .and_then(|img| img.attributes().find(|a| a.name() == "href").map(|a| a.value().trim_start_matches('#').to_string()))
-        .and_then(|id| {
-            let bin = doc.descendants().find(|n| name_is(n, "binary") && n.attribute("id") == Some(id.as_str()))?;
-            use base64::Engine;
-            let raw: String = bin.text()?.chars().filter(|c| !c.is_whitespace()).collect();
-            base64::engine::general_purpose::STANDARD.decode(raw).ok()
-        });
-    Some(Extracted { meta: Some(m), cover })
+        .and_then(|img| img.attributes().find(|a| a.name() == "href").map(|a| a.value().trim_start_matches('#').to_string()));
+    Some((m, cover_id))
+}
+
+/// The decoded `<binary id="id">` of a whole FB2 document.
+fn fb2_binary(doc: &Document, id: &str) -> Option<Vec<u8>> {
+    let bin = doc.descendants().find(|n| name_is(n, "binary") && n.attribute("id") == Some(id))?;
+    use base64::Engine;
+    let raw: String = bin.text()?.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD.decode(raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural_cmp;
+
+    #[test]
+    fn pages_sort_the_way_a_reader_shows_them() {
+        let mut v = vec!["page10.jpg", "Page2.jpg", "page1.jpg", "page01b.jpg", "cover.jpg", "page9.jpg"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["cover.jpg", "page1.jpg", "page01b.jpg", "Page2.jpg", "page9.jpg", "page10.jpg"]);
+    }
 }

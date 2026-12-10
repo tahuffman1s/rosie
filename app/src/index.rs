@@ -4,6 +4,7 @@
 //! at once, the redraw is limited to one per few seconds, only on library-like screens
 //! (never while reading), and never a full refresh.
 use crate::app::{App, Screen};
+use crate::screens::thousands;
 use rosie_library::{BookId, Indexing, Library, ScanReport};
 use rosie_platform::Platform;
 use rosie_ui::refresh::Change;
@@ -22,6 +23,8 @@ pub struct State {
     shown: Option<Indexing>,
     /// Updated books whose covers still need a redraw.
     pending: bool,
+    /// Progress to show instead of the library's (the sim's pictures).
+    pub fake: Option<Indexing>,
 }
 
 /// Scan for the live paths: fast phase 1 with the rest in the background. Tests (and so
@@ -35,11 +38,17 @@ pub fn scan(lib: &mut Library) -> rosie_library::Result<ScanReport> {
     }
 }
 
-/// The status text of the Library screen while indexing.
+/// The status text of the Library while indexing: "Finding books... 1,204 found" while
+/// the storage is still being walked, then "Reading covers 120 of 900".
 pub fn status_text(app: &App) -> Option<String> {
-    let i = app.lib.indexing()?;
-    let what = if app.sd.mounted() { "Indexing SD card" } else { "Indexing books" };
-    Some(format!("{what}: {} of {}", i.done.min(i.total), i.total))
+    let i = app.idx.fake.or_else(|| app.lib.indexing())?;
+    if let Some(n) = i.listing {
+        return Some(format!("Finding books\u{2026} {} found", thousands(n)));
+    }
+    if i.total == 0 {
+        return None;
+    }
+    Some(format!("Reading covers {} of {}", thousands(i.done.min(i.total)), thousands(i.total)))
 }
 
 pub fn wants_tick(app: &App) -> bool {
@@ -52,6 +61,15 @@ fn visible_screen(app: &App) -> bool {
 
 /// For `App::tick`.
 pub fn tick(app: &mut App, _p: &mut Platform) -> io::Result<Option<Change>> {
+    // Books found, hidden or removed: the lists are stale. Cheap to drop; they are built
+    // again by the next redraw, which is limited below.
+    if app.lib.take_changed() {
+        app.changed();
+        app.idx.pending = true;
+    }
+    if let Some(r) = app.lib.take_report() {
+        eprintln!("rosie: library: {} new, {} changed, {} gone, {} unchanged", r.added, r.updated, r.removed, r.unchanged);
+    }
     let updated: Vec<BookId> = app.lib.take_updated();
     if !updated.is_empty() {
         app.evict_covers(&updated);

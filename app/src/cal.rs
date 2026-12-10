@@ -408,6 +408,8 @@ fn stop_wireless(app: &mut App) {
 /// Drain the session thread's messages. True when something to show changed.
 fn poll_wireless(app: &mut App) -> bool {
     let mut changed = false;
+    // Books stored or deleted on the device: the cached free space is stale.
+    let mut wrote = false;
     while let Ok(m) = app.cal.wl.rx.try_recv() {
         changed = true;
         match m {
@@ -423,10 +425,14 @@ fn poll_wireless(app: &mut App) -> bool {
                     Event::Connected { library } => w.library = library,
                     Event::Receiving { title, index, total } => w.receiving = Some((title, index, total)),
                     Event::BookReceived { .. } => {
+                        wrote = true;
                         w.received += 1;
                         w.receiving = None;
                     }
-                    Event::BookDeleted { .. } => w.removed += 1,
+                    Event::BookDeleted { .. } => {
+                        wrote = true;
+                        w.removed += 1;
+                    }
                     Event::MetadataUpdated { .. } => {}
                     Event::Message(m) => w.note = Some(m),
                     Event::Disconnected => {}
@@ -446,6 +452,9 @@ fn poll_wireless(app: &mut App) -> bool {
                 finish_session(app, changes);
             }
         }
+    }
+    if wrote {
+        crate::sd::space_changed(app);
     }
     changed
 }
@@ -558,6 +567,7 @@ fn poll_server(app: &mut App) -> bool {
                     Ok(lpath) => {
                         s.saved.insert(id, lpath);
                         s.notice = Some("Added to your library".into());
+                        crate::sd::space_changed(app);
                         rescan(app);
                     }
                     Err(e) => app.cal.srv.notice = Some(if e.contains("cancel") { "Download cancelled".into() } else { format!("Download failed: {e}") }),

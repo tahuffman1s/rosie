@@ -382,3 +382,65 @@ fn render_keyboard_png() {
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().unwrap().write_image_data(&c.pixels).unwrap();
 }
+
+/// Virtual lists build only the entries of the page shown.
+#[test]
+fn virtual_list_builds_one_page() {
+    use std::cell::RefCell;
+    let built = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let sink: PageSink = Default::default();
+    let mut t = Text::new();
+    let mut run = |page: usize, cols: usize, total: usize| {
+        built.borrow_mut().clear();
+        let b = built.clone();
+        let mut p = paged(page, Msg::Prev, Msg::Next)
+            .report(sink.clone())
+            .grid(cols, 10, 16)
+            .uniform(total, 100, move |_, i| {
+                b.borrow_mut().push(i);
+                tappable(block(10, 10), Msg::Sel(i)).on_long(Msg::Long).el()
+            });
+        let mut cx = ctx(&mut t);
+        p.layout(&mut cx, Rect::new(0, 0, 400, 1000));
+        (p, sink.get().unwrap())
+    };
+    // 1000 px: pager 56 -> 944; rows of 100 + 16 gap -> 8 rows; 3 columns -> 24 per page.
+    let (p, i) = run(0, 3, 5000);
+    assert_eq!((i.per_page, i.pages, i.first, i.shown), (24, 209, 0, 24));
+    assert_eq!(built.borrow().len(), 24);
+    assert!(i.used <= i.avail && i.used + 16 + i.next > i.avail, "{i:?}");
+    // The shown cells answer taps; the pager is at the bottom.
+    assert!(matches!(p.tap(10, 10), Some((Msg::Sel(0), _))));
+    assert_eq!(p.long_press(10, 10), Some(Msg::Long));
+    assert!(matches!(p.tap(335, 990), Some((Msg::Next, _))));
+    // A later page builds its own window only; the last page is short; past the end clamps.
+    let (_, i) = run(3, 3, 5000);
+    assert_eq!((i.first, i.shown), (72, 24));
+    assert_eq!(*built.borrow().first().unwrap(), 72);
+    let (_, i) = run(208, 3, 5000);
+    assert_eq!((i.first, i.shown), (4992, 8));
+    let (_, i) = run(999, 3, 5000);
+    assert_eq!((i.page, i.pages), (208, 209));
+    // A list that fits has no pager and one page.
+    let (p, i) = run(0, 1, 5);
+    assert_eq!((i.pages, i.shown, i.per_page), (1, 5, 8));
+    assert!(p.tap(335, 990).is_none());
+    // Empty.
+    let (_, i) = run(0, 1, 0);
+    assert_eq!((i.pages, i.shown), (1, 0));
+    assert!(built.borrow().is_empty());
+}
+
+#[test]
+fn list_row_long_press() {
+    let mut t = Text::new();
+    let mut cx = ctx(&mut t);
+    let mut r = list_row::<Msg>("Title").on_tap(Msg::A).on_long(Msg::Long);
+    r.layout(&mut cx, Rect::new(0, 0, 400, 80));
+    assert_eq!(r.long_press(100, 40), Some(Msg::Long));
+    assert!(matches!(r.tap(100, 40), Some((Msg::A, _))));
+    assert_eq!(r.long_press(100, 200), None);
+    let mut plain = list_row::<Msg>("Title").on_tap(Msg::A);
+    plain.layout(&mut cx, Rect::new(0, 0, 400, 80));
+    assert_eq!(plain.long_press(100, 40), None);
+}

@@ -25,6 +25,8 @@ pub struct PageInfo {
     /// Index of the first entry shown (grid: of the first cell) and how many entries are shown.
     pub first: usize,
     pub shown: usize,
+    /// Entries per page (virtual lists only; 0 otherwise).
+    pub per_page: usize,
 }
 
 /// Shared cell a `Paged` writes its [`PageInfo`] into, so the app learns the page count.
@@ -117,8 +119,26 @@ fn paginate_inner_fallback(kinds: &[Kind], hs: &[u32], gap: u32, avail: u32) -> 
     paginate(&k, hs, gap, avail)
 }
 
+/// Builds entry `i` of a virtual list (only called for entries on the page shown).
+pub type Builder<M> = Box<dyn FnMut(&mut Ctx, usize) -> El<M>>;
+
+/// A virtual list: `total` entries of one height; only the page shown is built.
+struct Virtual<M> {
+    total: usize,
+    unit: u32,
+    build: Builder<M>,
+    /// The shown entries, `(index, widget)`.
+    built: Vec<(usize, El<M>)>,
+}
+
+/// Rows of `unit` height (gap `gap`) that fit in `avail`; at least one.
+pub fn rows_fit(avail: u32, unit: u32, gap: u32) -> usize {
+    (((avail + gap) / (unit + gap).max(1)) as usize).max(1)
+}
+
 pub struct Paged<M> {
     entries: Vec<Entry<M>>,
+    virt: Option<Virtual<M>>,
     page: usize,
     prev: M,
     next: M,
@@ -138,6 +158,7 @@ pub struct Paged<M> {
 pub fn paged<M: Clone>(page: usize, on_prev: M, on_next: M) -> Paged<M> {
     Paged {
         entries: vec![],
+        virt: None,
         page,
         prev: on_prev,
         next: on_next,
@@ -169,6 +190,13 @@ impl<M: Clone> Paged<M> {
         self.entries.extend(els.into_iter().map(Entry::Item));
         self
     }
+    /// A virtual list of `total` entries that all are `unit` px tall (a grid: one cell
+    /// row). Only the entries of the page shown are built, by `build(ctx, index)`; the
+    /// page size follows from the room (`PageInfo::per_page`). Sections are not supported.
+    pub fn uniform(mut self, total: usize, unit: u32, build: impl FnMut(&mut Ctx, usize) -> El<M> + 'static) -> Self {
+        self.virt = Some(Virtual { total, unit, build: Box::new(build), built: vec![] });
+        self
+    }
     /// Lay items out `cols` to a row (sections are not supported in a grid).
     pub fn grid(mut self, cols: usize, gap_x: i32, gap_y: i32) -> Self {
         self.cols = cols.max(1);
@@ -196,10 +224,57 @@ impl<M: Clone> Paged<M> {
         self
     }
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.virt.as_ref().map_or(self.entries.len(), |v| v.total)
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
+    }
+
+    /// Layout of a virtual list: pick the window of the page, build it, place it.
+    fn layout_virtual(&mut self, cx: &mut Ctx, r: Rect) {
+        let inner = self.pad.shrink(r);
+        let gap = self.gap_y.max(0) as u32;
+        let cols = self.cols;
+        let cw = sub(inner.w, self.gap_x * (cols as i32 - 1)) / cols as u32;
+        let v = self.virt.as_mut().expect("virtual");
+        let (total, unit) = (v.total, v.unit);
+        let rows = total.div_ceil(cols);
+        let mut avail = inner.h;
+        let mut fit = rows_fit(avail, unit, gap);
+        let with_pager = rows > fit || self.always_pager;
+        if with_pager {
+            avail = sub(inner.h, TARGET as i32);
+            fit = rows_fit(avail, unit, gap);
+        }
+        let per_page = fit * cols;
+        let pages = total.div_ceil(per_page).max(1);
+        let page = self.page.min(pages - 1);
+        let first = page * per_page;
+        let shown = per_page.min(total - first.min(total));
+        let shown_rows = shown.div_ceil(cols);
+        let used = if shown_rows == 0 { 0 } else { shown_rows as u32 * unit + (shown_rows as u32 - 1) * gap };
+        let next = if page + 1 < pages { unit } else { 0 };
+        if let Some(s) = &self.sink {
+            s.set(Some(PageInfo { page, pages, avail, used, next, unit, first, shown, per_page }));
+        }
+        v.built.clear();
+        for i in first..first + shown {
+            let el = (v.build)(cx, i);
+            v.built.push((i, el));
+        }
+        for (k, (_, el)) in v.built.iter_mut().enumerate() {
+            let (row, col) = (k / cols, k % cols);
+            let x = inner.x + col as i32 * (cw as i32 + self.gap_x);
+            let y = inner.y + row as i32 * (unit as i32 + self.gap_y);
+            el.layout(cx, Rect::new(x, y, cw, unit));
+        }
+        self.pager_el = None;
+        if with_pager {
+            let mut p = pager(page, pages, self.prev.clone(), self.next.clone());
+            let pr = Rect::new(r.x + MARGIN, r.bottom() - TARGET as i32, sub(r.w, 2 * MARGIN), TARGET);
+            p.layout(cx, pr);
+            self.pager_el = Some(p);
+        }
     }
 
     fn el_mut(&mut self, i: usize) -> &mut El<M> {
@@ -263,6 +338,9 @@ impl<M: Clone> Widget<M> for Paged<M> {
 
     fn layout(&mut self, cx: &mut Ctx, r: Rect) {
         self.r = r;
+        if self.virt.is_some() {
+            return self.layout_virtual(cx, r);
+        }
         let inner = self.pad.shrink(r);
         let (kinds, hs, cw) = self.measure_all(cx, inner.w, inner.h);
         let gap = self.gap_y.max(0) as u32;
@@ -287,7 +365,7 @@ impl<M: Clone> Widget<M> for Paged<M> {
         let n_entries = self.entries.len();
         let (first, last) = if self.cols > 1 { (sp.start * self.cols, (sp.end * self.cols).min(n_entries)) } else { (sp.start, sp.end) };
         if let Some(s) = &self.sink {
-            s.set(Some(PageInfo { page, pages, avail, used: sp.used, next: sp.next, unit, first, shown: last.saturating_sub(first) }));
+            s.set(Some(PageInfo { page, pages, avail, used: sp.used, next: sp.next, unit, first, shown: last.saturating_sub(first), per_page: 0 }));
         }
         // Lay out the shown page top-down.
         self.shown.clear();
@@ -338,6 +416,15 @@ impl<M: Clone> Widget<M> for Paged<M> {
     }
 
     fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
+        if let Some(v) = &self.virt {
+            for (_, e) in &v.built {
+                e.draw(cx, c);
+            }
+            if let Some(p) = &self.pager_el {
+                p.draw(cx, c);
+            }
+            return;
+        }
         if let Some(e) = self.cont_shown.and_then(|s| self.cont_el(s)) {
             e.draw(cx, c);
         }
@@ -353,12 +440,18 @@ impl<M: Clone> Widget<M> for Paged<M> {
         if let Some(t) = self.pager_el.as_ref().and_then(|p| p.tap(x, y)) {
             return Some(t);
         }
+        if let Some(v) = &self.virt {
+            return v.built.iter().rev().find_map(|(_, e)| e.tap(x, y));
+        }
         if let Some(t) = self.cont_shown.and_then(|s| self.cont_el(s)).and_then(|e| e.tap(x, y)) {
             return Some(t);
         }
         self.shown.iter().rev().find_map(|&i| self.el(i).tap(x, y))
     }
     fn long_press(&self, x: i32, y: i32) -> Option<M> {
+        if let Some(v) = &self.virt {
+            return v.built.iter().rev().find_map(|(_, e)| e.long_press(x, y));
+        }
         self.shown.iter().rev().find_map(|&i| self.el(i).long_press(x, y))
     }
 }

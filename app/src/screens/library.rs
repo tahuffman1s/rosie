@@ -1,207 +1,207 @@
-//! Library (grid, list, authors, series), the sort sheet, and the author and series screens.
+//! Library: the books as covers or a list, or grouped by author, series, collection or
+//! folder; the author, series, collection and folder screens; the Hidden screen. One
+//! header (scope and count, search, options), the options sheet is in `crate::shelf`.
+//!
+//! Every list is virtual: only the page on screen is built (`Paged::uniform`), covers
+//! are fetched for those cells only, and lists are prepared once per library change
+//! (`App::shelf_books` and friends).
 use super::*;
-use crate::app::{Filter, View};
-use rosie_library::{Group, Sort};
-use crate::widgets::{chip, fan, panel, status_cover, CoverState};
-use rosie_ui::canvas::GreyImage;
+use crate::app::{Filter, GroupInfo, Layout, View};
+use crate::covers::Covers;
+use crate::widgets::{fan, status_cover, CoverState};
+use rosie_library::{Folder, Group, HiddenWhy, Sort};
 use rosie_ui::icons::Icon;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-const GRID_COVER_W: u32 = 196;
-const AUTHOR_COVER_W: u32 = 216;
+/// Cover width in the grid; three to a row.
+const GRID_COVER_W: u32 = 216;
+const COLS: usize = 3;
+/// Title (two lines), author and the space between cover and text.
+const CELL_TEXT: u32 = 94;
+const ROW_GAP: i32 = L;
+/// Height of a row with a cover, and of a row with only text.
+const BOOK_ROW: u32 = 116;
+const TEXT_ROW: u32 = 88;
+
+type Covs = Rc<RefCell<Covers>>;
 
 fn cover_h(w: u32) -> u32 {
     w * 3 / 2
 }
 
-const VIEW_NAMES: [&str; 6] = ["Grid", "List", "Authors", "Series", "Sets", "Folders"];
-const FILTERS: [(&str, Filter); 4] = [("All", Filter::All), ("New", Filter::Unread), ("Reading", Filter::Reading), ("Finished", Filter::Finished)];
-const SORTS: [(&str, &str, Sort); 4] =
-    [("Recent", "Recent", Sort::Recent), ("Title", "Title", Sort::Title), ("Author", "Author", Sort::Author), ("Date added", "Added", Sort::Added)];
-
-fn sort_short(s: Sort) -> &'static str {
-    SORTS.iter().find(|x| x.2 == s).map(|x| x.1).unwrap_or("Recent")
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", thousands(n), if n == 1 { one } else { many })
 }
 
-fn books_for(app: &App) -> Vec<Book> {
-    app.all(app.sort).iter().filter(|b| app.filter.keeps(b.status) && app.source.keeps(app.sd.on_sd(&b.path))).cloned().collect()
+fn cover(cx: &mut Ctx, covs: &Covs, b: &Book, w: u32, h: u32) -> Image {
+    image(covs.borrow_mut().get(cx.text, b, w, h))
 }
 
-fn empty_note() -> E {
-    center(label("No books here.", BODY.color(INK_2)).el()).el()
+fn thumb(cx: &mut Ctx, covs: &Covs, b: &Book, w: u32, h: u32) -> E {
+    sized(Some(w), Some(h), cover(cx, covs, b, w, h).el()).el()
 }
 
-fn thumb(app: &mut App, b: &Book, w: u32, h: u32) -> E {
-    let img = app.cover(b, w, h);
-    sized(Some(w), Some(h), image(img).el()).el()
-}
-
-/// One grid cell: cover with state, title (2 lines) and author, `cw` wide.
-fn book_cell(app: &mut App, b: &Book, cw: u32) -> E {
+/// One grid cell: cover with its reading state, title (2 lines) and author. A tap opens
+/// the book, a long press its action sheet.
+fn book_cell(cx: &mut Ctx, covs: &Covs, b: &Book, cw: u32) -> E {
     let ch = cover_h(cw);
-    let (st, prog) = (b.status, b.progress);
-    let img = app.cover(b, cw, ch);
-    let cs = match st {
-        Status::Reading => CoverState::Reading(prog),
+    let cs = match b.status {
+        Status::Reading => CoverState::Reading(b.progress),
         Status::Finished => CoverState::Finished,
         Status::New => CoverState::New,
     };
     let col = column(vec![
-        status_cover(image(img), cs).el(),
-        gap(S as u32 - 2),
+        status_cover(cover(cx, covs, b, cw, ch), cs).el(),
+        gap(M as u32 - 2),
         label(&b.title, BOOK_TITLE).lines(2).el(),
         label(author(b), CAPTION).lines(1).el(),
     ]);
-    sized(Some(cw), Some(ch + 86), tappable(col.el(), Msg::Open(b.id)).on_long(Msg::Open(b.id)).el()).el()
+    let cell = tappable(col.el(), Msg::Open(b.id)).on_long(Msg::Shelf(crate::shelf::Msg::Menu(b.id)));
+    sized(Some(cw), Some(ch + CELL_TEXT), cell.el()).el()
 }
 
-/// 3 columns of covers as many rows as fit; the pager sits at the bottom.
-fn book_grid(app: &mut App, books: &[Book], cw: u32) -> Paged<Msg> {
-    let gx = ((825 - 2 * MARGIN - 3 * cw as i32) / 2).max(0);
-    let cells: Vec<E> = books.iter().map(|b| book_cell(app, b, cw)).collect();
-    paged_list(app).padding((0, MARGIN, 0, MARGIN)).grid(3, gx, M).items(cells)
+/// One row of a book list: small cover, title, byline and reading state. `numbered`
+/// (a series) puts the number in the series in front and the state below the title.
+fn book_row(cx: &mut Ctx, covs: &Covs, b: &Book, numbered: bool) -> E {
+    let t = thumb(cx, covs, b, 64, 96);
+    let leading = if numbered {
+        let idx = b.series.as_ref().and_then(|s| s.index).map(index).unwrap_or_default();
+        row(vec![sized(Some(56), None, label(idx, DISPLAY).el()).el(), t]).gap(S).el()
+    } else {
+        t
+    };
+    let sub = if numbered {
+        match b.status {
+            Status::New => "Not started".to_string(),
+            Status::Reading => format!("Reading \u{b7} {}", percent(b.progress)),
+            Status::Finished => "Finished".to_string(),
+        }
+    } else {
+        byline(b)
+    };
+    let menu = Msg::Shelf(crate::shelf::Msg::Menu(b.id));
+    let mut r = list_row(&b.title).title_style(BOOK_TITLE).subtitle(sub).leading(leading).on_tap(Msg::Open(b.id)).on_long(menu);
+    if !numbered {
+        let t = status_text(b.status, b.progress);
+        if !t.is_empty() {
+            r = r.trailing(Trailing::Text(t));
+        }
+    }
+    sized(None, Some(BOOK_ROW), r.el()).el()
 }
 
-fn book_list(app: &mut App, books: &[Book], numbered: bool) -> Paged<Msg> {
-    let rows = book_rows(app, books, numbered);
-    paged_list(app).items(rows)
+fn grid_gap(cw: u32) -> i32 {
+    ((825 - 2 * MARGIN - COLS as i32 * cw as i32) / (COLS as i32 - 1)).max(0)
 }
 
-fn book_rows(app: &mut App, books: &[Book], numbered: bool) -> Vec<E> {
-    let mut rows: Vec<E> = vec![];
+/// A virtual grid of covers (`Layout::Covers`) or list of the books.
+fn books_list(app: &App, books: Rc<Vec<Book>>, grid: bool, numbered: bool) -> E {
+    let covs = app.covers.clone();
     let n = books.len();
-    for (k, b) in books.iter().enumerate() {
-        let (st, prog) = (b.status, b.progress);
-        let t = thumb(app, b, 64, 96);
-        let leading = if numbered {
-            let idx = b.series.as_ref().and_then(|s| s.index).map(index).unwrap_or_default();
-            row(vec![sized(Some(56), None, label(idx, DISPLAY).el()).el(), t]).gap(S).el()
-        } else {
-            t
-        };
-        let sub = if numbered {
-            match st {
-                Status::New => "Not started".to_string(),
-                Status::Reading => format!("Reading \u{b7} {}", percent(prog)),
-                Status::Finished => "Finished".to_string(),
-            }
-        } else {
-            byline(b)
-        };
-        let mut r = list_row(&b.title).title_style(BOOK_TITLE).subtitle(sub).leading(leading).on_tap(Msg::Open(b.id));
-        if !numbered {
-            let t = status_text(st, prog);
-            if !t.is_empty() {
-                r = r.trailing(Trailing::Text(t));
-            }
-        }
-        if k + 1 == n {
-            r = r.no_divider();
-        }
-        rows.push(r.el());
+    if grid {
+        let cw = GRID_COVER_W;
+        paged_list(app)
+            .padding((0, MARGIN, 0, MARGIN))
+            .grid(COLS, grid_gap(cw), ROW_GAP)
+            .uniform(n, cover_h(cw) + CELL_TEXT, move |cx, i| book_cell(cx, &covs, &books[i], cw))
+            .el()
+    } else {
+        paged_list(app).uniform(n, BOOK_ROW, move |cx, i| book_row(cx, &covs, &books[i], numbered)).el()
     }
-    rows
 }
 
-fn author_rows(app: &App, names: &[Group]) -> Paged<Msg> {
-    let mut rows: Vec<E> = vec![];
-    for (k, Group { name, count: n }) in names.iter().enumerate() {
-        let mut r = list_row(name)
-            .subtitle(format!("{n} {}", if *n == 1 { "book" } else { "books" }))
-            .trailing(Trailing::Chevron)
-            .on_tap(Msg::OpenAuthor(name.clone()));
-        if k + 1 == names.len() {
-            r = r.no_divider();
-        }
-        rows.push(r.el());
-    }
-    paged_list(app).items(rows)
+fn counted(n: usize) -> String {
+    plural(n, "book", "books")
 }
 
-fn series_rows(app: &mut App, list: &[Group]) -> Paged<Msg> {
-    let mut rows: Vec<E> = vec![];
-    for (k, Group { name, count: n }) in list.iter().enumerate() {
-        let in_series = app.lib.by_series(name).unwrap_or_default();
-        let author = in_series.first().map(author).unwrap_or_default();
-        let firsts: Vec<Book> = in_series.into_iter().take(3).collect();
-        let imgs: Vec<rosie_ui::widget::Image> = firsts
-            .iter()
-            .map(|b| {
-                let g: Rc<GreyImage> = app.cover(b, 56, 84);
-                image(g)
-            })
-            .collect();
-        let leading = fan(imgs, 56, 84, 20).el();
-        let mut r = list_row(name)
-            .title_style(BOOK_TITLE)
-            .subtitle(format!("{author} \u{b7} {n} {}", if *n == 1 { "book" } else { "books" }))
-            .leading(leading)
-            .trailing(Trailing::Chevron)
-            .on_tap(Msg::OpenSeries(name.clone()));
-        if k + 1 == list.len() {
-            r = r.no_divider();
-        }
-        rows.push(r.el());
-    }
-    paged_list(app).items(rows)
+fn author_rows(app: &App, names: Rc<Vec<Group>>) -> E {
+    paged_list(app)
+        .uniform(names.len(), TEXT_ROW, move |_, i| {
+            let g = &names[i];
+            list_row(&g.name).subtitle(counted(g.count)).trailing(Trailing::Chevron).on_tap(Msg::OpenAuthor(g.name.clone())).el()
+        })
+        .el()
 }
 
-/// Calibre collections (and tags) with a fan of covers; a collection holds the books in
-/// `collection_books` order.
-fn collection_rows(app: &mut App, list: &[Group]) -> Paged<Msg> {
-    let mut rows: Vec<E> = vec![];
-    for (k, Group { name, count: n }) in list.iter().enumerate() {
-        let firsts: Vec<Book> = collection_books(app, name).into_iter().take(3).collect();
-        let imgs: Vec<rosie_ui::widget::Image> = firsts.iter().map(|b| image(app.cover(b, 56, 84))).collect();
-        let mut r = list_row(name)
-            .title_style(BOOK_TITLE)
-            .subtitle(format!("{n} {}", if *n == 1 { "book" } else { "books" }))
-            .leading(fan(imgs, 56, 84, 20).el())
-            .trailing(Trailing::Chevron)
-            .on_tap(Msg::OpenCollection(name.clone()));
-        if k + 1 == list.len() {
-            r = r.no_divider();
-        }
-        rows.push(r.el());
-    }
-    paged_list(app).items(rows)
+/// Series or collections with a fan of their first covers.
+fn group_rows(app: &App, list: Rc<Vec<Group>>, info: Rc<HashMap<String, GroupInfo>>, series: bool) -> E {
+    let covs = app.covers.clone();
+    paged_list(app)
+        .uniform(list.len(), BOOK_ROW, move |cx, i| {
+            let g = &list[i];
+            let gi = info.get(&g.name).cloned().unwrap_or_default();
+            let imgs: Vec<Image> = gi.firsts.iter().map(|b| cover(cx, &covs, b, 56, 84)).collect();
+            let sub = if series && !gi.author.is_empty() { format!("{} \u{b7} {}", gi.author, counted(g.count)) } else { counted(g.count) };
+            let open = if series { Msg::OpenSeries(g.name.clone()) } else { Msg::OpenCollection(g.name.clone()) };
+            let r = list_row(&g.name).title_style(BOOK_TITLE).subtitle(sub).leading(fan(imgs, 56, 84, 20).el()).trailing(Trailing::Chevron).on_tap(open);
+            sized(None, Some(BOOK_ROW), r.el()).el()
+        })
+        .el()
 }
 
 /// What a folder shows: its sub-folders (at the top, library roots are named by where they
 /// are), then the books directly in it.
-fn folder_list(app: &mut App, f: &rosie_library::Folder) -> E {
-    let mut rows: Vec<E> = vec![];
-    let icon_of = Icon::named("folder");
-    for e in &f.folders {
-        let name = if f.path.is_none() {
-            if app.sd.on_sd(&e.path) { "SD card".to_string() } else { "Internal storage".to_string() }
-        } else {
-            e.name.clone()
-        };
-        let n = e.count;
-        let mut r = list_row(&name)
-            .title_style(BOOK_TITLE)
-            .subtitle(format!("{n} {}", if n == 1 { "book" } else { "books" }))
-            .trailing(Trailing::Chevron)
-            .on_tap(Msg::OpenFolder(e.path.clone()));
-        if let Some(i) = icon_of {
-            r = r.leading(icon(i).el());
+fn folder_list(app: &App, f: Rc<Folder>) -> E {
+    let names: Vec<String> = f
+        .folders
+        .iter()
+        .map(|e| if f.path.is_none() { (if app.sd.on_sd(&e.path) { "SD card" } else { "Internal storage" }).to_string() } else { e.name.clone() })
+        .collect();
+    let (nf, total) = (f.folders.len(), f.folders.len() + f.books.len());
+    if total == 0 {
+        return empty_note("Nothing here.");
+    }
+    let covs = app.covers.clone();
+    paged_list(app)
+        .uniform(total, BOOK_ROW, move |cx, i| {
+            if i < nf {
+                let e = &f.folders[i];
+                let mut r = list_row(&names[i]).title_style(BOOK_TITLE).subtitle(counted(e.count)).trailing(Trailing::Chevron).on_tap(Msg::OpenFolder(e.path.clone()));
+                if let Some(ic) = Icon::named("folder") {
+                    r = r.leading(icon(ic).el());
+                }
+                sized(None, Some(BOOK_ROW), r.el()).el()
+            } else {
+                book_row(cx, &covs, &f.books[i - nf], false)
+            }
+        })
+        .el()
+}
+
+/// The first books and the author of every series (`tags` false) or collection, from one
+/// pass over the library (sorted by title). Books of a series come in series order, those
+/// of a collection as in `collection_books`.
+pub fn group_info(books: &[Book], tags: bool) -> HashMap<String, GroupInfo> {
+    let mut m: HashMap<String, Vec<&Book>> = HashMap::new();
+    for b in books {
+        if tags {
+            for t in &b.tags {
+                m.entry(t.clone()).or_default().push(b);
+            }
+        } else if let Some(s) = &b.series {
+            m.entry(s.name.clone()).or_default().push(b);
         }
-        rows.push(r.el());
     }
-    let books = book_rows(app, &f.books, false);
-    rows.extend(books);
-    if rows.is_empty() {
-        return empty_note();
-    }
-    paged_list(app).items(rows).el()
+    m.into_iter()
+        .map(|(k, mut v)| {
+            if tags {
+                v.sort_by_cached_key(|b| collection_key(b));
+            } else {
+                v.sort_by_cached_key(|b| (b.series.as_ref().and_then(|s| s.index).map_or(i64::MAX, |i| (i * 1000.0).round() as i64), b.sort_title.to_lowercase()));
+            }
+            let info = GroupInfo { author: v.first().map(|b| author(b)).unwrap_or_default(), firsts: v.iter().take(3).map(|b| (*b).clone()).collect() };
+            (k, info)
+        })
+        .collect()
 }
 
 /// The books of a collection: books of one series stay together in series order, the
 /// rest by sort title (a series sorts under its name).
 pub fn collection_books(app: &App, name: &str) -> Vec<Book> {
     let mut v = app.lib.by_tag(name).unwrap_or_default();
-    v.sort_by(|a, b| collection_key(a).cmp(&collection_key(b)));
+    v.sort_by_cached_key(collection_key);
     v
 }
 
@@ -212,112 +212,247 @@ fn collection_key(b: &Book) -> (String, i64, String) {
     }
 }
 
-pub fn view(app: &mut App) -> E {
-    let hdr = header("Library").action(Icon::Sort, Msg::OpenSort).action(Icon::Search, Msg::OpenSearch).el();
-    let seg = segmented(VIEW_NAMES.iter().map(|s| s.to_string()).collect(), app.view as usize, |i| Msg::SetView(View::ALL[i.min(View::ALL.len() - 1)]));
+// ------------------------------------------------------------------ empty states
 
-    let mut filters: Vec<E> = FILTERS.iter().map(|(n, f)| chip(*n, app.filter == *f, Msg::SetFilter(*f)).el()).collect();
-    let _ = &mut filters;
-    let chips = row(filters).gap(S);
-    let sort_btn = quiet(sort_short(app.sort), Msg::OpenSort).icon(Icon::Sort);
-    let controls = row(vec![chips.el()]).spacer().push(sort_btn.el()).padding((0, -XL, 0, 0));
-    let mut top = column(vec![seg.el()]).gap(S).padding((0, MARGIN, 0, MARGIN));
-    if matches!(app.view, View::Grid | View::List) {
-        top = top.push(controls.el());
-        // Where the books are: only when there is an SD slot and a card to choose.
-        if app.sd.mounted() {
-            let src: Vec<E> = crate::sd::Source::ALL.iter().map(|s| chip(s.name(), app.source == *s, Msg::SetSource(*s)).el()).collect();
-            top = top.push(row(src).gap(S).el());
-        }
+fn empty_note(text: &str) -> E {
+    center(label(text, BODY.color(INK_2)).lines(3).center().el()).el()
+}
+
+/// "USB cable" and what to do, for the empty library.
+fn how(title: &str, text: &str) -> E {
+    column(vec![label(title, TITLE).center().el(), label(text, BODY.color(INK_2)).lines(2).center().el()]).gap(XS).cross(Cross::Center).el()
+}
+
+fn empty_library(app: &App) -> E {
+    if app.lib.indexing().is_some_and(|i| i.listing.is_some()) {
+        return empty_note("Looking for books\u{2026}");
     }
+    let col = column(vec![
+        icon(Icon::Library).size(64).grey(INK_3).el(),
+        gap(M as u32),
+        label("Your library is empty", HEADLINE).center().el(),
+        gap(S as u32),
+        label("Add books and they show up here.", BODY.color(INK_2)).center().el(),
+        gap(XL as u32),
+        how("USB cable", "Connect the reader to a computer and copy books to it."),
+        gap(L as u32),
+        how("Calibre wireless", "Send books from Calibre over Wi-Fi."),
+        gap(L as u32),
+        how("SD card", "Insert a card; the books on it are listed at once."),
+        gap(XL as u32),
+        secondary("Set up Calibre wireless", Msg::Cal(crate::cal::Msg::Open(crate::cal::Page::Main))).el(),
+    ])
+    .cross(Cross::Center)
+    .padding((0, MARGIN, 0, MARGIN));
+    center(col.el()).el()
+}
+
+/// Nothing matches the options: say so and offer the way back.
+fn nothing_here(app: &App) -> E {
+    let what = match app.filter {
+        Filter::All => "No books here.",
+        Filter::Unread => "No new books.",
+        Filter::Reading => "No books in progress.",
+        Filter::Finished => "No finished books yet.",
+    };
+    let mut col = column(vec![label(what, BODY.color(INK_2)).el()]).gap(M).cross(Cross::Center);
+    if app.filter != Filter::All || app.source != crate::sd::Source::All {
+        col = col.push(secondary("Show all books", Msg::SetFilter(Filter::All)).el());
+    }
+    center(col.el()).el()
+}
+
+// ------------------------------------------------------------------ the screen
+
+/// The header text: what is shown and how many.
+fn scope(app: &App) -> String {
+    if app.view == View::Books && app.filter == Filter::All && app.shelf_books().is_empty() && app.all(app.sort).is_empty() {
+        return "Library".to_string();
+    }
+    let (name, n) = match app.view {
+        View::Books => {
+            let name = match app.filter {
+                Filter::All => "All books",
+                Filter::Unread => "New",
+                Filter::Reading => "Reading",
+                Filter::Finished => "Finished",
+            };
+            (name, Some(app.shelf_books().len()))
+        }
+        View::Authors => ("Authors", Some(app.authors().len())),
+        View::Series => ("Series", Some(app.series().len())),
+        View::Collections => ("Collections", Some(app.tags().len())),
+        View::Folders => ("Folders", None),
+    };
+    match n {
+        Some(n) => format!("{name} \u{b7} {}", thousands(n)),
+        None => name.to_string(),
+    }
+}
+
+/// The one quiet line under the header: indexing progress, else how the books are ordered.
+fn caption(app: &App) -> String {
+    if let Some(t) = crate::index::status_text(app) {
+        return t;
+    }
+    if app.view != View::Books || app.shelf_books().is_empty() {
+        return String::new();
+    }
+    let sort = match app.sort {
+        Sort::Recent => "Recently read first",
+        Sort::Title => "By title",
+        Sort::Author => "By author",
+        Sort::Added => "Newest first",
+    };
+    match app.source {
+        crate::sd::Source::All => sort.to_string(),
+        crate::sd::Source::Internal => format!("{sort} \u{b7} Internal storage"),
+        crate::sd::Source::Sd => format!("{sort} \u{b7} SD card"),
+    }
+}
+
+pub fn view(app: &mut App) -> E {
+    let opts = Icon::named("adjustments-horizontal").unwrap_or(Icon::Sort);
+    let hdr = header(scope(app)).action(opts, Msg::OpenOptions).action(Icon::Search, Msg::OpenSearch).el();
+    let line = padding((0, MARGIN, 0, MARGIN), sized(None, Some(38), label(caption(app), CAPTION).lines(1).el()).el()).el();
 
     let content: E = match app.view {
-        View::Grid | View::List => {
-            let books = books_for(app);
-            if books.is_empty() {
-                empty_note()
-            } else if app.view == View::Grid {
-                book_grid(app, &books, GRID_COVER_W).el()
+        View::Books => {
+            let books = app.shelf_books();
+            if !books.is_empty() {
+                books_list(app, books, app.layout == Layout::Covers, false)
+            } else if app.all(app.sort).is_empty() {
+                empty_library(app)
             } else {
-                book_list(app, &books, false).el()
+                nothing_here(app)
             }
         }
         View::Authors => {
             let all = app.authors();
-            author_rows(app, &all).el()
+            if all.is_empty() { empty_group(app, "No authors yet.") } else { author_rows(app, all) }
         }
         View::Series => {
             let all = app.series();
-            series_rows(app, &all).el()
-        }
-        View::Folders => {
-            let f = app.lib.folder(None).unwrap_or(rosie_library::Folder { path: None, folders: vec![], books: vec![] });
-            folder_list(app, &f)
+            if all.is_empty() { empty_group(app, "No series yet.") } else { group_rows(app, all, app.series_info(), true) }
         }
         View::Collections => {
-            let all = app.lib.tags().unwrap_or_default();
+            let all = app.tags();
             if all.is_empty() {
-                center(label("No collections yet. Calibre tags and collections appear here.", BODY.color(INK_2)).lines(3).center().el()).el()
+                empty_group(app, "No collections yet. Calibre tags and collections appear here.")
             } else {
-                collection_rows(app, &all).el()
+                group_rows(app, all, app.tag_info(), false)
             }
         }
+        View::Folders => {
+            let f = app.folder(None);
+            if f.folders.is_empty() && f.books.is_empty() { empty_group(app, "No folders yet.") } else { folder_list(app, f) }
+        }
     };
-
-    let mut head = column(vec![hdr, top.el(), gap(XS as u32)]);
-    if let Some(t) = crate::index::status_text(app) {
-        head = head.push(padding((0, MARGIN, XS, MARGIN), label(t, CAPTION.color(INK_2)).lines(1).el()).el());
-    }
-    let body = head.flex(1, content).push(gap(S as u32));
+    let body = column(vec![hdr, line]).flex(1, content).push(gap(S as u32));
     frame(app, body.el(), Some(Tab::Library), false)
 }
 
+/// An empty group list: the how-to when the whole library is empty, else a note.
+fn empty_group(app: &App, text: &str) -> E {
+    if app.all(Sort::Title).is_empty() { empty_library(app) } else { empty_note(text) }
+}
+
 pub fn author_view(app: &mut App, name: &str) -> E {
-    let books: Vec<Book> = app.lib.by_author(name).unwrap_or_default();
-    let grid = book_grid(app, &books, AUTHOR_COVER_W).el();
-    let body = column(vec![header(name).back(Msg::Back).el(), gap(L as u32)]).flex(1, grid).push(gap(L as u32));
+    let books = app.books_of('a', name);
+    let grid = if books.is_empty() { empty_note("No books by this author.") } else { books_list(app, books, true, false) };
+    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, grid).push(gap(S as u32));
     frame(app, body.el(), None, false)
 }
 
 pub fn series_view(app: &mut App, name: &str) -> E {
-    let books: Vec<Book> = app.lib.by_series(name).unwrap_or_default();
-    let list = book_list(app, &books, true).el();
-    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(L as u32));
+    let books = app.books_of('s', name);
+    let list = if books.is_empty() { empty_note("No books in this series.") } else { books_list(app, books, false, true) };
+    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(S as u32));
     frame(app, body.el(), None, false)
 }
 
 pub fn collection_view(app: &mut App, name: &str) -> E {
-    let books = collection_books(app, name);
-    let list = book_list(app, &books, false).el();
-    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(L as u32));
+    let books = app.books_of('c', name);
+    let list = if books.is_empty() { empty_note("No books in this collection.") } else { books_list(app, books, false, false) };
+    let body = column(vec![header(name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(S as u32));
     frame(app, body.el(), None, false)
 }
 
 /// One folder of the card: its name as header, sub-folders and books below.
 pub fn folder_view(app: &mut App, dir: &std::path::Path) -> E {
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Folder".to_string());
-    let f = app.lib.folder(Some(dir)).unwrap_or(rosie_library::Folder { path: Some(dir.to_path_buf()), folders: vec![], books: vec![] });
-    let list = folder_list(app, &f);
-    let body = column(vec![header(&name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(L as u32));
+    let f = app.folder(Some(dir));
+    let list = folder_list(app, f);
+    let body = column(vec![header(&name).back(Msg::Back).el(), gap(S as u32)]).flex(1, list).push(gap(S as u32));
     frame(app, body.el(), None, false)
 }
 
-/// The sort sheet over the lower part of the screen; tapping outside closes it.
-pub fn with_sort_sheet(app: &mut App, page: E) -> E {
-    let mut rows = column(vec![padding((L, MARGIN, S, MARGIN), label("Sort by", TITLE).el()).el()]);
-    for (k, (name, _, s)) in SORTS.iter().enumerate() {
-        let mut r = list_row(*name).on_tap(Msg::SetSort(*s));
-        if app.sort == *s {
-            r = r.trailing(Trailing::El(icon(Icon::Check).el()));
-        }
-        if k + 1 == SORTS.len() {
-            r = r.no_divider();
-        }
-        rows = rows.push(r.el());
-    }
-    rows = rows.push(gap(L as u32));
-    let sheet = panel(rows.el(), Msg::Swallow).el();
-    let backdrop = column(vec![]).flex(1, tappable(spacer_el(), Msg::Dismiss).el()).push(sheet).el();
-    overlay(vec![page, backdrop]).el()
+// ------------------------------------------------------------------ hidden books
+
+/// A row of the Hidden screen: a section heading or the book at `i` of the list.
+#[derive(Clone, Copy)]
+enum HRow {
+    Head(HiddenWhy, usize),
+    Book(usize),
 }
 
+/// The Hidden screen: books the user hid, then files the automatic filter dropped. A tap
+/// opens a small sheet with Show.
+pub fn hidden_view(app: &mut App) -> E {
+    let list = app.hidden();
+    let mut rows: Vec<HRow> = vec![];
+    for why in [HiddenWhy::User, HiddenWhy::Filtered] {
+        let idx: Vec<usize> = (0..list.items.len()).filter(|&i| list.items[i].1 == why).collect();
+        if !idx.is_empty() {
+            rows.push(HRow::Head(why, idx.len()));
+            rows.extend(idx.into_iter().map(HRow::Book));
+        }
+    }
+    let content: E = if rows.is_empty() {
+        let col = column(vec![
+            icon(Icon::EyeOff).size(64).grey(INK_3).el(),
+            gap(M as u32),
+            label("Nothing is hidden", HEADLINE).el(),
+            gap(S as u32),
+            label("Books you hide, and files that do not look like books, are listed here so you can bring them back.", BODY.color(INK_2)).lines(4).center().el(),
+        ])
+        .cross(Cross::Center)
+        .padding((0, MARGIN, 0, MARGIN));
+        center(col.el()).el()
+    } else {
+        let covs = app.covers.clone();
+        paged_list(app)
+            .uniform(rows.len(), BOOK_ROW, move |cx, k| match rows[k] {
+                HRow::Head(why, n) => {
+                    let (t, sub) = match why {
+                        HiddenWhy::User => ("Hidden by you", "Tap a book to show it again."),
+                        HiddenWhy::Filtered => ("Not books? Filtered automatically", "Files that did not look like books. Tap one to show it."),
+                    };
+                    let col = column(vec![label(format!("{t} \u{b7} {n}"), TITLE).lines(1).el(), label(sub, CAPTION).lines(2).el()]).gap(XS).padding((0, MARGIN, M, MARGIN));
+                    sized(None, Some(BOOK_ROW), Align::new(Pos::Start, Pos::End, col.el()).el()).el()
+                }
+                HRow::Book(i) => {
+                    let (b, why) = &list.items[i];
+                    // Where a filtered file is, so the user can tell one README from another.
+                    let sub = if *why == HiddenWhy::Filtered { last_parts(&b.path, 3) } else { byline(b) };
+                    let r = list_row(&b.title)
+                        .title_style(BOOK_TITLE)
+                        .subtitle(sub)
+                        .leading(thumb(cx, &covs, b, 64, 96))
+                        .trailing(Trailing::El(icon_el(Icon::Eye)))
+                        .on_tap(Msg::Shelf(crate::shelf::Msg::Menu(b.id)))
+                        .on_long(Msg::Shelf(crate::shelf::Msg::Menu(b.id)));
+                    sized(None, Some(BOOK_ROW), r.el()).el()
+                }
+            })
+            .el()
+    };
+    let body = column(vec![header("Hidden books").back(Msg::Back).el(), gap(S as u32)]).flex(1, content).push(gap(S as u32));
+    frame(app, body.el(), None, false)
+}
+
+/// The last `n` components of `p` joined with '/' ("Software/Tool/README.txt").
+fn last_parts(p: &std::path::Path, n: usize) -> String {
+    let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    parts[parts.len().saturating_sub(n)..].join("/")
+}

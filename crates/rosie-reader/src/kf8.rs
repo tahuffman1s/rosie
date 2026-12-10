@@ -1,8 +1,18 @@
-//! KF8 (AZW3, and the KF8 half of combined MOBI files) to an in-memory EPUB, following
-//! what KindleUnpack does: PalmDOC text with trailing entries stripped, FDST flows,
-//! SKEL/FRAG indexes (INDX/TAGX/CNCX) to rebuild the XHTML parts, `kindle:` links
-//! rewritten, OPF from EXTH, navigation from the NCX index. HUFF/CDIC and DRM are
-//! refused with a clear error.
+//! KF8 (AZW3, and the KF8 half of combined MOBI files) to an in-memory EPUB. PalmDOC
+//! text with trailing entries stripped, FDST flows, SKEL/FRAG indexes (INDX/TAGX/CNCX)
+//! to rebuild the XHTML parts, `kindle:` links rewritten, OPF from EXTH, navigation from
+//! the NCX index. HUFF/CDIC and DRM are refused with a clear error.
+//!
+//! Derived from KindleUnpack (https://github.com/kevinhendricks/KindleUnpack): the
+//! PalmDOC decompressor, the INDX/TAGX tag-map reader (`read_index`, after
+//! `mobi_index.py`) and the skeleton/fragment reassembly with its insert-position
+//! repair (after `K8Processor.buildParts` in `mobi_k8proc.py`) are translations of
+//! that code into Rust, not independent re-implementations.
+//! KindleUnpack: Based on initial mobipocket version Copyright (C) 2009 Charles M.
+//! Hannum; extensive extensions and improvements Copyright (C) 2009-2014 P. Durrant,
+//! K. Hendricks, S. Siebert, fandrieu, DiapDealer, nickredding, tkeo.
+//! Licensed GPL-3.0 (version 3, as its README states); incorporated into this
+//! AGPL-3.0-or-later work under GPL-3.0 section 13.
 
 use crate::zipw::ZipWriter;
 use crate::{Error, Meta, Result};

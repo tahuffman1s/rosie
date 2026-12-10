@@ -65,6 +65,26 @@ the **refresh planner** merges them and picks a waveform per rectangle:
 | Page turn in a book | GL16; GC16 (flashing) every N pages or on request, to clear ghosting |
 | Leaving a book, opening a full-screen view | GC16 full |
 
+The planner is one policy (`rosie_ui::refresh`, decision table at the top of that file):
+screens only say what kind of change they made (`Change`: Screen, Content, Pressed, Book,
+LeaveBook, and the hints Typing, Menu, Scroll, Drag, Image, Status; `app/src/eink.rs` maps
+messages to hints), and it picks the mode from that, the changed area (a 1/16 sample of the
+changed rectangles), how often an area changed lately (bursts) and the ghosting each 32-px
+tile has accumulated since its last flash:
+
+- key feedback, typing, menus, sliders, bursts of small changes: **Fast** (the eros driver's
+  two-level mode, `EROS_WF_FAST`; A2/DU/GL16 where the kernel has none), and a quality
+  update (GL16) over every fast area 400-900 ms after its activity stops (`Planner::tick`;
+  the app's event loop wakes for it). Hysteresis: an area stays Fast until that clean-up.
+- page turns: GL16; GC16 full when the mean accumulated ghosting passes a budget, or when
+  the user's "Full refresh every N pages" is reached (always an upper bound).
+- images: GC16 partial; clock and status ticks: the smallest quiet update.
+- Settings > Display: Screen speed (Speed / Balanced / Quality biases all thresholds), and
+  switches for Fast mode, Black/white mode and Auto clear ghosting.
+- `ROSIE_REFRESH_LOG=1`: one stderr line per refresh with mode, area and reason.
+- The simulator shows Fast areas thresholded (`SimState::fast_pixels`), so tests check that
+  the clean-up always follows (`app/src/eink.rs` tests, `refresh` tests).
+
 Text is shaped and rasterised by `cosmic-text` (HarfBuzz-compatible shaping, any
 script); shapes by `tiny-skia`. Both work on RGBA, which Rosie reduces to grey and
 dithers to the panel's 16 levels.
@@ -79,8 +99,33 @@ dithers to the panel's 16 levels.
   `metadata.calibre`, parsed once per change, else file names), then a low-priority
   background thread reads metadata and makes covers,
   newest requests first (`want_cover`) and paused while the user touches the device
-  (`hold_background`). The Library shows "Indexing SD card: N of M" meanwhile; finished
-  books are redrawn at most every 5 seconds, never while reading, never as a full refresh.
+  (`hold_background`). The Library shows "Finding books… N found", then "Reading covers
+  N of M"; changes are redrawn at most every 5 seconds, never while reading, never as a
+  full refresh.
+- **Listing never blocks the screen.** The library is drawn from the saved index at once;
+  the walk of the storage runs on a background thread and commits new books in batches
+  (about every 200 files or 500 ms), so a fresh card fills progressively. Vanished books
+  are removed only after a complete walk; a walk is cancelled by an eject, a new scan or
+  closing the library. Folders that cannot hold books (`Android/data`, `Android/obb`,
+  `LOST.DIR`, recycle bins, eros's `eros-log/` crash logs, `node_modules`, ...) are not entered; only files with a book
+  extension are stat'ed, and none is opened. The screen builds widgets and decodes
+  covers for the page shown only.
+- **Not-a-book filter** (`imp/filter.rs`): a score over path, name, extension and size,
+  with no extra I/O. EPUB, MOBI/AZW, FB2, CBZ/CBR and DjVu are kept unless empty; TXT,
+  HTML, RTF, DOCX, ODT and PDF are dropped when the name is boilerplate (README, LICENSE,
+  CHANGELOG, ...), a log or an Office lock file, when tiny, inside media/app folders, or
+  one page of an HTML dump. Filtered files stay in the database (`books.junk`) and are
+  listed under Library > options > Hidden books, where a tap shows them again.
+- **Hide and delete** (long-press a book). Hiding (`books.hidden`: 0 follow the filter,
+  1 hidden by the user, 2 shown by the user) leaves the file alone and survives rescans.
+  Delete asks first, then removes the file, its KOReader `.sdr` folder, a same-named
+  Calibre cover/OPF, its folder's `metadata.opf`/`cover.jpg` if it was the only book
+  there, folders left empty, and the entry; if removing the file fails (read-only or
+  failing card) nothing changes and the error is shown. A `metadata.calibre` written by
+  Calibre's USB driver is not rewritten: Calibre drops books missing from the device when
+  it next connects, and the scan lists files, not Calibre entries, so a stale entry cannot
+  bring a book back (it can still describe a later file of the same name, as for a moved
+  book). Rosie's own wireless-Calibre store (`.rosie-calibre.json`) is updated on delete.
 - **Layouts:** a home screen with the book being read (large cover, progress, one tap
   to continue) and recently added; the library as a cover grid, a list, or grouped by
   author, series (in series order) or Calibre collection/tag; search; sort by recent,

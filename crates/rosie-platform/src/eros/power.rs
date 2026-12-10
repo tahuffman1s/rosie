@@ -30,6 +30,14 @@ pub struct ErosPower {
     state: PathBuf,
     mem_sleep: PathBuf,
     backlight: PathBuf,
+    /// The RTC's `wakealarm` and `since_epoch` files (`EROS_RTC_DIR`, default `/sys/class/rtc/rtc0`).
+    wakealarm: PathBuf,
+    since_epoch: PathBuf,
+    /// The alarm armed for the coming sleep (Unix time).
+    armed: Option<i64>,
+    woke: crate::WakeReason,
+    /// Light values taken off for a sleep that an alarm ended: still off until `restore_lights`.
+    saved_lights: Vec<(PathBuf, String)>,
 }
 
 /// The kernel's frontlight driver (lm3630a) has no suspend hook: its strings stay lit while
@@ -71,7 +79,39 @@ impl ErosPower {
             state: crate::eros::env_path("EROS_POWER_STATE", "/sys/power/state"),
             mem_sleep: crate::eros::env_path("EROS_MEM_SLEEP", "/sys/power/mem_sleep"),
             backlight: crate::eros::env_path("EROS_BACKLIGHT_DIR", "/sys/class/backlight"),
+            wakealarm: crate::eros::env_path("EROS_RTC_WAKEALARM", "/sys/class/rtc/rtc0/wakealarm"),
+            since_epoch: crate::eros::env_path("EROS_RTC_SINCE_EPOCH", "/sys/class/rtc/rtc0/since_epoch"),
+            armed: None,
+            woke: crate::WakeReason::Other,
+            saved_lights: Vec::new(),
         }
+    }
+
+    /// Point the RTC's `wakealarm` and `since_epoch` files elsewhere.
+    pub fn with_rtc(mut self, wakealarm: PathBuf, since_epoch: PathBuf) -> Self {
+        self.wakealarm = wakealarm;
+        self.since_epoch = since_epoch;
+        self
+    }
+
+    /// The RTC's time, else the system clock.
+    fn rtc_now(&self) -> i64 {
+        std::fs::read_to_string(&self.since_epoch)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64)
+            })
+    }
+
+    /// Did the alarm armed for this sleep go off? It was armed, the file reads empty now (a
+    /// fired alarm clears it) and the time has come (2 s of slack for the RTC's rounding).
+    fn alarm_fired(&self) -> bool {
+        let Some(at) = self.armed else { return false };
+        let pending = std::fs::read_to_string(&self.wakealarm).map_or(false, |s| !s.trim().is_empty());
+        !pending && self.rtc_now() >= at - 2
     }
 
     /// Where the frontlight's backlight devices are (switched off while asleep).
@@ -178,7 +218,9 @@ impl crate::Power for ErosPower {
         };
         // The light goes off before the sleep and comes back after the wake, also when
         // the sleep is refused.
-        let saved = lights_off(&self.backlight);
+        self.woke = crate::WakeReason::Other;
+        let off = lights_off(&self.backlight);
+        self.saved_lights.extend(off);
         // The Wi-Fi card's driver hangs the resume: the hook unbinds it first.
         let hook = std::path::Path::new(SLEEP_HOOK).exists();
         if hook {
@@ -194,8 +236,34 @@ impl crate::Power for ErosPower {
         if hook {
             let _ = Command::new(SLEEP_HOOK).arg("post").status();
         }
-        lights_restore(saved);
+        // An alarm wake (overnight task) keeps the light off; anything else, and a refused
+        // sleep, brings it back.
+        if r.is_ok() && self.alarm_fired() {
+            self.woke = crate::WakeReason::Alarm;
+        } else {
+            lights_restore(std::mem::take(&mut self.saved_lights));
+        }
+        self.armed = None;
         r
+    }
+
+    fn set_wake_alarm(&mut self, at_unix: Option<i64>) -> io::Result<()> {
+        // The kernel refuses a new time while one is armed: clear first.
+        self.armed = None;
+        std::fs::write(&self.wakealarm, "0")?;
+        if let Some(t) = at_unix {
+            std::fs::write(&self.wakealarm, t.to_string())?;
+            self.armed = Some(t);
+        }
+        Ok(())
+    }
+
+    fn last_wake(&self) -> crate::WakeReason {
+        self.woke
+    }
+
+    fn restore_lights(&mut self) {
+        lights_restore(std::mem::take(&mut self.saved_lights));
     }
 }
 
@@ -312,6 +380,62 @@ mod tests {
         assert_eq!(rd("frontlight-a").trim(), "0");
         lights_restore(saved);
         assert_eq!(rd("frontlight-a").trim(), "120");
+    }
+
+    #[test]
+    fn alarm_wake_keeps_the_light_off_until_restored() {
+        let d = tmpdir("alarm");
+        let state = d.join("state");
+        std::fs::write(&state, "freeze").unwrap();
+        let bl = d.join("bl");
+        std::fs::create_dir_all(bl.join("fl")).unwrap();
+        std::fs::write(bl.join("fl").join("brightness"), "80\n").unwrap();
+        let (wa, se) = (d.join("wakealarm"), d.join("since_epoch"));
+        let mut p = ErosPower::with_commands(None, None)
+            .with_files(d.join("m"), state, d.join("ms"))
+            .with_backlight(bl.clone())
+            .with_rtc(wa.clone(), se.clone());
+        let rd = || std::fs::read_to_string(bl.join("fl").join("brightness")).unwrap();
+        // Armed, fired (file empty, time reached): Alarm, light stays off.
+        p.set_wake_alarm(Some(1000)).unwrap();
+        assert_eq!(std::fs::read_to_string(&wa).unwrap(), "1000");
+        std::fs::write(&wa, "").unwrap();
+        std::fs::write(&se, "999\n").unwrap();
+        p.suspend().unwrap();
+        assert_eq!(p.last_wake(), crate::WakeReason::Alarm);
+        assert_eq!(rd().trim(), "0");
+        // A second sleep keeps the saved value; a key wake then brings it back.
+        p.set_wake_alarm(Some(5000)).unwrap();
+        std::fs::write(&se, "100\n").unwrap();
+        p.suspend().unwrap();
+        assert_eq!(p.last_wake(), crate::WakeReason::Other);
+        assert_eq!(rd().trim(), "80");
+        // Not armed: Other. Alarm still pending in the file: Other.
+        p.set_wake_alarm(None).unwrap();
+        assert_eq!(std::fs::read_to_string(&wa).unwrap(), "0");
+        p.suspend().unwrap();
+        assert_eq!(p.last_wake(), crate::WakeReason::Other);
+        p.set_wake_alarm(Some(1000)).unwrap();
+        std::fs::write(&se, "2000\n").unwrap();
+        p.suspend().unwrap();
+        assert_eq!(p.last_wake(), crate::WakeReason::Other);
+        // Alarm wake then restore_lights.
+        std::fs::write(&wa, "").unwrap();
+        p.set_wake_alarm(Some(2000)).unwrap();
+        std::fs::write(&wa, "").unwrap();
+        p.suspend().unwrap();
+        assert_eq!(p.last_wake(), crate::WakeReason::Alarm);
+        assert_eq!(rd().trim(), "0");
+        p.restore_lights();
+        assert_eq!(rd().trim(), "80");
+        // A refused sleep after an alarm wake restores the light too.
+        std::fs::write(&wa, "").unwrap();
+        p.set_wake_alarm(Some(2000)).unwrap();
+        std::fs::write(&wa, "").unwrap();
+        p.suspend().unwrap();
+        assert_eq!(rd().trim(), "0");
+        std::fs::write(d.join("state"), "disk").unwrap();
+        assert!(p.suspend().is_err());
     }
 
     #[test]

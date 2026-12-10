@@ -12,6 +12,8 @@ pub const WF_GC16: u32 = 2;
 pub const WF_GL16: u32 = 3;
 pub const WF_A2: u32 = 6;
 pub const WF_DU4: u32 = 7;
+/// Fast two-level mode (threshold at 128); `Info::frames[8] > 0` when available.
+pub const WF_FAST: u32 = 8;
 pub const WF_AUTO: u32 = 0xff;
 
 pub const UPD_FULL: u32 = 0x01;
@@ -166,11 +168,23 @@ pub enum Call {
 pub struct RecordingIoctl {
     pub calls: Rc<RefCell<Vec<Call>>>,
     pub busy: Rc<Cell<u32>>,
+    /// Updates with waveform 8 fail with EINVAL while set (an old kernel).
+    pub reject_fast: Rc<Cell<bool>>,
+    /// What `info` reports as `frames[8]`.
+    pub fast_frames: Rc<Cell<u32>>,
+    /// What `info` reports as `temperature`.
+    pub temperature: Rc<Cell<i32>>,
 }
 
 impl RecordingIoctl {
     pub fn new() -> Self {
-        RecordingIoctl { calls: Rc::new(RefCell::new(Vec::new())), busy: Rc::new(Cell::new(0)) }
+        RecordingIoctl {
+            calls: Rc::new(RefCell::new(Vec::new())),
+            busy: Rc::new(Cell::new(0)),
+            reject_fast: Rc::new(Cell::new(false)),
+            fast_frames: Rc::new(Cell::new(0)),
+            temperature: Rc::new(Cell::new(22)),
+        }
     }
     /// The next `n` updates fail with EBUSY.
     pub fn busy_for(&mut self, n: u32) {
@@ -192,6 +206,9 @@ impl EinkIoctl for RecordingIoctl {
             self.busy.set(n - 1);
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
+        if req.waveform == WF_FAST && self.reject_fast.get() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         Ok(())
     }
     fn wait(&mut self, marker: u32, timeout_ms: u32) -> io::Result<()> {
@@ -200,7 +217,9 @@ impl EinkIoctl for RecordingIoctl {
     }
     fn info(&mut self) -> io::Result<Info> {
         self.calls.borrow_mut().push(Call::Info);
-        Ok(Info { width: 1200, height: 825, ..Info::default() })
+        let mut i = Info { width: 1200, height: 825, temperature: self.temperature.get(), ..Info::default() };
+        i.frames[8] = self.fast_frames.get();
+        Ok(i)
     }
     fn line_length(&mut self) -> io::Result<u32> {
         self.calls.borrow_mut().push(Call::LineLength);

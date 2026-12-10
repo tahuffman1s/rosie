@@ -45,6 +45,8 @@ pub enum SystemError {
     HashMismatch(String),
     Cancelled,
     Install(String),
+    /// `eros-update boot-status` says this release cannot be installed on this device.
+    Unsupported(String),
     Boot(String),
     Io(std::io::Error),
 }
@@ -66,6 +68,7 @@ impl fmt::Display for SystemError {
             SystemError::HashMismatch(w) => write!(f, "checksum mismatch: {w}"),
             SystemError::Cancelled => write!(f, "cancelled"),
             SystemError::Install(e) => write!(f, "install: {e}"),
+            SystemError::Unsupported(e) => write!(f, "unsupported: {e}"),
             SystemError::Boot(e) => write!(f, "bootctl: {e}"),
             SystemError::Io(e) => write!(f, "io: {e}"),
         }
@@ -235,6 +238,12 @@ pub struct BootPackage {
     pub sha256: String,
     #[serde(default)]
     pub changed: bool,
+    /// Hash of what is written to a boot slot (new manifests; Rosie does not use it).
+    #[serde(default)]
+    pub sha256_slot: String,
+    /// Boot layout the package needs (new manifests; Rosie does not use it).
+    #[serde(default)]
+    pub layout: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -441,27 +450,35 @@ pub struct Downloaded {
     pub boot: Option<PathBuf>,
 }
 
-/// Download the system image (and the boot package if `boot.changed`), resuming `.part`
-/// files. Progress is `(done, total)` bytes over the image, then the boot package.
+/// Download the system image (and the boot package if `want_boot`, which the device
+/// decides: see [`boot_status`]), resuming `.part` files. Progress is `(done, total)`
+/// bytes over the image, then the boot package. `want_boot` with a manifest that has no
+/// boot package is an error.
 pub fn download_image(
     manifest: &UpdateManifest,
+    want_boot: bool,
     staging: &Path,
     progress: &mut dyn FnMut(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<Downloaded> {
-    download_image_with(manifest, staging, progress, cancel, &free_space)
+    download_image_with(manifest, want_boot, staging, progress, cancel, &free_space)
 }
 
 /// As [`download_image`] with an injectable free-space function.
 pub fn download_image_with(
     manifest: &UpdateManifest,
+    want_boot: bool,
     staging: &Path,
     progress: &mut dyn FnMut(u64, u64),
     cancel: &AtomicBool,
     free: &dyn Fn(&Path) -> std::io::Result<u64>,
 ) -> Result<Downloaded> {
     let v = manifest.version.trim_start_matches('v');
-    let boot = manifest.boot.as_ref().filter(|b| b.changed);
+    let boot = if want_boot {
+        Some(manifest.boot.as_ref().ok_or_else(|| SystemError::Manifest("the device needs the boot package but the release has none".into()))?)
+    } else {
+        None
+    };
     let total = manifest.system.size + boot.map(|b| b.size).unwrap_or(0);
     let s = &manifest.system;
     let image = download_verified(
@@ -500,17 +517,26 @@ fn tail(lines: &[String]) -> String {
     lines[start..].join("; ")
 }
 
+/// What `eros-update install` reports while it works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallEvent {
+    /// Overall progress, 0-100; never goes down.
+    Progress(u8),
+    /// A step began (`stage <name>`, e.g. `write`, `boot-write`).
+    Stage(String),
+}
+
 /// Run `eros_update_bin install <manifest> <sig> <img.gz>`. Stdout lines `progress N`
-/// (0-100) go to `progress`. With `boot` (the downloaded boot package, when the manifest's
-/// `boot.changed` is true) it adds `--boot <pkg>`: system and boot package install together.
-/// On success the inactive slot is in trial; offer a restart.
+/// (0-100, kept monotonic) and `stage NAME` go to `events`. With `boot` (the downloaded boot
+/// package, exactly when [`boot_status`] said it is needed) it adds `--boot <pkg>`: system and
+/// boot package install together. On success the inactive slot is in trial; offer a restart.
 pub fn install(
     eros_update_bin: &Path,
     manifest_path: &Path,
     sig_path: &Path,
     img_path: &Path,
     boot: Option<&Path>,
-    progress: &mut dyn FnMut(u8),
+    events: &mut dyn FnMut(InstallEvent),
 ) -> Result<()> {
     let mut cmd = Command::new(eros_update_bin);
     cmd.arg("install").arg(manifest_path).arg(sig_path).arg(img_path);
@@ -529,12 +555,17 @@ pub fn install(
         s
     });
     let mut other = Vec::new();
+    let mut top = 0u8;
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let Ok(line) = line else { break };
-        match line.trim().strip_prefix("progress ").and_then(|n| n.trim().parse::<u32>().ok()) {
-            Some(n) => progress(n.min(100) as u8),
-            None if !line.trim().is_empty() => other.push(line.trim().to_string()),
-            None => {}
+        let line = line.trim();
+        if let Some(n) = line.strip_prefix("progress ").and_then(|n| n.trim().parse::<u32>().ok()) {
+            top = top.max(n.min(100) as u8);
+            events(InstallEvent::Progress(top));
+        } else if let Some(name) = line.strip_prefix("stage ").map(str::trim).filter(|n| !n.is_empty()) {
+            events(InstallEvent::Stage(name.to_string()));
+        } else if !line.is_empty() {
+            other.push(line.to_string());
         }
     }
     let status = child.wait()?;
@@ -544,6 +575,62 @@ pub fn install(
         Ok(())
     } else {
         Err(SystemError::Install(format!("exit {}: {}", status.code().unwrap_or(-1), tail(&other))))
+    }
+}
+
+/// What the device says about the boot package of a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootPlan {
+    /// Install the boot package with the system image (pass `--boot`).
+    pub needed: bool,
+    /// This install is the one-time switch to the A/B boot layout.
+    pub migration: bool,
+    pub reason: String,
+}
+
+fn yes(v: &str) -> bool {
+    v.trim() == "yes"
+}
+
+/// Ask the device (`eros-update boot-status <manifest> <sig>`, which verifies the signature
+/// first) whether this release needs its boot package. `Ok(None)`: an older `eros-update`
+/// without the command (exit 2); the caller falls back to the manifest's `boot.changed`.
+/// Exit 1 with an `error` line (the release cannot be installed on this device) is
+/// [`SystemError::Unsupported`] carrying that message.
+pub fn boot_status(eros_update_bin: &Path, manifest_path: &Path, sig_path: &Path) -> Result<Option<BootPlan>> {
+    let out = Command::new(eros_update_bin)
+        .arg("boot-status")
+        .arg(manifest_path)
+        .arg(sig_path)
+        .stdin(Stdio::null())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let code = out.status.code().unwrap_or(-1);
+    let lines: Vec<String> = stdout.lines().chain(stderr.lines()).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    match code {
+        0 => {
+            let (mut needed, mut migration, mut reason) = (None, false, String::new());
+            for l in &lines {
+                if let Some(v) = l.strip_prefix("boot_needed ") {
+                    needed = Some(yes(v));
+                } else if let Some(v) = l.strip_prefix("boot_migration ") {
+                    migration = yes(v);
+                } else if let Some(v) = l.strip_prefix("boot_reason ") {
+                    reason = v.trim().to_string();
+                }
+            }
+            match needed {
+                Some(needed) => Ok(Some(BootPlan { needed, migration: migration && needed, reason })),
+                None => Err(SystemError::Install(format!("boot-status gave no answer: {}", tail(&lines)))),
+            }
+        }
+        2 => Ok(None),
+        1 => match lines.iter().find_map(|l| l.strip_prefix("error ")) {
+            Some(msg) => Err(SystemError::Unsupported(msg.trim().to_string())),
+            None => Err(SystemError::Install(format!("exit 1: {}", tail(&lines)))),
+        },
+        c => Err(SystemError::Install(format!("exit {c}: {}", tail(&lines)))),
     }
 }
 
@@ -866,19 +953,56 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let plenty = |_: &Path| Ok(u64::MAX / 2);
         // Cancel after the first chunk.
-        let r = download_image_with(&m, &d, &mut |done, _| { if done > 0 { cancel.store(true, Ordering::Relaxed) } }, &cancel, &plenty);
+        let r = download_image_with(&m, true, &d, &mut |done, _| { if done > 0 { cancel.store(true, Ordering::Relaxed) } }, &cancel, &plenty);
         assert!(matches!(r, Err(SystemError::Cancelled)));
         let part = d.join("eros-system-v1.2.0.img.gz.part");
         let n = fs::metadata(&part).unwrap().len();
         assert!(n > 0 && n < img.len() as u64);
         cancel.store(false, Ordering::Relaxed);
         let mut last = (0, 0);
-        let out = download_image_with(&m, &d, &mut |a, b| last = (a, b), &cancel, &plenty).unwrap();
+        let out = download_image_with(&m, true, &d, &mut |a, b| last = (a, b), &cancel, &plenty).unwrap();
         assert_eq!(fs::read(&out.image).unwrap(), img);
         assert_eq!(fs::read(out.boot.unwrap()).unwrap(), b"boot");
         assert_eq!(last, (img.len() as u64 + 4, img.len() as u64 + 4));
         assert!(!part.exists());
         assert!(s.log.lock().unwrap().iter().any(|l| l == &format!("/a/img.gz|bytes={n}-")));
+    }
+
+    #[test]
+    fn download_follows_want_boot_not_changed() {
+        let s = Server::new();
+        let img = vec![5u8; 3000];
+        s.put("/a/img.gz", &img);
+        s.put("/a/boot.pkg", b"boot");
+        let c = AtomicBool::new(false);
+        let plenty = |_: &Path| Ok(u64::MAX / 2);
+        // changed=true but the device does not want it: not even requested.
+        let m = manifest_for(&s.base, &img);
+        assert!(m.boot.as_ref().unwrap().changed);
+        let d = tmp("wb0");
+        let out = download_image_with(&m, false, &d, &mut |_, _| {}, &c, &plenty).unwrap();
+        assert!(out.boot.is_none());
+        assert!(!s.log.lock().unwrap().iter().any(|l| l.starts_with("/a/boot.pkg")));
+        // changed=false but the device wants it: downloaded, total includes it.
+        let mut m = manifest_for(&s.base, &img);
+        m.boot.as_mut().unwrap().changed = false;
+        let d = tmp("wb1");
+        let mut last = (0, 0);
+        let out = download_image_with(&m, true, &d, &mut |a, b| last = (a, b), &c, &plenty).unwrap();
+        assert_eq!(fs::read(out.boot.unwrap()).unwrap(), b"boot");
+        assert_eq!(last, (3004, 3004));
+        // wanted but absent from the manifest
+        m.boot = None;
+        assert!(matches!(download_image_with(&m, true, &tmp("wb2"), &mut |_, _| {}, &c, &plenty), Err(SystemError::Manifest(_))));
+    }
+
+    #[test]
+    fn manifest_boot_new_fields_are_optional() {
+        let m = parse_manifest(br#"{"format":1,"version":"1.0.0","system":{"url":"u","size":1,"sha256":"x"},"boot":{"url":"b","size":1,"sha256":"y","sha256_slot":"ab","layout":1}}"#).unwrap();
+        let b = m.boot.unwrap();
+        assert_eq!((b.sha256_slot.as_str(), b.layout, b.changed), ("ab", Some(1), false));
+        let m = parse_manifest(br#"{"format":1,"version":"1.0.0","system":{"url":"u","size":1,"sha256":"x"},"boot":{"url":"b","size":1,"sha256":"y"}}"#).unwrap();
+        assert_eq!(m.boot.unwrap().layout, None);
     }
 
     #[test]
@@ -892,7 +1016,7 @@ mod tests {
         m.boot = None;
         let c = AtomicBool::new(false);
         // Server replies 200 (full body) to the Range request: restart from zero.
-        let out = download_image_with(&m, &d, &mut |_, _| {}, &c, &|_| Ok(u64::MAX / 2)).unwrap();
+        let out = download_image_with(&m, false, &d, &mut |_, _| {}, &c, &|_| Ok(u64::MAX / 2)).unwrap();
         assert_eq!(fs::read(out.image).unwrap(), img);
         assert!(s.log.lock().unwrap().iter().any(|l| l == "/a/img.gz|bytes=100-"));
     }
@@ -906,15 +1030,22 @@ mod tests {
         m.boot = None;
         let c = AtomicBool::new(false);
         assert!(matches!(
-            download_image_with(&m, &d, &mut |_, _| {}, &c, &|_| Ok(u64::MAX / 2)),
+            download_image_with(&m, false, &d, &mut |_, _| {}, &c, &|_| Ok(u64::MAX / 2)),
             Err(SystemError::HashMismatch(_))
         ));
         assert!(!d.join("eros-system-v1.2.0.img.gz").exists());
-        match download_image_with(&m, &d, &mut |_, _| {}, &c, &|_| Ok(1000)) {
+        match download_image_with(&m, false, &d, &mut |_, _| {}, &c, &|_| Ok(1000)) {
             Err(SystemError::NoSpace { need, have }) => assert_eq!((need, have), (2000 + SPACE_MARGIN, 1000)),
             o => panic!("{o:?}"),
         }
         assert!(free_space(&d).unwrap() > 0);
+    }
+
+    /// Tests that write a fake binary and then run one hold this: a fork in another test thread while
+    /// a script's write fd is open makes its exec fail with ETXTBSY ("Text file busy").
+    static FORK_LOCK: Mutex<()> = Mutex::new(());
+    fn fork_lock() -> std::sync::MutexGuard<'static, ()> {
+        FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -925,26 +1056,104 @@ mod tests {
         p
     }
 
+    fn ev_install(bin: &Path, boot: Option<&Path>) -> (Result<()>, Vec<InstallEvent>) {
+        let mut ev = vec![];
+        let r = install(bin, Path::new("m"), Path::new("s"), Path::new("i"), boot, &mut |e| ev.push(e));
+        (r, ev)
+    }
+
+    fn progress_of(ev: &[InstallEvent]) -> Vec<u8> {
+        ev.iter().filter_map(|e| if let InstallEvent::Progress(n) = e { Some(*n) } else { None }).collect()
+    }
+
     #[test]
     fn install_progress_and_failure() {
+        let _serial = fork_lock();
         let d = tmp("inst");
         let ok = script(&d, "ok", "echo progress 0; echo hello; echo progress 50; echo progress 100; test \"$1\" = install");
-        let mut seen = vec![];
-        install(&ok, Path::new("m"), Path::new("s"), Path::new("i"), None, &mut |p| seen.push(p)).unwrap();
-        assert_eq!(seen, vec![0, 50, 100]);
-        // with a boot package the arguments end in `--boot PKG`
+        let (r, ev) = ev_install(&ok, None);
+        r.unwrap();
+        assert_eq!(progress_of(&ev), vec![0, 50, 100]);
+        // with a boot package the arguments end in `--boot PKG`; without, there is no --boot
         let argv = script(&d, "argv", "echo progress 1; test \"$5 $6\" = \"--boot b.pkg\"");
-        install(&argv, Path::new("m"), Path::new("s"), Path::new("i"), Some(Path::new("b.pkg")), &mut |_| {}).unwrap();
-        assert!(install(&argv, Path::new("m"), Path::new("s"), Path::new("i"), None, &mut |_| {}).is_err());
+        ev_install(&argv, Some(Path::new("b.pkg"))).0.unwrap();
+        assert!(ev_install(&argv, None).0.is_err());
+        let noboot = script(&d, "noboot", "test $# -eq 4");
+        ev_install(&noboot, None).0.unwrap();
+        assert!(ev_install(&noboot, Some(Path::new("b.pkg"))).0.is_err());
         let bad = script(&d, "bad", "echo progress 10; echo 'slot busy' >&2; exit 3");
-        match install(&bad, Path::new("m"), Path::new("s"), Path::new("i"), None, &mut |_| {}) {
+        match ev_install(&bad, None).0 {
             Err(SystemError::Install(m)) => assert!(m.contains("exit 3") && m.contains("slot busy"), "{m}"),
             o => panic!("{o:?}"),
         }
     }
 
     #[test]
+    fn install_reports_stages_and_keeps_progress_monotonic() {
+        let _serial = fork_lock();
+        let d = tmp("stg");
+        let s = script(
+            &d,
+            "stg",
+            "echo stage start; echo 'info slot B'; echo stage write; echo progress 30; echo progress 20; echo stage boot-write; echo progress 90; echo stage; echo done reboot-required",
+        );
+        let (r, ev) = ev_install(&s, None);
+        r.unwrap();
+        assert_eq!(
+            ev,
+            vec![
+                InstallEvent::Stage("start".into()),
+                InstallEvent::Stage("write".into()),
+                InstallEvent::Progress(30),
+                InstallEvent::Progress(30),
+                InstallEvent::Stage("boot-write".into()),
+                InstallEvent::Progress(90),
+            ]
+        );
+        // other lines are kept for the error text
+        let bad = script(&d, "bad2", "echo stage write; echo 'error no room'; exit 1");
+        match ev_install(&bad, None).0 {
+            Err(SystemError::Install(m)) => assert!(m.contains("error no room"), "{m}"),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    fn status(d: &Path, name: &str, body: &str) -> Result<Option<BootPlan>> {
+        let bin = script(d, name, body);
+        boot_status(&bin, Path::new("m"), Path::new("s"))
+    }
+
+    #[test]
+    fn boot_status_parsing() {
+        let _serial = fork_lock();
+        let d = tmp("bs");
+        // arguments are `boot-status MANIFEST SIG`
+        let p = status(&d, "a", "test \"$1 $2 $3\" = \"boot-status m s\" || exit 9; echo stage verify-signature; echo boot_needed yes; echo info x; echo boot_migration no; echo boot_reason kernel 6.1 to 6.2").unwrap();
+        assert_eq!(p, Some(BootPlan { needed: true, migration: false, reason: "kernel 6.1 to 6.2".into() }));
+        let p = status(&d, "b", "echo boot_reason first A/B; echo boot_migration yes; echo boot_needed yes").unwrap().unwrap();
+        assert!(p.needed && p.migration && p.reason == "first A/B");
+        let p = status(&d, "c", "echo boot_needed no; echo boot_migration no; echo boot_reason up to date").unwrap().unwrap();
+        assert!(!p.needed && !p.migration);
+        // a migration that is not needed is not a migration
+        assert!(!status(&d, "c2", "echo boot_needed no; echo boot_migration yes").unwrap().unwrap().migration);
+        // older eros-update: usage error
+        assert_eq!(status(&d, "old", "echo 'usage: eros-update ...' >&2; exit 2").unwrap(), None);
+        // cannot be installed here
+        match status(&d, "err", "echo stage verify-signature; echo 'error needs boot layout 2'; exit 1") {
+            Err(SystemError::Unsupported(m)) => assert_eq!(m, "needs boot layout 2"),
+            o => panic!("{o:?}"),
+        }
+        // exit 1 without an error line, other failures, success without an answer
+        assert!(matches!(status(&d, "e1", "echo oops >&2; exit 1"), Err(SystemError::Install(m)) if m.contains("oops")));
+        assert!(matches!(status(&d, "e3", "exit 3"), Err(SystemError::Install(m)) if m.contains("exit 3")));
+        assert!(matches!(status(&d, "e0", "echo info hi"), Err(SystemError::Install(_))));
+        // missing binary
+        assert!(matches!(boot_status(&d.join("nope"), Path::new("m"), Path::new("s")), Err(SystemError::Io(_))));
+    }
+
+    #[test]
     fn bootctl() {
+        let _serial = fork_lock();
         let show = "valid=1\ncopy=0\nseq=4\nactive=B\nstate=trial\ntries=1\nmax_tries=3\nflags=0\nrecovery_pending=0\nrollback=0\n";
         let b = parse_boot_state(show);
         assert!(b.in_trial());

@@ -435,11 +435,13 @@ pub struct StatusBar {
     time: String,
     wifi: Option<bool>,
     airplane: bool,
+    /// A USB accessory is powered: "USB" next to the Wi-Fi icon.
+    usb: bool,
     battery: Option<(u8, bool)>,
     r: Rect,
 }
 pub fn status_bar(time: impl Into<String>) -> StatusBar {
-    StatusBar { time: time.into(), wifi: None, airplane: false, battery: None, r: ZERO }
+    StatusBar { time: time.into(), wifi: None, airplane: false, usb: false, battery: None, r: ZERO }
 }
 impl StatusBar {
     pub fn wifi(mut self, connected: bool) -> Self {
@@ -449,6 +451,11 @@ impl StatusBar {
     /// Airplane mode: an airplane instead of the Wi-Fi icon.
     pub fn airplane(mut self, on: bool) -> Self {
         self.airplane = on;
+        self
+    }
+    /// A USB accessory is powered (host mode): shows "USB".
+    pub fn usb(mut self, on: bool) -> Self {
+        self.usb = on;
         self
     }
     pub fn battery(mut self, percent: u8, charging: bool) -> Self {
@@ -489,6 +496,11 @@ impl<M> Widget<M> for StatusBar {
         } else if let Some(on) = self.wifi {
             x -= 24 + if self.battery.is_some() { M } else { 0 };
             ic(c, if on { Icon::Wifi } else { Icon::WifiOff }, x);
+        }
+        if self.usb {
+            let w = cx.text.width("USB", &st) as i32 + 2;
+            x -= w + M;
+            draw_centered(cx, c, "USB", &st, Rect::new(x, r.y, w as u32, r.h), TextAlign::Right);
         }
     }
     rect_fn!();
@@ -618,6 +630,7 @@ pub struct ListRow<M> {
     leading: Option<El<M>>,
     trailing: Trailing<M>,
     on_tap: Option<M>,
+    on_long: Option<M>,
     divider: bool,
     r: Rect,
     // layout
@@ -633,6 +646,7 @@ pub fn list_row<M>(title: impl Into<String>) -> ListRow<M> {
         leading: None,
         trailing: Trailing::None,
         on_tap: None,
+        on_long: None,
         divider: true,
         r: ZERO,
         title_r: ZERO,
@@ -667,6 +681,11 @@ impl<M> ListRow<M> {
     }
     pub fn on_tap(mut self, m: M) -> Self {
         self.on_tap = Some(m);
+        self
+    }
+    /// Message for a long press on the row.
+    pub fn on_long(mut self, m: M) -> Self {
+        self.on_long = Some(m);
         self
     }
     pub fn no_divider(mut self) -> Self {
@@ -748,6 +767,9 @@ impl<M: Clone> Widget<M> for ListRow<M> {
             }
         }
         if self.r.contains(x, y) { self.on_tap.clone().map(|m| (m, self.r)) } else { None }
+    }
+    fn long_press(&self, x: i32, y: i32) -> Option<M> {
+        if self.r.contains(x, y) { self.on_long.clone() } else { None }
     }
 }
 

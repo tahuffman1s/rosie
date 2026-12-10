@@ -203,6 +203,7 @@ fn prepare(app: &mut App) {
     }
     app.quick.open = false;
     app.sort_open = false;
+    app.shelf.close();
     crate::cal::usb_quiesce(app);
     if !app.usb.released {
         if let Some(empty) = empty_library() {

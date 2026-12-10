@@ -155,6 +155,18 @@ pub struct ScanReport {
 pub struct Indexing {
     pub done: usize,
     pub total: usize,
+    /// `Some(n)` while the storage is still being listed (phase 1 in the background):
+    /// `n` book files found so far. `done`/`total` then count only work queued so far.
+    pub listing: Option<usize>,
+}
+
+/// Why a book is in `Library::hidden` rather than the library views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HiddenWhy {
+    /// The user hid it (`Library::set_hidden`).
+    User,
+    /// The automatic filter judged it not a book (README, log, app data, ...).
+    Filtered,
 }
 
 /// A group in the by-author, by-series and by-tag views.
@@ -230,8 +242,11 @@ impl Library {
         self.inner.scan()
     }
 
-    /// Fast incremental scan (phase 1): lists new, changed and removed files and creates
-    /// their entries at once (title, authors, ... from `metadata.calibre` when it lists the
+    /// Starts a fast incremental scan and returns at once (the report is all zeros; see
+    /// `take_report`). Phase 1 runs on a background thread: lists new, changed and
+    /// removed files and creates their entries in batches as it goes, so a fresh card
+    /// fills the library progressively (`indexing().listing`, `take_changed`). Formerly
+    /// it listed the files and created their entries before returning (title, authors, ... from `metadata.calibre` when it lists the
     /// file, else from the file name), then leaves the rest (metadata read from the book
     /// files, cover thumbnails) to a low-priority background thread. Books keep their
     /// entries keyed by (path, size, mtime): files seen before are not read again, and
@@ -346,6 +361,63 @@ impl Library {
     pub fn set_status(&mut self, id: BookId, status: Status) -> Result<()> {
         self.inner.set_status(id, status)
     }
+
+    // ------------------------------------------------------------ hide, filter, delete
+
+    /// Hides a book from every view (`all`, `search`, groups, folders, continue reading,
+    /// recently added; `book(id)` still answers) or shows it again. The file is not
+    /// touched. Kept across restarts and rescans while the file stays at its path.
+    /// Showing a book the filter judged not a book keeps it shown from then on.
+    pub fn set_hidden(&mut self, id: BookId, hidden: bool) -> Result<()> {
+        self.inner.set_hidden(id, hidden)
+    }
+
+    /// Books not in the views: hidden by the user first (most recently hidden first), then
+    /// those the filter dropped (by path). Books on unavailable storage are left out.
+    pub fn hidden(&self) -> Result<Vec<(Book, HiddenWhy)>> {
+        self.inner.hidden()
+    }
+
+    /// Deletes the book's file from storage, with what belongs only to it: its KOReader
+    /// `.sdr` folder, a Calibre cover sidecar of the same name, its thumbnails, its
+    /// database entry, and folders left empty (never a library root). On an error
+    /// removing the book file itself (read-only or failing storage) nothing is changed
+    /// and the error is returned. A file already gone is not an error. Calibre's
+    /// `metadata.calibre` is not rewritten (see docs/DESIGN.md).
+    pub fn delete(&mut self, id: BookId) -> Result<()> {
+        self.inner.delete(id)
+    }
+
+    /// True once after books were added, removed, hidden or shown (by a background
+    /// listing, `set_hidden` or `delete`): lists the UI cached are stale.
+    pub fn take_changed(&mut self) -> bool {
+        self.inner.take_changed()
+    }
+
+    /// The counts of the last background listing, once, after it finished.
+    pub fn take_report(&mut self) -> Option<ScanReport> {
+        self.inner.take_report()
+    }
+}
+
+/// Directories read and book files stat'ed by listings in this process so far (for
+/// benchmarks).
+#[doc(hidden)]
+pub fn walk_counters() -> (u64, u64) {
+    imp::walk_counters()
+}
+
+/// Test hook: while closed, a background listing of the folder `root` pauses after each
+/// batch of books it hands over, so a test can look at the library mid-walk.
+#[doc(hidden)]
+pub fn test_gate(root: &Path, closed: bool) {
+    imp::test_gate(root, closed)
 }
 
 mod imp;
+
+/// Counters of the file reads phase 2 makes (tests and diagnostics).
+#[doc(hidden)]
+pub mod io_stats {
+    pub use crate::imp::cio::{reset, stats, IoStats};
+}

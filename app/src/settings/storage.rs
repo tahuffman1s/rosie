@@ -27,6 +27,7 @@ fn m(x: Msg) -> AppMsg {
 pub fn on_open(app: &mut App, p: &mut Platform) {
     app.sd.note = None;
     crate::sd::poll(app, p, true);
+    // Asked in the background; the rows say "Checking..." until the numbers arrive.
     crate::sd::load_space(app, p);
 }
 
@@ -49,9 +50,10 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
 }
 
 /// "4.2 GB free of 6.7 GB".
-fn space_text(s: Option<(u64, u64)>) -> String {
+fn space_text(s: Option<(u64, u64)>, checking: bool) -> String {
     match s {
         Some((total, free)) => format!("{} free of {}", size(free), size(total)),
+        None if checking => "Checking\u{2026}".to_string(),
         None => "Unknown".to_string(),
     }
 }
@@ -66,14 +68,14 @@ pub fn storage_view(app: &mut App) -> E {
     let mut col = column(vec![
         header("Storage").back(AppMsg::Back).el(),
         section("Internal storage"),
-        kv("Books and data", &space_text(sd.internal_space)),
+        kv("Books and data", &space_text(sd.internal_space, sd.internal_checking())),
     ]);
     if let Some(state) = &sd.state {
         col = col.push(section("SD card"));
         col = col.push(kv("Status", &state.label()));
         match state {
             SdState::Mounted { fstype, .. } => {
-                col = col.push(kv("Space", &space_text(sd.sd_space)));
+                col = col.push(kv("Space", &space_text(sd.sd_space, sd.sd_checking())));
                 if !fstype.is_empty() {
                     col = col.push(kv("Format", &fstype.to_uppercase()));
                 }

@@ -23,6 +23,11 @@ fn env() -> Env {
     Env { _tmp: tmp, books, cfg }
 }
 
+/// Text fixtures are padded: the not-a-book filter drops tiny text files.
+fn pad(s: &str) -> String {
+    format!("{s}\n{}", " ".repeat(2500))
+}
+
 fn png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
     let mut out = std::io::Cursor::new(Vec::new());
@@ -89,7 +94,10 @@ fn simple_epub(path: &Path, title: &str, authors: &[&str]) {
     epub(path, &EpubSpec { title, authors, tags: &[], series: None, title_sort: None, cover: None });
 }
 
-const PDF: &[u8] = b"%PDF-1.1\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n";
+/// A PDF over the filter's 1 KiB floor (a comment line after the header).
+fn pdf() -> Vec<u8> {
+    [&b"%PDF-1.1\n%"[..], &[b'x'; 1200][..], &b"\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n"[..]].concat()
+}
 
 fn open(e: &Env) -> Library {
     Library::open(e.cfg.clone()).unwrap()
@@ -184,7 +192,7 @@ fn cover_by_name_fallback() {
 #[test]
 fn other_formats() {
     let e = env();
-    std::fs::write(e.books.join("paper.pdf"), PDF).unwrap();
+    std::fs::write(e.books.join("paper.pdf"), pdf()).unwrap();
     let mut z = zip::ZipWriter::new(std::fs::File::create(e.books.join("comic.cbz")).unwrap());
     let o = SimpleFileOptions::default();
     z.start_file("002.png", o).unwrap();
@@ -466,7 +474,7 @@ fn calibre_metadata_changes_reach_unchanged_books() {
     let dir = tempfile::tempdir().unwrap();
     let books = dir.path().join("books");
     std::fs::create_dir_all(books.join("Calibre/Ann")).unwrap();
-    std::fs::write(books.join("Calibre/Ann/b.txt"), "hello").unwrap();
+    std::fs::write(books.join("Calibre/Ann/b.txt"), pad("hello")).unwrap();
     let side = |tags: &str, idx: f64| {
         std::fs::write(
             books.join("Calibre/metadata.calibre"),
@@ -544,11 +552,11 @@ fn calibre_usb_drive_metadata_collections_and_covers() {
     let sd = e._tmp.path().join("sd");
     // Internal drive: one book with a sidecar cover, one with only a metadata thumbnail,
     // one Calibre knows nothing about.
-    std::fs::write(e.books.join("one.txt"), "hello").unwrap();
+    std::fs::write(e.books.join("one.txt"), pad("hello")).unwrap();
     std::fs::write(e.books.join("one.jpg"), jpeg(40, 60)).unwrap();
     std::fs::create_dir_all(e.books.join("Shelf")).unwrap();
-    std::fs::write(e.books.join("Shelf/two.txt"), "hello").unwrap();
-    std::fs::write(e.books.join("plain.txt"), "hello").unwrap();
+    std::fs::write(e.books.join("Shelf/two.txt"), pad("hello")).unwrap();
+    std::fs::write(e.books.join("plain.txt"), pad("hello")).unwrap();
     let thumb = base64::engine::general_purpose::STANDARD.encode(png(20, 100, [0, 0, 0]));
     std::fs::write(
         e.books.join("metadata.calibre"),
@@ -564,7 +572,7 @@ fn calibre_usb_drive_metadata_collections_and_covers() {
     .unwrap();
     // The SD card has its own file, with lpaths relative to the card.
     std::fs::create_dir_all(sd.join("Cards")).unwrap();
-    std::fs::write(sd.join("Cards/three.txt"), "hello").unwrap();
+    std::fs::write(sd.join("Cards/three.txt"), pad("hello")).unwrap();
     std::fs::write(sd.join("metadata.calibre"), r#"[{"lpath":"Cards/three.txt","title":"Calibre Three","authors":["Di"],"tags":["card"]}]"#).unwrap();
     let mut lib = open(&e);
     lib.set_sources(vec![sd.clone()], vec![]);
@@ -606,7 +614,7 @@ fn wireless_cover_folder_is_used() {
     let e = env();
     std::fs::create_dir_all(e.books.join(".covers/Ann")).unwrap();
     std::fs::create_dir_all(e.books.join("Ann")).unwrap();
-    std::fs::write(e.books.join("Ann/b.txt"), "hello").unwrap();
+    std::fs::write(e.books.join("Ann/b.txt"), pad("hello")).unwrap();
     std::fs::write(e.books.join(".covers/Ann/b.txt.jpg"), jpeg(40, 60)).unwrap();
     let mut lib = open(&e);
     lib.scan().unwrap();

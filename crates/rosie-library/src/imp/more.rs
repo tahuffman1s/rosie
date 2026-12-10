@@ -1,6 +1,8 @@
 //! Readers for MOBI/AZW3, DOCX, ODT, HTML, RTF, and file-name derived metadata.
 
-use super::meta::{clean, name_is, parse_xml, read_entry, text, Extracted, Meta};
+use super::cio;
+use super::meta::{clean, name_is, parse_xml, text, CoverFn, Extracted, Meta, MAX_ENTRY};
+use super::zipdir::Zip;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -24,7 +26,7 @@ fn decode_text(b: &[u8], utf8: bool) -> Option<String> {
 }
 
 pub fn read_mobi(path: &Path) -> Option<Extracted> {
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = cio::open(path).ok()?;
     let mut head = vec![0u8; 78 + 8 * 4096];
     let n = f.read(&mut head).ok()?;
     head.truncate(n);
@@ -33,13 +35,20 @@ pub fn read_mobi(path: &Path) -> Option<Extracted> {
     }
     let nrec = u16at(&head, 76)?;
     let rec_off = |i: usize| -> Option<usize> { u32at(&head, 78 + 8 * i) };
-    let file_len = f.metadata().ok()?.len() as usize;
+    let file_len = f.len().ok()? as usize;
     let rec_end = |i: usize| rec_off(i + 1).filter(|_| i + 1 < nrec).unwrap_or(file_len);
     let r0 = rec_off(0)?;
     let r0_len = rec_end(0).checked_sub(r0)?.min(1 << 20);
-    let mut rec0 = vec![0u8; r0_len];
-    f.seek(SeekFrom::Start(r0 as u64)).ok()?;
-    f.read_exact(&mut rec0).ok()?;
+    // Record 0 usually lies inside what was read already.
+    let rec0 = match head.get(r0..r0 + r0_len) {
+        Some(b) if n == head.len() => b.to_vec(),
+        _ => {
+            let mut rec0 = vec![0u8; r0_len];
+            f.seek(SeekFrom::Start(r0 as u64)).ok()?;
+            f.read_exact(&mut rec0).ok()?;
+            rec0
+        }
+    };
     if rec0.get(16..20)? != b"MOBI" {
         return Some(Extracted {
             meta: Some(Meta::default()),
@@ -89,7 +98,8 @@ pub fn read_mobi(path: &Path) -> Option<Extracted> {
             }
         }
     }
-    let mut cover = None;
+    // The cover record (or the thumbnail's), read when asked for.
+    let mut spans = Vec::new();
     if let Some(fi) = first_image {
         for off in [cover_off, thumb_off].into_iter().flatten() {
             let i = fi + off;
@@ -102,13 +112,17 @@ pub fn read_mobi(path: &Path) -> Option<Extracted> {
             if e <= s || e - s > 32 << 20 {
                 continue;
             }
-            let mut buf = vec![0u8; e - s];
-            if f.seek(SeekFrom::Start(s as u64)).is_ok() && f.read_exact(&mut buf).is_ok() {
-                cover = Some(buf);
-                break;
-            }
+            spans.push((s, e));
         }
     }
+    let cover: Option<CoverFn> = (!spans.is_empty()).then(|| {
+        Box::new(move || {
+            spans.into_iter().find_map(|(s, e)| {
+                let mut buf = vec![0u8; e - s];
+                (f.seek(SeekFrom::Start(s as u64)).is_ok() && f.read_exact(&mut buf).is_ok()).then_some(buf)
+            })
+        }) as CoverFn
+    });
     Some(Extracted {
         meta: Some(m),
         cover,
@@ -117,23 +131,10 @@ pub fn read_mobi(path: &Path) -> Option<Extracted> {
 
 // ---- DOCX / ODT ----
 
-fn open_zip(path: &Path) -> Option<zip::ZipArchive<std::fs::File>> {
-    zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()
-}
-
-fn named_entry(z: &mut zip::ZipArchive<std::fs::File>, prefix: &str) -> Option<Vec<u8>> {
-    let name = z
-        .file_names()
-        .filter_map(|n| n.ok())
-        .find(|n| n.to_ascii_lowercase().starts_with(prefix))?
-        .to_string();
-    read_entry(z, &name)
-}
-
 pub fn read_docx(path: &Path) -> Option<Extracted> {
-    let mut z = open_zip(path)?;
+    let mut z = Zip::open(path)?;
     let mut m = Meta::default();
-    if let Some(xml) = read_entry(&mut z, "docProps/core.xml") {
+    if let Some(xml) = z.read("docProps/core.xml", MAX_ENTRY) {
         let xml = String::from_utf8_lossy(&xml).into_owned();
         if let Some(doc) = parse_xml(&xml) {
             for n in doc.root_element().children().filter(|n| n.is_element()) {
@@ -146,7 +147,8 @@ pub fn read_docx(path: &Path) -> Option<Extracted> {
             }
         }
     }
-    let cover = named_entry(&mut z, "docprops/thumbnail.");
+    let thumb = z.names().into_iter().map(|n| n.0).find(|n| n.to_ascii_lowercase().starts_with("docprops/thumbnail."));
+    let cover = thumb.map(|n| Box::new(move || z.read(&n, MAX_ENTRY)) as CoverFn);
     Some(Extracted {
         meta: Some(m),
         cover,
@@ -154,9 +156,9 @@ pub fn read_docx(path: &Path) -> Option<Extracted> {
 }
 
 pub fn read_odt(path: &Path) -> Option<Extracted> {
-    let mut z = open_zip(path)?;
+    let mut z = Zip::open(path)?;
     let mut m = Meta::default();
-    if let Some(xml) = read_entry(&mut z, "meta.xml") {
+    if let Some(xml) = z.read("meta.xml", MAX_ENTRY) {
         let xml = String::from_utf8_lossy(&xml).into_owned();
         if let Some(doc) = parse_xml(&xml) {
             let mut initial = None;
@@ -175,7 +177,7 @@ pub fn read_odt(path: &Path) -> Option<Extracted> {
             }
         }
     }
-    let cover = read_entry(&mut z, "Thumbnails/thumbnail.png");
+    let cover: Option<CoverFn> = Some(Box::new(move || z.read("Thumbnails/thumbnail.png", MAX_ENTRY)));
     Some(Extracted {
         meta: Some(m),
         cover,
@@ -254,12 +256,8 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 }
 
 pub fn read_html(path: &Path) -> Option<Extracted> {
-    let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(256 << 10)
-        .read_to_end(&mut buf)
-        .ok()?;
+    // `<title>` and the `<meta>`s are in the head of the file.
+    let buf = cio::read_head(path, 64 << 10).ok()?;
     let s = String::from_utf8_lossy(&buf).into_owned();
     let lower = s.to_ascii_lowercase();
     let mut m = Meta::default();
@@ -389,12 +387,7 @@ fn rtf_group(s: &str, word: &str) -> Option<String> {
 }
 
 pub fn read_rtf(path: &Path) -> Option<Extracted> {
-    let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(64 << 10)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let buf = cio::read_head(path, 64 << 10).ok()?;
     let s: String = buf.iter().map(|&c| c as char).collect();
     if !s.starts_with("{\\rtf") {
         return None;

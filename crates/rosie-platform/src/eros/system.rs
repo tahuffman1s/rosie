@@ -268,11 +268,8 @@ impl System for ErosSystem {
         if let Some((t, f)) = statvfs(&self.root) {
             storage.push(("Internal storage".to_string(), t, f));
         }
-        if self.sd_state().is_some_and(|s| s.is_mounted()) {
-            if let Some((t, f)) = statvfs(&self.sd_mount) {
-                storage.push(("SD card".to_string(), t, f));
-            }
-        }
+        // The SD card is not listed: its first statvfs after a mount reads the whole FAT
+        // (12-21 s on a 1 TB card). The app asks for it on a worker thread (`space_fn`).
         if let Some((t, f)) = statvfs(&self.sys_path("/")) {
             storage.push(("System".to_string(), t, f));
         }
@@ -559,8 +556,7 @@ mod tests {
         assert_eq!(s.sd_eject().unwrap_err().to_string(), "no card");
         s.sdmount_cmd = d.join("missing").to_string_lossy().into_owned();
         assert!(s.sd_eject().is_err());
-        // The SD card shows in the device info only while mounted.
-        put(&d.join("sys"), "/run/eros/sd", "absent\n");
+        // The device info never lists the SD card (its statvfs is slow; the app asks on a thread).
         assert!(!s.info().storage.iter().any(|x| x.0 == "SD card"));
     }
 

@@ -20,17 +20,33 @@ pub const DPI: u32 = 150;
 /// What a test can look at and drive while the app runs.
 #[derive(Default)]
 pub struct SimState {
+    /// How long every free-space query sleeps (a FAT32 card's first statvfs is slow); tests
+    /// set it to prove the UI does not wait for it.
+    pub space_delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// How many free-space queries ran.
+    pub space_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// What the sim's power control was asked to do, in order ("power_off", "reboot",
     /// "reboot_to Fel", "suspend", ...).
     pub power_log: Vec<String>,
     /// The next this many suspend attempts fail with EBUSY (as eros's driver may).
     pub suspend_busy: u32,
+    /// The wake alarm last armed (`None`: cleared).
+    pub wake_alarm: Option<i64>,
+    /// The next this many suspends end by the alarm (as an overnight wake does).
+    pub alarm_wakes: u32,
+    /// Why the last suspend returned.
+    pub last_wake: crate::WakeReason,
     /// The sim's Wi-Fi radio and world; tests may change it between steps.
     pub wifi: SimWifiState,
     /// Whether the Wi-Fi interface exists (a probe finds it only then).
     pub wifi_present: bool,
     /// The screen as the panel would show it after every update so far.
     pub screen: Vec<u8>,
+    /// Pixels shown by a `Waveform::Fast` refresh and not yet cleaned by a quality
+    /// refresh (same size as `screen`).
+    pub fast: Vec<bool>,
+    /// Tests set this to make the sim report no Fast mode in `Display::caps`.
+    pub fast_unavailable: bool,
     pub width: u32,
     pub height: u32,
     /// Every refresh asked for, in order.
@@ -41,6 +57,8 @@ pub struct SimState {
     pub sd: SimSd,
     /// The sim's USB connection to a computer (see `SimUsb`).
     pub usb: SimUsb,
+    /// The sim's USB host mode (`ROSIE_SIM_USBHOST`, see `SimUsbHost`).
+    pub usbhost: SimUsbHostState,
     /// What the status light tool was asked to do ("apply charging+storage", ...).
     pub led_log: Vec<String>,
 }
@@ -101,6 +119,23 @@ impl SimState {
 }
 
 impl SimState {
+    /// How many pixels are marked as shown by Fast and not yet cleaned.
+    pub fn fast_pixels(&self) -> usize {
+        self.fast.iter().filter(|&&f| f).count()
+    }
+    /// Bounding box of the marked Fast pixels.
+    pub fn fast_rect(&self) -> Option<crate::Rect> {
+        let w = self.width as usize;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, _) in self.fast.iter().enumerate().filter(|(_, &f)| f) {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+        (x1 > 0).then(|| crate::Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32))
+    }
     /// Write the screen as an 8-bit grey PNG.
     pub fn save_png(&self, path: &Path) -> io::Result<()> {
         let file = std::fs::File::create(path)?;
@@ -132,7 +167,15 @@ impl Display for SimDisplay {
             for y in a.y..a.bottom() {
                 let start = (y as u32 * s.width + a.x as u32) as usize;
                 let end = start + a.w as usize;
-                s.screen[start..end].copy_from_slice(&frame.pixels[start..end]);
+                if r.waveform == crate::Waveform::Fast {
+                    for i in start..end {
+                        s.screen[i] = if frame.pixels[i] < 128 { 0 } else { 255 };
+                        s.fast[i] = true;
+                    }
+                } else {
+                    s.screen[start..end].copy_from_slice(&frame.pixels[start..end]);
+                    s.fast[start..end].fill(false);
+                }
             }
             s.refreshes.push(*r);
         }
@@ -140,6 +183,9 @@ impl Display for SimDisplay {
     }
     fn wait_idle(&mut self, _timeout: Duration) -> io::Result<()> {
         Ok(())
+    }
+    fn caps(&mut self) -> crate::DisplayCaps {
+        crate::DisplayCaps { fast: !self.0.borrow().fast_unavailable, temperature: Some(22) }
     }
 }
 
@@ -171,9 +217,11 @@ pub fn headless_late_wifi_in(root: &Path) -> (Platform, SimHandle) {
 fn headless_with(root: &Path, wifi_present: bool) -> (Platform, SimHandle) {
     let state = Rc::new(RefCell::new(SimState {
         screen: vec![255; (WIDTH * HEIGHT) as usize],
+        fast: vec![false; (WIDTH * HEIGHT) as usize],
         width: WIDTH,
         height: HEIGHT,
         wifi_present,
+        usbhost: SimUsbHostState::from_env(),
         ..Default::default()
     }));
     let platform = Platform {
@@ -181,6 +229,8 @@ fn headless_with(root: &Path, wifi_present: bool) -> (Platform, SimHandle) {
         display: Box::new(SimDisplay(state.clone())),
         input: Box::new(SimInput(state.clone())),
         light: Some(Box::new(SimLight { value: (60, 40) })),
+        usbhost: SimUsbHost::available_from_env().then(|| Box::new(SimUsbHost(state.clone())) as Box<dyn crate::UsbHost>),
+        accel: SimAccel::from_env().map(|a| Box::new(a) as Box<dyn crate::Accel>),
         battery: Some(Box::new(SimBattery {
             state: BatteryState {
                 percent: 76,
@@ -296,8 +346,29 @@ impl Power for SimPower {
                 return Err(io::Error::from_raw_os_error(16));
             }
             s.power_log.push("suspend".into());
+            s.last_wake = if s.alarm_wakes > 0 && s.wake_alarm.is_some() {
+                s.alarm_wakes -= 1;
+                crate::WakeReason::Alarm
+            } else {
+                crate::WakeReason::Other
+            };
+            s.wake_alarm = None;
             Ok(())
         })
+    }
+    fn set_wake_alarm(&mut self, at_unix: Option<i64>) -> io::Result<()> {
+        let mut s = self.0.borrow_mut();
+        s.wake_alarm = at_unix;
+        if let Some(t) = at_unix {
+            s.power_log.push(format!("alarm {t}"));
+        }
+        Ok(())
+    }
+    fn last_wake(&self) -> crate::WakeReason {
+        self.0.borrow().last_wake
+    }
+    fn restore_lights(&mut self) {
+        self.0.borrow_mut().power_log.push("lights".into());
     }
 }
 
@@ -498,12 +569,27 @@ pub struct SimSystem {
 
 impl crate::System for SimSystem {
     fn space(&self, path: &Path) -> Option<(u64, u64)> {
-        const GB: u64 = 1024 * 1024 * 1024;
-        if path.starts_with(self.root.join("sd")) {
-            Some((29 * GB + GB / 2, 21 * GB + GB / 4))
-        } else {
-            Some((6 * GB + GB * 7 / 10, 4 * GB + GB / 4))
-        }
+        (self.space_fn())(path)
+    }
+    fn space_fn(&self) -> crate::SpaceFn {
+        let sd = self.root.join("sd");
+        let (delay, calls) = {
+            let s = self.sim.borrow();
+            (s.space_delay_ms.clone(), s.space_calls.clone())
+        };
+        std::sync::Arc::new(move |path: &Path| {
+            const GB: u64 = 1024 * 1024 * 1024;
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ms = delay.load(std::sync::atomic::Ordering::SeqCst);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            if path.starts_with(&sd) {
+                Some((29 * GB + GB / 2, 21 * GB + GB / 4))
+            } else {
+                Some((6 * GB + GB * 7 / 10, 4 * GB + GB / 4))
+            }
+        })
     }
     fn paths(&self) -> crate::Paths {
         crate::Paths {
@@ -515,13 +601,10 @@ impl crate::System for SimSystem {
     }
     fn info(&self) -> crate::DeviceInfo {
         const GB: u64 = 1024 * 1024 * 1024;
-        let mut storage = vec![
+        let storage = vec![
             ("Internal storage".to_string(), 6 * GB + GB * 7 / 10, 4 * GB + GB / 4),
             ("System".to_string(), 96 * 1024 * 1024, 41 * 1024 * 1024),
         ];
-        if self.sim.borrow().sd.state.is_mounted() {
-            storage.insert(1, ("SD card".to_string(), 29 * GB + GB / 2, 21 * GB + GB / 4));
-        }
         crate::DeviceInfo {
             model: "PocketBook InkPad Lite (PB970)".into(),
             soc: "Allwinner B288".into(),
@@ -753,5 +836,130 @@ mod tests {
         let (mut p, _) = headless();
         p.clock.set_utc_offset(3600).unwrap();
         assert_eq!(p.clock.local().hour, 10);
+    }
+
+    fn grey_frame(buf: &[u8]) -> Frame<'_> {
+        Frame { width: WIDTH, height: HEIGHT, pixels: buf }
+    }
+    fn rf(rect: crate::Rect, waveform: crate::Waveform) -> Refresh {
+        Refresh { rect, waveform, full: false }
+    }
+
+    #[test]
+    fn fast_thresholds_and_marks() {
+        let (mut p, st) = headless_in(&std::env::temp_dir().join("rosie-sim-test"));
+        let mut buf = vec![200u8; (WIDTH * HEIGHT) as usize];
+        buf[0] = 127;
+        buf[1] = 128;
+        let r = crate::Rect::new(0, 0, 4, 2);
+        p.display.present(&grey_frame(&buf), &[rf(r, crate::Waveform::Fast)]).unwrap();
+        let s = st.borrow();
+        assert_eq!((s.screen[0], s.screen[1], s.screen[2]), (0, 255, 255));
+        assert_eq!(s.fast_pixels(), 8);
+        assert_eq!(s.fast_rect(), Some(r));
+    }
+
+    #[test]
+    fn quality_refresh_restores_greys_and_clears_marks() {
+        let (mut p, st) = headless_in(&std::env::temp_dir().join("rosie-sim-test"));
+        let buf = vec![100u8; (WIDTH * HEIGHT) as usize];
+        let r = crate::Rect::new(10, 10, 20, 20);
+        p.display.present(&grey_frame(&buf), &[rf(r, crate::Waveform::Fast)]).unwrap();
+        assert_eq!(st.borrow().screen[(10 * WIDTH + 10) as usize], 0);
+        p.display.present(&grey_frame(&buf), &[rf(r, crate::Waveform::Gl16)]).unwrap();
+        let s = st.borrow();
+        assert_eq!(s.screen[(10 * WIDTH + 10) as usize], 100);
+        assert_eq!(s.fast_pixels(), 0);
+        assert_eq!(s.fast_rect(), None);
+    }
+
+    #[test]
+    fn partial_overlap_clears_only_covered_marks() {
+        let (mut p, st) = headless_in(&std::env::temp_dir().join("rosie-sim-test"));
+        let buf = vec![100u8; (WIDTH * HEIGHT) as usize];
+        p.display
+            .present(&grey_frame(&buf), &[rf(crate::Rect::new(0, 0, 10, 10), crate::Waveform::Fast)])
+            .unwrap();
+        p.display
+            .present(&grey_frame(&buf), &[rf(crate::Rect::new(5, 0, 20, 10), crate::Waveform::Du)])
+            .unwrap();
+        let s = st.borrow();
+        assert_eq!(s.fast_pixels(), 50);
+        assert_eq!(s.fast_rect(), Some(crate::Rect::new(0, 0, 5, 10)));
+    }
+
+    #[test]
+    fn caps_follow_fast_unavailable() {
+        let (mut p, st) = headless_in(&std::env::temp_dir().join("rosie-sim-test"));
+        assert_eq!(p.display.caps(), crate::DisplayCaps { fast: true, temperature: Some(22) });
+        st.borrow_mut().fast_unavailable = true;
+        assert!(!p.display.caps().fast);
+    }
+}
+
+/// A fixed accelerometer reading from `ROSIE_SIM_ACCEL="x,y,z"` (m/s^2); none when unset.
+pub struct SimAccel(pub [f32; 3]);
+
+impl SimAccel {
+    pub fn from_env() -> Option<SimAccel> {
+        let v = std::env::var("ROSIE_SIM_ACCEL").ok()?;
+        let n: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        (n.len() == 3).then(|| SimAccel([n[0], n[1], n[2]]))
+    }
+}
+
+impl crate::Accel for SimAccel {
+    fn read(&mut self) -> std::io::Result<[f32; 3]> {
+        Ok(self.0)
+    }
+}
+
+/// State of the sim's USB host mode; tests change it between steps.
+#[derive(Clone, Debug, Default)]
+pub struct SimUsbHostState {
+    /// What the gate was last set to (`set_allowed`).
+    pub allowed: bool,
+    /// An accessory is plugged in (it is powered only while `allowed`).
+    pub accessory: bool,
+    /// Battery discharge current reported, mA (`None`: on external power).
+    pub discharge_ma: Option<u32>,
+    /// Every `set_allowed` call, in order.
+    pub log: Vec<bool>,
+}
+
+impl SimUsbHostState {
+    /// `ROSIE_SIM_USBHOST`: unset or `off`: no host mode; `1` / `on`: available;
+    /// `powered`: available with an accessory plugged in (powered while allowed).
+    pub fn from_env() -> Self {
+        let v = std::env::var("ROSIE_SIM_USBHOST").unwrap_or_default();
+        SimUsbHostState { accessory: v == "powered", discharge_ma: Some(300), ..Default::default() }
+    }
+}
+
+/// USB host mode of the sim, over the shared [`SimState`].
+pub struct SimUsbHost(pub Rc<RefCell<SimState>>);
+
+impl SimUsbHost {
+    pub fn available_from_env() -> bool {
+        matches!(std::env::var("ROSIE_SIM_USBHOST").as_deref(), Ok("1") | Ok("on") | Ok("powered"))
+    }
+}
+
+impl crate::UsbHost for SimUsbHost {
+    fn available(&self) -> bool {
+        true
+    }
+    fn set_allowed(&mut self, on: bool) -> std::io::Result<()> {
+        let mut s = self.0.borrow_mut();
+        s.usbhost.allowed = on;
+        s.usbhost.log.push(on);
+        Ok(())
+    }
+    fn powered(&self) -> bool {
+        let s = self.0.borrow();
+        s.usbhost.allowed && s.usbhost.accessory
+    }
+    fn discharge_ma(&self) -> Option<u32> {
+        self.0.borrow().usbhost.discharge_ma
     }
 }
