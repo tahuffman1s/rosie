@@ -15,13 +15,33 @@ void rr_close(rr_doc *d);
 const char *rr_error(const rr_doc *d);
 
 int rr_is_reflowable(rr_doc *d);
-/* user_css: the user style sheet (fonts, margins, spacing, alignment); hyphenate: soft hyphens. */
+/* user_css: the user style sheet (fonts, margins, spacing, alignment); hyphenate: soft hyphens;
+ * preset: npreset exact chapter page counts from an earlier run with these settings (or NULL, 0).
+ * Lays nothing out: call rr_focus next. */
 int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_pt, const char *user_css,
-              int hyphenate);
+              int hyphenate, const int *preset, int npreset);
+/* The reading place (chapter, and page in it, or offset 0..1 when page_in < 0): lays that chapter
+ * out, anchors the numbering there, and after a layout estimates the rest and starts counting it
+ * on a thread. Returns the page, or -1. */
+int rr_focus(rr_doc *d, int chapter, int page_in, double offset);
+/* Before showing `page` (after a page turn, or a jump: jump = 1): lays its chapter out; returns
+ * the page number to show (clamped into that chapter), or -1. */
+int rr_settle(rr_doc *d, int page, int jump);
+/* Lays out every chapter now (exact page numbers at once, no thread). 0, or -1. */
+int rr_count_all(rr_doc *d);
+/* 1 while background counting has not been taken in. */
+int rr_pending(rr_doc *d);
+/* Takes in finished background counts; 1 if page numbers changed (find the page again). */
+int rr_refine(rr_doc *d);
+/* All chapters' exact page counts (returns the chapter count), or 0 while some are estimates. */
+int rr_chapter_counts(rr_doc *d, int *out, int max);
 /* Used by MuPDF's html-parse.c (patched by build.rs). */
 extern __thread int rr_hyph_on;
 int rr_hyphenate_word(const char *in, size_t len, char *out, size_t outsz);
 int rr_page_count(rr_doc *d);
+/* Changes whenever page numbers change (layout, renumbering): page numbers kept from before
+ * (a page rendered ahead, contents) are stale then. */
+unsigned rr_numbering(rr_doc *d);
 
 /* Renders into out (w*h bytes, grey, white background, page centered). */
 int rr_render(rr_doc *d, int page, unsigned w, unsigned h, unsigned char *out);

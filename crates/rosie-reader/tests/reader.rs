@@ -43,10 +43,14 @@ fn make_pdf() -> Vec<u8> {
 }
 
 fn chapter(n: usize) -> String {
+    chapter_of(n, 30)
+}
+
+fn chapter_of(n: usize, paragraphs: usize) -> String {
     let mut s = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Chapter {n}</title></head><body><h1>Chapter {n}</h1>"
     );
-    for p in 0..30 {
+    for p in 0..paragraphs {
         s.push_str(&format!(
             "<p>Paragraph {p} of chapter {n}. Rosie walked along the quiet shore while the tide came in, \
              and the gulls wheeled overhead, calling to one another across the grey water. She counted the \
@@ -58,6 +62,11 @@ fn chapter(n: usize) -> String {
 }
 
 fn make_epub() -> Vec<u8> {
+    make_epub_with(&[30, 30, 30])
+}
+
+/// An EPUB with one chapter per entry, each that many paragraphs long.
+fn make_epub_with(paragraphs: &[usize]) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
     use zip::CompressionMethod;
     let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -73,9 +82,11 @@ fn make_epub() -> Vec<u8> {
         r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
         defl,
     );
+    let items: String = (1..=paragraphs.len()).map(|n| format!(r#"<item id="c{n}" href="ch{n}.xhtml" media-type="application/xhtml+xml"/>"#)).collect();
+    let refs: String = (1..=paragraphs.len()).map(|n| format!(r#"<itemref idref="c{n}"/>"#)).collect();
     add(
         "OEBPS/content.opf",
-        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">rosie-test</dc:identifier><dc:title>Shore Notes</dc:title><dc:creator>A. Writer</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/><item id="c3" href="ch3.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>"#,
+        &format!(r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">rosie-test</dc:identifier><dc:title>Shore Notes</dc:title><dc:creator>A. Writer</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>{items}</manifest><spine toc="ncx">{refs}</spine></package>"#),
         defl,
     );
     add(
@@ -88,8 +99,8 @@ fn make_epub() -> Vec<u8> {
         r#"<?xml version="1.0"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="rosie-test"/></head><docTitle><text>Shore Notes</text></docTitle><navMap><navPoint id="n1" playOrder="1"><navLabel><text>Chapter 1</text></navLabel><content src="ch1.xhtml"/></navPoint><navPoint id="n2" playOrder="2"><navLabel><text>Chapter 2</text></navLabel><content src="ch2.xhtml"/></navPoint><navPoint id="n3" playOrder="3"><navLabel><text>Chapter 3</text></navLabel><content src="ch3.xhtml"/></navPoint></navMap></ncx>"#,
         defl,
     );
-    for n in 1..=3 {
-        add(&format!("OEBPS/ch{n}.xhtml"), &chapter(n), defl);
+    for (i, &n) in paragraphs.iter().enumerate() {
+        add(&format!("OEBPS/ch{}.xhtml", i + 1), &chapter_of(i + 1, n), defl);
     }
     z.finish().unwrap().into_inner()
 }
@@ -833,4 +844,107 @@ fn odt_opens() {
     assert_eq!(m.authors, vec!["Ann Author".to_string()]);
     assert_eq!(m.language.as_deref(), Some("en-US"));
     check_text_book(&write("t.bin2", &data), "tide came in");
+}
+
+/// Waits for background page counting and takes it in, as the app's tick does.
+fn finish_counting(doc: &mut Document, page: &mut usize) {
+    let t = std::time::Instant::now();
+    while doc.pending() {
+        if let Some(p) = doc.refine(*page) {
+            *page = p;
+        }
+        assert!(t.elapsed().as_secs() < 30, "background counting never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Chapters of very different lengths, so first estimates are wrong.
+const UNEVEN: &[usize] = &[2, 45, 6, 70, 1, 25];
+
+#[test]
+fn lazy_open_matches_full_layout() {
+    let p = write("lazy.epub", &make_epub_with(UNEVEN));
+    let r = small();
+    let full = Document::open(&p, &r).unwrap();
+    let pages = full.page_count();
+    assert!(pages > 20, "{pages}");
+    for start in [0, 1, pages / 3, pages / 2, pages - 1] {
+        let at = full.location(start).unwrap();
+        let (mut doc, page) = Document::open_at(&p, &r, Some(&at)).unwrap();
+        let mut page = doc.settle(page, false);
+        // The page shown at once is the right one, before any counting finished.
+        assert_eq!(doc.render(page, r.width, r.height).unwrap().pixels, full.render(start, r.width, r.height).unwrap().pixels, "start {start}");
+        finish_counting(&mut doc, &mut page);
+        assert_eq!(doc.page_count(), pages);
+        assert_eq!(page, start);
+        assert_eq!(doc.toc().unwrap(), full.toc().unwrap());
+    }
+}
+
+#[test]
+fn page_turns_before_counting_visit_every_page_once() {
+    let p = write("turns.epub", &make_epub_with(UNEVEN));
+    let r = small();
+    let full = Document::open(&p, &r).unwrap();
+    let pages = full.page_count();
+    let want: Vec<Vec<u8>> = (0..pages).map(|i| full.render(i, r.width, r.height).unwrap().pixels).collect();
+    // Start mid-book, turn forward to the end, then back to the start, never waiting for the
+    // counter (each settle lays out at most the chapter it enters).
+    let mid = pages / 2;
+    let (mut doc, page) = Document::open_at(&p, &r, Some(&full.location(mid).unwrap())).unwrap();
+    let mut page = doc.settle(page, false);
+    let index = |img: &Vec<u8>| want.iter().position(|w| w == img);
+    let first = index(&doc.render(page, r.width, r.height).unwrap().pixels);
+    assert_eq!(first, Some(mid));
+    let mut seen = vec![first.unwrap()];
+    loop {
+        let numbering = doc.numbering();
+        let next = doc.settle(page + 1, false);
+        if (next == page && doc.numbering() == numbering) || next >= doc.page_count() {
+            break;
+        }
+        page = next;
+        seen.push(index(&doc.render(page, r.width, r.height).unwrap().pixels).expect("a page of the book"));
+    }
+    assert_eq!(seen, (mid..pages).collect::<Vec<_>>(), "forward");
+    let mut back = Vec::new();
+    while page > 0 || doc.location(0).map_or(false, |l| l.chapter > 0) {
+        let numbering = doc.numbering();
+        let prev = doc.settle(page - 1, false);
+        // The same number after a renumbering (an earlier chapter was longer than estimated)
+        // is a different page.
+        if prev == page && doc.numbering() == numbering {
+            break;
+        }
+        page = prev;
+        back.push(index(&doc.render(page, r.width, r.height).unwrap().pixels).expect("a page of the book"));
+    }
+    assert_eq!(back, (0..pages - 1).rev().collect::<Vec<_>>(), "backward");
+}
+
+#[test]
+fn bold_font_files_on_and_off_come_back() {
+    // As the app does it: bold weight sets the bold file as the regular face and bolds the
+    // text; normal weight goes back to the regular file. MuPDF kept the bold face in use.
+    let font = |f: &str| Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(f));
+    let normal = Reflow { font: font("Bitter-Regular.ttf"), font_bold: font("Bitter-Bold.ttf"), font_italic: font("Bitter-Italic.ttf"), ..small() };
+    let bold = Reflow { font: font("Bitter-Bold.ttf"), bold: true, ..normal.clone() };
+    let p = write("bold.epub", &make_epub());
+    let mut doc = Document::open(&p, &normal).unwrap();
+    let before = doc.render(1, 400, 600).unwrap().pixels;
+    let pages = doc.page_count();
+    doc.relayout(&bold).unwrap();
+    assert_ne!(doc.render(1, 400, 600).unwrap().pixels, before, "bold looks the same");
+    doc.relayout(&normal).unwrap();
+    assert_eq!(doc.page_count(), pages);
+    assert_eq!(doc.render(1, 400, 600).unwrap().pixels, before, "still bold after switching back");
+    // The same through the reader's lazy path.
+    let at = doc.location(1).unwrap();
+    let page = doc.relayout_at(&bold, &at).unwrap();
+    let shown = doc.settle(page, false);
+    let _ = doc.render(shown, 400, 600).unwrap();
+    let page = doc.relayout_at(&normal, &at).unwrap();
+    let page = doc.settle(page, false);
+    assert_eq!(page, 1);
+    assert_eq!(doc.render(page, 400, 600).unwrap().pixels, before, "still bold after switching back (lazy)");
 }

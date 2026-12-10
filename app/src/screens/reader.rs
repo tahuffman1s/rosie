@@ -31,6 +31,12 @@ pub struct Reader {
     pub(crate) toc: Vec<TocEntry>,
     /// The page changed since opening: only then is the place saved on leaving.
     moved: bool,
+    /// The place the current page was laid out for, kept across settings changes until the
+    /// page is turned: going back to earlier settings (bold off) then lands on the same page,
+    /// where re-reading the place from each new layout's page start drifted back.
+    place: Option<Location>,
+    /// `Document::numbering` when `toc` and `next` were made (stale when it changes).
+    numbering: u32,
 }
 
 fn render_page(doc: &Document, page: usize, w: u32, h: u32, view: &rosie_reader::View) -> Result<Rc<GreyImage>, String> {
@@ -42,6 +48,7 @@ impl Reader {
     /// Show the current page (from the page ahead if it was rendered).
     fn load(&mut self, w: u32, h: u32) {
         self.error = None;
+        self.sync_numbering();
         if let Some((p, img)) = self.next.take() {
             if p == self.page {
                 self.img = Some(img);
@@ -59,6 +66,29 @@ impl Reader {
 }
 
 impl Reader {
+    /// After page numbers changed (`Document::numbering`): the page count and contents again,
+    /// and the page rendered ahead is dropped.
+    fn sync_numbering(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let n = doc.numbering();
+        if n == self.numbering {
+            return;
+        }
+        self.numbering = n;
+        self.pages = doc.page_count().max(1);
+        self.toc = doc.toc().unwrap_or_default();
+        self.next = None;
+    }
+
+    /// Lays the page's chapter out (its page count may be an estimate) and returns the page to
+    /// show; `jump`: not a page turn.
+    fn settle(&mut self, page: usize, jump: bool) -> usize {
+        let Some(doc) = &mut self.doc else { return page };
+        let p = doc.settle(page, jump);
+        self.sync_numbering();
+        p.min(self.pages - 1)
+    }
+
     pub fn doc(&self) -> Option<&Document> {
         self.doc.as_ref()
     }
@@ -96,6 +126,8 @@ pub fn open(app: &mut App, id: BookId) {
         next: None,
         toc: Vec::new(),
         moved: false,
+        place: None,
+        numbering: 0,
     };
     match app.book(id) {
         None => r.error = Some("This book is no longer in the library.".to_string()),
@@ -104,17 +136,30 @@ pub fn open(app: &mut App, id: BookId) {
             r.path = b.path.clone();
             let opts = crate::readx::open_book(app, id, &b.path, &b.title, &b.authors.join(", "));
             r.view = opts.view;
-            let opened = if opts.pdf_reflow { Document::open_pdf_reflowed(&b.path, &r.reflow).or_else(|_| Document::open(&b.path, &r.reflow)) } else { Document::open(&b.path, &r.reflow) };
+            let place = app.lib.location(id).ok().flatten().and_then(|s| s.parse::<Location>().ok());
+            // Only the chapter at the saved place is laid out now; the other chapters are
+            // counted in the background (`tick`).
+            let opened = if opts.pdf_reflow {
+                Document::open_pdf_reflowed(&b.path, &r.reflow).map(|d| (d, None)).or_else(|_| Document::open_at(&b.path, &r.reflow, place.as_ref()).map(|(d, p)| (d, Some(p))))
+            } else {
+                Document::open_at(&b.path, &r.reflow, place.as_ref()).map(|(d, p)| (d, Some(p)))
+            };
             match opened {
                 Err(e) => r.error = Some(format!("This book could not be opened ({e}).")),
-                Ok(doc) => {
-                    r.pages = doc.page_count().max(1);
-                    r.toc = doc.toc().unwrap_or_default();
-                    let loc = app.lib.location(id).ok().flatten().and_then(|s| s.parse::<Location>().ok());
+                Ok((doc, at)) => {
+                    let at = match (at, &place) {
+                        (Some(p), Some(_)) => Some(p),
+                        (_, Some(l)) => doc.page_of(l).ok(),
+                        _ => None,
+                    };
+                    r.numbering = !doc.numbering(); // read page count and contents now
+                    r.doc = Some(doc);
+                    r.sync_numbering();
                     // No saved place but progress (e.g. from a KOReader sidecar): start there.
                     let seeded = ((b.progress as f64) * r.pages as f64).floor() as usize;
-                    r.page = loc.and_then(|l| doc.page_of(&l).ok()).unwrap_or(if b.progress > 0.0 { seeded } else { 0 }).min(r.pages - 1);
-                    r.doc = Some(doc);
+                    let start = at.unwrap_or(if b.progress > 0.0 { seeded } else { 0 }).min(r.pages - 1);
+                    r.page = r.settle(start, at.is_none() && b.progress > 0.0);
+                    r.place = place;
                     r.load(w, h);
                 }
             }
@@ -150,13 +195,16 @@ fn go(app: &mut App, page: usize) -> Change {
     let (w, h) = app.size();
     let Some(r) = &mut app.reader else { return Change::Content };
     let was_menu = std::mem::replace(&mut r.menu, false);
-    let page = page.min(r.pages - 1);
-    if page == r.page {
+    let jump = page.abs_diff(r.page) > 1;
+    let numbering = r.numbering;
+    let page = r.settle(page.min(r.pages - 1), jump);
+    if page == r.page && r.numbering == numbering {
         let _ = was_menu;
         return Change::Content;
     }
     r.page = page;
     r.moved = true;
+    r.place = None;
     r.load(w, h);
     save(app);
     crate::readx::on_page_turn(app);
@@ -227,12 +275,17 @@ pub fn relayout(app: &mut App) -> Change {
     r.reflow = reflow;
     r.next = None;
     if let Some(doc) = &mut r.doc {
-        let loc = doc.location(r.page).ok();
-        match doc.relayout(&r.reflow) {
-            Ok(()) => {
-                r.pages = doc.page_count().max(1);
-                r.toc = doc.toc().unwrap_or_default();
-                r.page = loc.and_then(|l| doc.page_of(&l).ok()).unwrap_or(0).min(r.pages - 1);
+        // The place this page was laid out for, kept until the page is turned (see `place`).
+        let place = r.place.clone().or_else(|| doc.location(r.page).ok());
+        let at = match &place {
+            Some(l) => doc.relayout_at(&r.reflow, l),
+            None => doc.relayout(&r.reflow).map(|_| 0),
+        };
+        match at {
+            Ok(p) => {
+                r.place = place;
+                r.sync_numbering();
+                r.page = r.settle(p.min(r.pages - 1), false);
             }
             Err(e) => r.error = Some(e.to_string()),
         }
@@ -242,12 +295,35 @@ pub fn relayout(app: &mut App) -> Change {
     Change::Book
 }
 
+/// True while the open book's page numbers are still being counted in the background.
+pub fn wants_tick(app: &App) -> bool {
+    app.reader.as_ref().and_then(|r| r.doc.as_ref()).is_some_and(|d| d.pending())
+}
+
+/// Takes in the background page counts once they are done: the page numbers (and the
+/// contents' pages) become exact; the page shown stays the same.
+pub fn tick(app: &mut App, _p: &mut rosie_platform::Platform) -> std::io::Result<Option<Change>> {
+    let Some(r) = &mut app.reader else { return Ok(None) };
+    let Some(doc) = &mut r.doc else { return Ok(None) };
+    let Some(page) = doc.refine(r.page) else {
+        r.sync_numbering();
+        return Ok(None);
+    };
+    r.page = page;
+    r.sync_numbering();
+    // The page itself is the same; only the menu shows page numbers.
+    Ok(r.menu.then_some(Change::Content))
+}
+
 /// Renders the page after this one while the panel is busy.
 pub fn prefetch(app: &mut App) {
     let (w, h) = app.size();
     let Some(r) = &mut app.reader else { return };
-    let want = r.page + 1;
-    if want >= r.pages || r.next.as_ref().is_some_and(|(p, _)| *p == want) {
+    if r.page + 1 >= r.pages {
+        return;
+    }
+    let want = r.settle(r.page + 1, false);
+    if want <= r.page || r.next.as_ref().is_some_and(|(p, _)| *p == want) {
         return;
     }
     if let Some(doc) = &r.doc {

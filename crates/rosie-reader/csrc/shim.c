@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include "shim.h"
 
 struct rr_doc {
@@ -19,6 +20,17 @@ struct rr_doc {
 	unsigned char *src_data;
 	size_t src_len;
 	int epub;
+	/* Reflowable page numbering (see "Pages" below). */
+	int nch;                /* chapters in the current layout; 0 before the first layout */
+	int *cnt;               /* pages per chapter: exact, or an estimate */
+	unsigned char *exact;   /* 1 where cnt is exact */
+	int *old_cnt;           /* the previous layout's exact counts (estimates), or NULL */
+	int anchor_ch, anchor_at; /* chapter anchor_ch starts at page anchor_at */
+	int focused;            /* focus() ran since the last layout */
+	unsigned numbering;     /* changes whenever page numbers do */
+	float lw, lh, lem;
+	int hyph;
+	struct rr_job *job;     /* the page counter for this layout, or NULL */
 };
 
 /* MuPDF's harfbuzz keeps a process-wide context pointer that is only safe behind the
@@ -45,46 +57,66 @@ static void free_source(rr_doc *d)
 }
 
 /* kind 0: path (magic, if given, overrides the handler choice), 1: memory,
- * 2: first entry of the zip at path whose name ends with `suffix`. */
+ * 2: first entry of the zip at path whose name ends with `suffix`. Opens with any context (the
+ * page counter opens its own copy on its own thread). Throws on failure. */
+static fz_document *open_doc(fz_context *ctx, int kind, const char *path, const char *magic, const char *suffix,
+                             const unsigned char *data, size_t len)
+{
+	fz_document *doc = NULL;
+	fz_stream *stm = NULL;
+	fz_buffer *buf = NULL;
+	fz_archive *zip = NULL;
+	fz_var(stm); fz_var(buf); fz_var(zip); fz_var(doc);
+	fz_try(ctx)
+	{
+		if (kind == 1) {
+			buf = fz_new_buffer_from_copied_data(ctx, data, len);
+			stm = fz_open_buffer(ctx, buf);
+			doc = fz_open_document_with_stream(ctx, magic, stm);
+		} else if (kind == 2) {
+			int i, n, found = 0;
+			size_t sl = strlen(suffix);
+			zip = fz_open_archive(ctx, path);
+			n = fz_count_archive_entries(ctx, zip);
+			for (i = 0; i < n && !found; i++) {
+				const char *name = fz_list_archive_entry(ctx, zip, i);
+				size_t nl = name ? strlen(name) : 0;
+				if (nl >= sl && fz_strcasecmp(name + nl - sl, suffix) == 0) {
+					buf = fz_read_archive_entry(ctx, zip, name);
+					found = 1;
+				}
+			}
+			if (!found)
+				fz_throw(ctx, FZ_ERROR_FORMAT, "no %s entry in archive", suffix);
+			stm = fz_open_buffer(ctx, buf);
+			doc = fz_open_document_with_stream(ctx, magic, stm);
+		} else if (magic) {
+			stm = fz_open_file(ctx, path);
+			doc = fz_open_document_with_stream(ctx, magic, stm);
+		} else {
+			doc = fz_open_document(ctx, path);
+		}
+	}
+	fz_always(ctx)
+	{
+		fz_drop_stream(ctx, stm);
+		fz_drop_buffer(ctx, buf);
+		fz_drop_archive(ctx, zip);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	return doc;
+}
+
 /* Opens d->doc from the source recorded in d (kept so a style change can reopen it: MuPDF
  * reads the user style sheet when it parses FB2, MOBI, HTML and TXT, not on relayout).
  * Returns 0, or -1 with the message in d->err. */
 static int open_source(rr_doc *d)
 {
-	fz_stream *stm = NULL;
-	fz_buffer *buf = NULL;
-	fz_archive *zip = NULL;
 	int rc = 0;
-	fz_var(stm); fz_var(buf); fz_var(zip);
 	fz_try(d->ctx)
 	{
-		if (d->src_kind == 1) {
-			buf = fz_new_buffer_from_copied_data(d->ctx, d->src_data, d->src_len);
-			stm = fz_open_buffer(d->ctx, buf);
-			d->doc = fz_open_document_with_stream(d->ctx, d->src_magic, stm);
-		} else if (d->src_kind == 2) {
-			int i, n, found = 0;
-			size_t sl = strlen(d->src_suffix);
-			zip = fz_open_archive(d->ctx, d->src_path);
-			n = fz_count_archive_entries(d->ctx, zip);
-			for (i = 0; i < n && !found; i++) {
-				const char *name = fz_list_archive_entry(d->ctx, zip, i);
-				size_t nl = name ? strlen(name) : 0;
-				if (nl >= sl && fz_strcasecmp(name + nl - sl, d->src_suffix) == 0) {
-					buf = fz_read_archive_entry(d->ctx, zip, name);
-					found = 1;
-				}
-			}
-			if (!found)
-				fz_throw(d->ctx, FZ_ERROR_FORMAT, "no %s entry in archive", d->src_suffix);
-			stm = fz_open_buffer(d->ctx, buf);
-			d->doc = fz_open_document_with_stream(d->ctx, d->src_magic, stm);
-		} else if (d->src_magic) {
-			stm = fz_open_file(d->ctx, d->src_path);
-			d->doc = fz_open_document_with_stream(d->ctx, d->src_magic, stm);
-		} else {
-			d->doc = fz_open_document(d->ctx, d->src_path);
-		}
+		d->doc = open_doc(d->ctx, d->src_kind, d->src_path, d->src_magic, d->src_suffix, d->src_data, d->src_len);
 		d->reflowable = fz_is_document_reflowable(d->ctx, d->doc);
 		if (!d->reflowable)
 			d->pages = fz_count_pages(d->ctx, d->doc);
@@ -93,12 +125,6 @@ static int open_source(rr_doc *d)
 			fz_lookup_metadata(d->ctx, d->doc, FZ_META_FORMAT, fmt, sizeof fmt);
 			d->epub = strncmp(fmt, "EPUB", 4) == 0;
 		}
-	}
-	fz_always(d->ctx)
-	{
-		fz_drop_stream(d->ctx, stm);
-		fz_drop_buffer(d->ctx, buf);
-		fz_drop_archive(d->ctx, zip);
 	}
 	fz_catch(d->ctx)
 	{
@@ -113,7 +139,7 @@ static rr_doc *open_any(int kind, const char *path, const void *data, size_t len
 {
 	rr_doc *d = calloc(1, sizeof *d);
 	if (!d) { snprintf(err, errlen, "out of memory"); return NULL; }
-	d->ctx = fz_new_context(NULL, &g_lockctx, 16 << 20);
+	d->ctx = fz_new_context(NULL, &g_lockctx, 64 << 20);
 	if (!d->ctx) { snprintf(err, errlen, "cannot create MuPDF context"); free(d); return NULL; }
 	fz_set_warning_callback(d->ctx, quiet, NULL);
 	fz_set_error_callback(d->ctx, quiet, NULL);
@@ -164,9 +190,12 @@ int rosie_la_formats(struct archive *a)
 }
 #endif
 
+static void free_pages(rr_doc *d);
+
 void rr_close(rr_doc *d)
 {
 	if (!d) return;
+	free_pages(d);
 	fz_drop_document(d->ctx, d->doc);
 	fz_drop_context(d->ctx);
 	free_source(d);
@@ -290,16 +319,269 @@ int rr_hyphenate_word(const char *in, size_t len, char *out, size_t outsz)
 	return any;
 }
 
-/* The CSS (user style sheet) comes from Rust; `hyphenate` turns on soft hyphens. */
-int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_pt, const char *user_css, int hyphenate)
+/* ------------------------------------------------------------------------------------------
+ * Pages.
+ *
+ * MuPDF numbers the pages of a reflowable book by laying out every chapter, so a settings change
+ * used to parse and lay out the whole book before the page could be drawn. Here each chapter has
+ * a page count that is either exact or an estimate. Only the chapter being read is laid out at
+ * once; a page counter on its own thread (own context, own copy of the document) counts the rest,
+ * nearest chapters first, and rr_refine() takes its results in one go.
+ *
+ * Numbering is anchored: chapter anchor_ch starts at page anchor_at, the chapters after it follow
+ * forwards, the ones before it are counted backwards from it. Making a chapter exact (its count
+ * changes) then never moves the anchor chapter, only those further away, so the page being read
+ * keeps its number while the reader turns into a neighbour chapter. rr_refine() renumbers from
+ * chapter 0 once everything is exact; the caller re-finds its page by location then.
+ * ------------------------------------------------------------------------------------------ */
+
+/* Added to MuPDF's epub-doc.c by build.rs: uncompressed size of each spine item. */
+extern void rr_epub_chapter_sizes(fz_context *ctx, fz_document *doc, int *out, int n);
+
+typedef struct rr_job {
+	pthread_mutex_t mu;
+	int refs;
+	volatile int cancel;
+	int done;               /* 1: every chapter counted (or the counter gave up: failed) */
+	int failed;
+	int nch, focus;
+	int *res;               /* -1 until counted */
+	int kind;
+	char *path, *magic, *suffix, *css;
+	unsigned char *data;
+	size_t len;
+	float w, h, em;
+	int hyph;
+} rr_job;
+
+static void job_release(rr_job *j)
+{
+	int last;
+	pthread_mutex_lock(&j->mu);
+	last = --j->refs == 0;
+	pthread_mutex_unlock(&j->mu);
+	if (!last) return;
+	pthread_mutex_destroy(&j->mu);
+	free(j->res); free(j->path); free(j->magic); free(j->suffix); free(j->css); free(j->data);
+	free(j);
+}
+
+static void *job_run(void *arg)
+{
+	rr_job *j = arg;
+	fz_context *ctx = fz_new_context(NULL, &g_lockctx, 32 << 20);
+	fz_document *doc = NULL;
+	int ok = 0;
+	if (ctx) {
+		fz_set_warning_callback(ctx, quiet, NULL);
+		fz_set_error_callback(ctx, quiet, NULL);
+		rr_hyph_on = j->hyph;
+		fz_var(doc); fz_var(ok);
+		fz_try(ctx)
+		{
+			int k;
+			fz_register_document_handlers(ctx);
+			fz_set_use_document_css(ctx, 1);
+			fz_set_user_css(ctx, j->css);
+			doc = open_doc(ctx, j->kind, j->path, j->magic, j->suffix, j->data, j->len);
+			fz_layout_document(ctx, doc, j->w, j->h, j->em);
+			if (fz_count_chapters(ctx, doc) != j->nch)
+				fz_throw(ctx, FZ_ERROR_GENERIC, "chapter count differs");
+			/* Nearest first: focus-1, focus+1, focus-2, ... */
+			for (k = 1; k < 2 * j->nch && !j->cancel; k++) {
+				int ch = j->focus + ((k & 1) ? -(k + 1) / 2 : k / 2);
+				int n;
+				if (ch < 0 || ch >= j->nch) continue;
+				pthread_mutex_lock(&j->mu);
+				n = j->res[ch];
+				pthread_mutex_unlock(&j->mu);
+				if (n >= 0) continue;
+				n = fz_count_chapter_pages(ctx, doc, ch);
+				pthread_mutex_lock(&j->mu);
+				j->res[ch] = n > 0 ? n : 1;
+				pthread_mutex_unlock(&j->mu);
+			}
+			ok = !j->cancel;
+		}
+		fz_always(ctx)
+			fz_drop_document(ctx, doc);
+		fz_catch(ctx)
+			ok = 0;
+		fz_drop_context(ctx);
+	}
+	pthread_mutex_lock(&j->mu);
+	j->done = 1;
+	j->failed = !ok;
+	pthread_mutex_unlock(&j->mu);
+	job_release(j);
+	return NULL;
+}
+
+static char *dup_or_null(const char *s) { return s ? strdup(s) : NULL; }
+
+static void job_stop(rr_doc *d)
+{
+	if (!d->job) return;
+	d->job->cancel = 1;   /* the thread finishes the chapter it is on, then quits */
+	job_release(d->job);
+	d->job = NULL;
+}
+
+/* Starts counting every chapter that is not exact yet, nearest to `focus` first. */
+static void job_start(rr_doc *d, int focus)
+{
+	rr_job *j;
+	pthread_t th;
+	pthread_attr_t at;
+	int i, missing = 0;
+	job_stop(d);
+	for (i = 0; i < d->nch; i++) missing += !d->exact[i];
+	if (!missing) return;
+	j = calloc(1, sizeof *j);
+	if (!j) return;
+	pthread_mutex_init(&j->mu, NULL);
+	j->refs = 2;
+	j->nch = d->nch;
+	j->focus = focus;
+	j->res = malloc(sizeof(int) * (size_t)d->nch);
+	j->kind = d->src_kind;
+	j->path = dup_or_null(d->src_path);
+	j->magic = dup_or_null(d->src_magic);
+	j->suffix = dup_or_null(d->src_suffix);
+	j->css = strdup(d->css + 1);
+	j->w = d->lw; j->h = d->lh; j->em = d->lem; j->hyph = d->hyph;
+	if (d->src_kind == 1) {
+		j->data = malloc(d->src_len ? d->src_len : 1);
+		if (j->data) memcpy(j->data, d->src_data, d->src_len);
+		j->len = d->src_len;
+	}
+	if (!j->res || !j->css || (d->src_kind == 1 && !j->data)) { j->refs = 1; job_release(j); return; }
+	for (i = 0; i < d->nch; i++) j->res[i] = d->exact[i] ? d->cnt[i] : -1;
+	pthread_attr_init(&at);
+	/* musl's default thread stack (128 KiB) is too small for MuPDF's layout recursion. */
+	pthread_attr_setstacksize(&at, 8 << 20);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&th, &at, job_run, j) != 0) { j->refs = 1; job_release(j); j = NULL; }
+	pthread_attr_destroy(&at);
+	d->job = j;
+}
+
+/* Page counts the counter has already made, for chapter ch: -1 if none yet. */
+static int job_peek(rr_doc *d, int ch)
+{
+	int n = -1;
+	if (!d->job) return -1;
+	pthread_mutex_lock(&d->job->mu);
+	n = d->job->res[ch];
+	pthread_mutex_unlock(&d->job->mu);
+	return n;
+}
+
+static int chapter_start(rr_doc *d, int ch)
+{
+	int i, at = d->anchor_at;
+	if (ch >= d->anchor_ch)
+		for (i = d->anchor_ch; i < ch; i++) at += d->cnt[i];
+	else
+		for (i = ch; i < d->anchor_ch; i++) at -= d->cnt[i];
+	return at;
+}
+
+static int total_pages(rr_doc *d)
+{
+	int i, n = d->anchor_at;
+	for (i = d->anchor_ch; i < d->nch; i++) n += d->cnt[i];
+	return n > 0 ? n : 1;
+}
+
+/* Lays chapter ch out (if it is not exact yet) to know its page count. */
+static void make_exact(rr_doc *d, int ch)
+{
+	int n;
+	if (d->exact[ch]) return;
+	n = job_peek(d, ch);
+	if (n < 0) n = fz_count_chapter_pages(d->ctx, d->doc, ch);
+	d->cnt[ch] = n > 0 ? n : 1;
+	d->exact[ch] = 1;
+}
+
+/* Page number -> chapter and page in it, in the current numbering. Pages before chapter 0's
+ * first page (an estimate was too high) are its first page. */
+static fz_location map_page(rr_doc *d, int page)
+{
+	int ch, at = chapter_start(d, 0);
+	if (page < at) return fz_make_location(0, 0);
+	for (ch = 0; ch < d->nch; ch++) {
+		if (page < at + d->cnt[ch]) return fz_make_location(ch, page - at);
+		at += d->cnt[ch];
+	}
+	return fz_make_location(d->nch - 1, d->cnt[d->nch - 1] - 1);
+}
+
+static int page_number(rr_doc *d, fz_location loc)
+{
+	int pg = loc.page;
+	if (loc.chapter < 0) return -1;
+	if (loc.chapter >= d->nch) return total_pages(d) - 1;
+	if (pg >= d->cnt[loc.chapter]) pg = d->cnt[loc.chapter] - 1;
+	if (pg < 0) pg = 0;
+	pg += chapter_start(d, loc.chapter);
+	return pg < 0 ? 0 : pg;
+}
+
+/* The chapter and page that page number `page` shows, with that chapter made exact. With the
+ * anchor rule a chapter after the anchor keeps its first page number and one before it keeps
+ * its last, so the page number stays put and is only clamped into the chapter (an estimate
+ * that was too high). *page is updated to the clamped number. */
+static fz_location settle_loc(rr_doc *d, int *page)
+{
+	fz_location loc = map_page(d, *page);
+	int start;
+	make_exact(d, loc.chapter);
+	start = chapter_start(d, loc.chapter);
+	if (*page < start) *page = start;
+	if (*page >= start + d->cnt[loc.chapter]) *page = start + d->cnt[loc.chapter] - 1;
+	if (*page < 0) *page = 0;
+	loc.page = *page - start;
+	if (loc.page < 0) loc.page = 0;
+	return loc;
+}
+
+/* Loads `page` (any document); a reflowable book's chapter is laid out first. */
+static fz_page *load_page(rr_doc *d, int page)
+{
+	fz_location loc;
+	if (!d->reflowable || d->nch == 0) return fz_load_page(d->ctx, d->doc, page);
+	if (fz_count_chapters(d->ctx, d->doc) < 1)
+		fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "the book has no pages");
+	loc = settle_loc(d, &page);
+	return fz_load_chapter_page(d->ctx, d->doc, loc.chapter, loc.page);
+}
+
+static void free_pages(rr_doc *d)
+{
+	job_stop(d);
+	free(d->cnt); free(d->exact); free(d->old_cnt);
+	d->cnt = NULL; d->exact = NULL; d->old_cnt = NULL;
+	d->nch = 0;
+}
+
+/* The CSS (user style sheet) comes from Rust; `hyphenate` turns on soft hyphens. `preset`
+ * (n counts, one per chapter, from an earlier run with the same settings) makes every chapter
+ * exact at once; pass NULL/0 if there is none. Nothing is laid out here: rr_focus() lays out the
+ * chapter being read and starts counting the others. */
+int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_pt, const char *user_css, int hyphenate,
+              const int *preset, int npreset)
 {
 	char key[sizeof d->css];
 	float k = 72.0f / (float)(dpi ? dpi : 150);
 	d->err[0] = 0;
 	if (!d->reflowable) return 0;
 	snprintf(key, sizeof key, "%c%s", hyphenate ? 'H' : 'h', user_css ? user_css : "");
+	job_stop(d);
 	fz_try(d->ctx)
 	{
+		int i, n, was_exact = 1;
 		fz_set_use_document_css(d->ctx, 1);
 		fz_set_user_css(d->ctx, key + 1);
 		/* MuPDF caches each parsed chapter in the store keyed only by document and
@@ -311,6 +593,7 @@ int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_
 			rr_hyph_on = hyphenate;
 			if (!d->epub) {
 				/* Not EPUB: the style sheet is read when the document is parsed. */
+				free_pages(d);
 				fz_drop_document(d->ctx, d->doc);
 				d->doc = NULL;
 				if (open_source(d) != 0) {
@@ -319,8 +602,37 @@ int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_
 			}
 		}
 		rr_hyph_on = hyphenate;
-		fz_layout_document(d->ctx, d->doc, (float)w_px * k, (float)h_px * k, font_pt);
-		d->pages = fz_count_pages(d->ctx, d->doc);
+		d->hyph = hyphenate;
+		d->lw = (float)w_px * k; d->lh = (float)h_px * k; d->lem = font_pt;
+		fz_layout_document(d->ctx, d->doc, d->lw, d->lh, d->lem);
+		n = fz_count_chapters(d->ctx, d->doc);
+		if (n < 1) n = 1;
+		/* The finished counts of this layout become the next one's estimates. */
+		if (d->nch == n) {
+			for (i = 0; i < n; i++) was_exact &= d->exact[i];
+			if (was_exact) {
+				free(d->old_cnt);
+				d->old_cnt = d->cnt;
+				d->cnt = NULL;
+			}
+		} else {
+			free_pages(d);
+		}
+		free(d->cnt); free(d->exact);
+		d->cnt = calloc((size_t)n, sizeof(int));
+		d->exact = calloc((size_t)n, 1);
+		if (!d->cnt || !d->exact) fz_throw(d->ctx, FZ_ERROR_SYSTEM, "out of memory");
+		d->nch = n;
+		for (i = 0; i < n; i++) d->cnt[i] = 1;
+		if (preset && npreset == n) {
+			for (i = 0; i < n; i++) { d->cnt[i] = preset[i] > 0 ? preset[i] : 1; d->exact[i] = 1; }
+		} else if (n == 1) {
+			make_exact(d, 0);
+		}
+		d->anchor_ch = 0; d->anchor_at = 0;
+		d->focused = 0;
+		d->numbering++;
+		d->pages = total_pages(d);
 	}
 	fz_catch(d->ctx)
 	{
@@ -330,7 +642,177 @@ int rr_layout(rr_doc *d, unsigned w_px, unsigned h_px, unsigned dpi, float font_
 	return 0;
 }
 
-int rr_page_count(rr_doc *d) { return d->pages; }
+/* Sets the reading place after a layout or a jump: lays chapter `ch` out, makes it the anchor
+ * and, the first time after a layout, estimates the other chapters and starts the counter.
+ * Returns the page that holds `page_in` of `ch` (or the offset in it when page_in < 0), or -1. */
+int rr_focus(rr_doc *d, int ch, int page_in, double offset)
+{
+	int page = -1;
+	d->err[0] = 0;
+	if (!d->reflowable) return page_in < 0 ? 0 : page_in;
+	if (d->nch == 0) return -1;
+	if (ch < 0) ch = 0;
+	if (ch >= d->nch) { ch = d->nch - 1; offset = 1.0; page_in = -1; }
+	fz_var(page); fz_var(ch); fz_var(page_in); fz_var(offset);
+	fz_try(d->ctx)
+	{
+		int i, pg, start = chapter_start(d, ch);
+		make_exact(d, ch);
+		if (!d->focused) {
+			/* Estimates: the last layout's counts scaled by how this chapter changed; on a
+			 * first layout, the chapters' sizes against this one's. */
+			int done = 0;
+			if (d->old_cnt && d->old_cnt[ch] > 0) {
+				double r = (double)d->cnt[ch] / d->old_cnt[ch];
+				for (i = 0; i < d->nch; i++)
+					if (!d->exact[i]) { d->cnt[i] = (int)(d->old_cnt[i] * r + 0.5); if (d->cnt[i] < 1) d->cnt[i] = 1; }
+				done = 1;
+			}
+			if (!done && d->epub) {
+				int *sz = calloc((size_t)d->nch, sizeof(int));
+				if (sz) {
+					rr_epub_chapter_sizes(d->ctx, d->doc, sz, d->nch);
+					if (sz[ch] > 0) {
+						double r = (double)d->cnt[ch] / sz[ch];
+						for (i = 0; i < d->nch; i++)
+							if (!d->exact[i]) { d->cnt[i] = (int)(sz[i] * r + 0.5); if (d->cnt[i] < 1) d->cnt[i] = 1; }
+						done = 1;
+					}
+					free(sz);
+				}
+			}
+			if (!done)
+				for (i = 0; i < d->nch; i++)
+					if (!d->exact[i]) d->cnt[i] = d->cnt[ch];
+			/* Number from chapter 0 with these estimates. */
+			d->anchor_ch = 0; d->anchor_at = 0;
+			start = chapter_start(d, ch);
+			d->focused = 1;
+			d->numbering++;
+			job_start(d, ch);
+		}
+		d->anchor_ch = ch;
+		d->anchor_at = start;
+		pg = page_in >= 0 ? page_in : (int)floor(offset * d->cnt[ch] + 1e-6);
+		if (pg >= d->cnt[ch]) pg = d->cnt[ch] - 1;
+		if (pg < 0) pg = 0;
+		page = start + pg;
+		if (page < 0) {
+			/* Estimates before ch were too high: renumber from here. */
+			d->anchor_at -= page;
+			page = 0;
+			d->numbering++;
+		}
+		d->pages = total_pages(d);
+	}
+	fz_catch(d->ctx) { set_err(d, fz_caught_message(d->ctx)); page = -1; }
+	return page;
+}
+
+/* Before showing `page`: its chapter is laid out and the number clamped into it (see
+ * settle_loc). `jump` (not a page turn): the numbering is anchored at that chapter first, so
+ * the pages around it keep their numbers. Returns the page to show, or -1. */
+int rr_settle(rr_doc *d, int page, int jump)
+{
+	d->err[0] = 0;
+	if (!d->reflowable || d->nch == 0) return page;
+	fz_var(page);
+	fz_try(d->ctx)
+	{
+		if (jump) {
+			fz_location loc = map_page(d, page);
+			d->anchor_at = chapter_start(d, loc.chapter);
+			d->anchor_ch = loc.chapter;
+		}
+		{
+			int changed_from = chapter_start(d, 0);
+			settle_loc(d, &page);
+			int shift = 0;
+			if (chapter_start(d, 0) < 0) {
+				/* Chapters before the anchor are longer than estimated: number from 0 again
+				 * (every page from the anchor on moves up). */
+				shift = -chapter_start(d, 0);
+				d->anchor_at += shift;
+				page += shift;
+			}
+			if (shift || chapter_start(d, 0) != changed_from) d->numbering++;
+		}
+		d->pages = total_pages(d);
+	}
+	fz_catch(d->ctx) { set_err(d, fz_caught_message(d->ctx)); page = -1; }
+	return page;
+}
+
+/* Lays out every chapter now (no thread): exact numbering from chapter 0, as MuPDF's own. */
+int rr_count_all(rr_doc *d)
+{
+	int rc = 0;
+	d->err[0] = 0;
+	if (!d->reflowable || d->nch == 0) return 0;
+	job_stop(d);
+	fz_try(d->ctx)
+	{
+		int i;
+		for (i = 0; i < d->nch; i++) make_exact(d, i);
+		d->anchor_ch = 0; d->anchor_at = 0;
+		d->focused = 1;
+		d->numbering++;
+		d->pages = total_pages(d);
+	}
+	fz_catch(d->ctx) { set_err(d, fz_caught_message(d->ctx)); rc = -1; }
+	return rc;
+}
+
+/* 1 while the counter has not been taken in by rr_refine() yet. */
+int rr_pending(rr_doc *d) { return d->job != NULL; }
+
+/* Takes the counter's results once it is done: every chapter exact, numbered from chapter 0.
+ * Returns 1 if the numbering changed (the caller finds its page again by location), else 0. */
+int rr_refine(rr_doc *d)
+{
+	int i, done, failed, changed = 0;
+	if (!d->job) return 0;
+	pthread_mutex_lock(&d->job->mu);
+	done = d->job->done;
+	failed = d->job->failed;
+	if (done && !failed)
+		for (i = 0; i < d->nch; i++)
+			if (!d->exact[i] && d->job->res[i] > 0) {
+				changed |= d->cnt[i] != d->job->res[i];
+				d->cnt[i] = d->job->res[i];
+				d->exact[i] = 1;
+			}
+	pthread_mutex_unlock(&d->job->mu);
+	if (!done) return 0;
+	job_stop(d);
+	if (failed) {
+		/* Count the rest here, as MuPDF would have. */
+		fz_try(d->ctx)
+			for (i = 0; i < d->nch; i++)
+				if (!d->exact[i]) { int was = d->cnt[i]; make_exact(d, i); changed |= was != d->cnt[i]; }
+		fz_catch(d->ctx) { set_err(d, fz_caught_message(d->ctx)); }
+	}
+	changed |= chapter_start(d, 0) != 0;
+	if (changed) d->numbering++;
+	d->anchor_ch = 0; d->anchor_at = 0;
+	d->pages = total_pages(d);
+	return changed;
+}
+
+/* The exact page count of every chapter, when all are exact: returns the number of chapters
+ * (and fills up to max of them), or 0 while some are estimates. */
+int rr_chapter_counts(rr_doc *d, int *out, int max)
+{
+	int i;
+	if (!d->reflowable || d->nch == 0) return 0;
+	for (i = 0; i < d->nch; i++) if (!d->exact[i]) return 0;
+	for (i = 0; i < d->nch && i < max; i++) out[i] = d->cnt[i];
+	return d->nch;
+}
+
+unsigned rr_numbering(rr_doc *d) { return d->numbering; }
+
+int rr_page_count(rr_doc *d) { return d->reflowable && d->nch ? total_pages(d) : d->pages; }
 
 /* The transform that fits `bounds` inside w x h; also gives the pixmap size and offset. */
 static fz_matrix fit(fz_rect b, unsigned w, unsigned h, int *iw, int *ih, int *ox, int *oy)
@@ -364,7 +846,7 @@ int rr_render(rr_doc *d, int page, unsigned w, unsigned h, unsigned char *out)
 		fz_rect b;
 		int iw, ih, ox, oy;
 		fz_matrix m;
-		pg = fz_load_page(d->ctx, d->doc, page);
+		pg = load_page(d, page);
 		b = fz_bound_page(d->ctx, pg);
 		m = fit(b, w, h, &iw, &ih, &ox, &oy);
 		pix = fz_new_pixmap(d->ctx, fz_device_gray(d->ctx), iw, ih, NULL, 0);
@@ -395,10 +877,26 @@ int rr_render(rr_doc *d, int page, unsigned w, unsigned h, unsigned char *out)
 static int resolve_page(rr_doc *d, fz_outline *o)
 {
 	fz_location loc = o->page;
-	if (loc.chapter < 0 && o->uri)
-		loc = fz_resolve_link(d->ctx, d->doc, o->uri, NULL, NULL);
+	if (loc.chapter < 0 && o->uri) {
+		/* A #fragment target needs its chapter laid out: until the chapter is exact, its
+		 * first page stands in (resolving the file name alone lays nothing out). */
+		const char *hash = strchr(o->uri, '#');
+		if (hash && d->reflowable && d->nch) {
+			char base[2048];
+			size_t n = (size_t)(hash - o->uri);
+			if (n >= sizeof base) n = sizeof base - 1;
+			memcpy(base, o->uri, n);
+			base[n] = 0;
+			loc = fz_resolve_link(d->ctx, d->doc, base, NULL, NULL);
+			if (loc.chapter >= 0 && loc.chapter < d->nch && d->exact[loc.chapter])
+				loc = fz_resolve_link(d->ctx, d->doc, o->uri, NULL, NULL);
+		} else
+			loc = fz_resolve_link(d->ctx, d->doc, o->uri, NULL, NULL);
+	}
 	if (loc.chapter < 0 || loc.page < 0)
 		return -1;
+	if (d->reflowable && d->nch)
+		return page_number(d, loc);
 	return fz_page_number_from_location(d->ctx, d->doc, loc);
 }
 
@@ -437,19 +935,35 @@ int rr_location(rr_doc *d, int page, int *chapter, int *page_in_chapter, int *ch
 	d->err[0] = 0;
 	fz_try(d->ctx)
 	{
-		fz_location loc = fz_location_from_page_number(d->ctx, d->doc, page);
-		*chapter = loc.chapter;
-		*page_in_chapter = loc.page;
-		*chapter_pages = fz_count_chapter_pages(d->ctx, d->doc, loc.chapter);
+		if (d->reflowable && d->nch) {
+			fz_location loc = settle_loc(d, &page);
+			*chapter = loc.chapter;
+			*page_in_chapter = loc.page;
+			*chapter_pages = d->cnt[loc.chapter];
+		} else {
+			fz_location loc = fz_location_from_page_number(d->ctx, d->doc, page);
+			*chapter = loc.chapter;
+			*page_in_chapter = loc.page;
+			*chapter_pages = fz_count_chapter_pages(d->ctx, d->doc, loc.chapter);
+		}
 	}
 	fz_catch(d->ctx) { set_err(d, fz_caught_message(d->ctx)); rc = -1; }
 	return rc;
 }
 
+/* The page at `offset` (0..1) through `chapter`, in the current numbering. Lays nothing out: in
+ * a chapter that is still an estimate the page is estimated too. */
 int rr_page_of(rr_doc *d, int chapter, double offset)
 {
 	int page = -1;
 	d->err[0] = 0;
+	if (d->reflowable && d->nch) {
+		int n;
+		if (chapter >= d->nch) { chapter = d->nch - 1; offset = 1.0; }
+		if (chapter < 0) chapter = 0;
+		n = d->cnt[chapter];
+		return page_number(d, fz_make_location(chapter, (int)floor(offset * n + 1e-6)));
+	}
 	fz_var(page); fz_var(chapter); fz_var(offset);
 	fz_try(d->ctx)
 	{
@@ -457,7 +971,7 @@ int rr_page_of(rr_doc *d, int chapter, double offset)
 		if (chapter >= chapters) { chapter = chapters - 1; offset = 1.0; }
 		if (chapter < 0) chapter = 0;
 		int n = fz_count_chapter_pages(d->ctx, d->doc, chapter);
-		int p = (int)floor(offset * n);
+		int p = (int)floor(offset * n + 1e-6);
 		if (p >= n) p = n - 1;
 		if (p < 0) p = 0;
 		page = fz_page_number_from_location(d->ctx, d->doc, fz_make_location(chapter, p));
@@ -478,7 +992,7 @@ int rr_search(rr_doc *d, int page, const char *needle, unsigned w, unsigned h, i
 	fz_try(d->ctx)
 	{
 		int iw, ih, ox, oy;
-		pg = fz_load_page(d->ctx, d->doc, page);
+		pg = load_page(d, page);
 		fz_matrix m = fit(fz_bound_page(d->ctx, pg), w, h, &iw, &ih, &ox, &oy);
 		n = fz_search_page(d->ctx, pg, needle, marks, quads, max_rects);
 		for (int i = 0; i < n; i++) {
@@ -572,7 +1086,7 @@ int rr_page_bounds(rr_doc *d, int page, float *out)
 	fz_try(d->ctx)
 	{
 		fz_rect b;
-		pg = fz_load_page(d->ctx, d->doc, page);
+		pg = load_page(d, page);
 		b = fz_bound_page(d->ctx, pg);
 		out[0] = b.x0; out[1] = b.y0; out[2] = b.x1; out[3] = b.y1;
 	}
@@ -592,7 +1106,7 @@ int rr_words(rr_doc *d, int page, unsigned w, unsigned h, rr_word_cb cb, void *u
 	{
 		int iw, ih, ox, oy;
 		fz_stext_block *b;
-		pg = fz_load_page(d->ctx, d->doc, page);
+		pg = load_page(d, page);
 		fz_matrix m = fit(fz_bound_page(d->ctx, pg), w, h, &iw, &ih, &ox, &oy);
 		st = fz_new_stext_page_from_page(d->ctx, pg, NULL);
 		for (b = st->first_block; b; b = b->next) {
@@ -638,7 +1152,7 @@ int rr_links(rr_doc *d, int page, unsigned w, unsigned h, rr_link_cb cb, void *u
 	{
 		int iw, ih, ox, oy;
 		fz_link *l;
-		pg = fz_load_page(d->ctx, d->doc, page);
+		pg = load_page(d, page);
 		fz_matrix m = fit(fz_bound_page(d->ctx, pg), w, h, &iw, &ih, &ox, &oy);
 		links = fz_load_links(d->ctx, pg);
 		for (l = links; l; l = l->next) {
@@ -651,10 +1165,10 @@ int rr_links(rr_doc *d, int page, unsigned w, unsigned h, rr_link_cb cb, void *u
 				{
 					fz_link_dest dest = fz_resolve_link_dest(d->ctx, d->doc, l->uri);
 					if (dest.loc.chapter >= 0 && dest.loc.page >= 0) {
-						tpage = fz_page_number_from_location(d->ctx, d->doc, dest.loc);
+						tpage = d->reflowable && d->nch ? page_number(d, dest.loc) : fz_page_number_from_location(d->ctx, d->doc, dest.loc);
 						if (tpage >= 0 && (dest.type == FZ_LINK_DEST_XYZ || dest.type == FZ_LINK_DEST_FIT_H ||
 						                   dest.type == FZ_LINK_DEST_FIT_BH || dest.type == FZ_LINK_DEST_FIT_R)) {
-							fz_page *tp = fz_load_page(d->ctx, d->doc, tpage);
+							fz_page *tp = load_page(d, tpage);
 							fz_rect tb = fz_bound_page(d->ctx, tp);
 							fz_drop_page(d->ctx, tp);
 							if (tb.y1 > tb.y0 && dest.y == dest.y) {
@@ -695,7 +1209,7 @@ int rr_text_from(rr_doc *d, int page, float y_frac, int max_chars, char *buf, si
 		float ytop;
 		int started = 0, chars = 0, done = 0, words_in_block;
 		fz_stext_block *b;
-		pg = fz_load_page(d->ctx, d->doc, page);
+		pg = load_page(d, page);
 		bd = fz_bound_page(d->ctx, pg);
 		ytop = bd.y0 + y_frac * (bd.y1 - bd.y0);
 		st = fz_new_stext_page_from_page(d->ctx, pg, NULL);
@@ -754,7 +1268,7 @@ int rr_content_bbox(rr_doc *d, int page, float *out)
 		int iw, ih, x, y, x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
 		unsigned char *src;
 		int stride;
-		pg = fz_load_page(d->ctx, d->doc, page);
+		pg = load_page(d, page);
 		b = fz_bound_page(d->ctx, pg);
 		s = 400.0f / fmaxf(b.x1 - b.x0, b.y1 - b.y0);
 		iw = (int)((b.x1 - b.x0) * s + 0.5f); if (iw < 1) iw = 1;
@@ -809,7 +1323,7 @@ int rr_render_region(rr_doc *d, int page, float rx0, float ry0, float rx1, float
 		if (!fz_is_empty_irect(clip)) {
 			unsigned char *src;
 			int stride, y;
-			pg = fz_load_page(d->ctx, d->doc, page);
+			pg = load_page(d, page);
 			pix = fz_new_pixmap(d->ctx, fz_device_gray(d->ctx), (int)w, (int)h, NULL, 0);
 			fz_clear_pixmap_with_value(d->ctx, pix, 255);
 			dev = fz_new_draw_device_with_bbox(d->ctx, m, pix, &clip);

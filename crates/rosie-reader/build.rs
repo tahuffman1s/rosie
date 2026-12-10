@@ -46,6 +46,7 @@ fn main() {
     }
 
     patch_hyphenation(&src);
+    patch_epub(&src);
 
     let cc = cc::Build::new().get_compiler();
     let cxx = cc::Build::new().cpp(true).get_compiler();
@@ -166,6 +167,48 @@ fn patch_hyphenation(src: &Path) {
     let mut t = text.replacen(a, &a2, 1).replacen(b, &b2, 1);
     let marker = "static void generate_text(";
     t = t.replacen(marker, &format!("extern __thread int rr_hyph_on;\nextern int rr_hyphenate_word(const char *, size_t, char *, size_t);\n\n{marker}"), 1);
+    fs::write(&file, t).unwrap();
+}
+
+/// MuPDF's EPUB handler: `epub_layout` compared the user style sheet's checksum with the one
+/// from when the book was opened and never stored the new one, so a style change and its undo
+/// (bold on, bold off) left page counts from the other style in use. Also adds
+/// `rr_epub_chapter_sizes` (the shim's page estimates on a first layout).
+fn patch_epub(src: &Path) {
+    let file = src.join("source/html/epub-doc.c");
+    let text = fs::read_to_string(&file).unwrap();
+    if text.contains("rr_epub_chapter_sizes") {
+        return;
+    }
+    let a = "\tdoc->layout_w = w;\n\tdoc->layout_h = h;\n\tdoc->layout_em = em;\n\n\tif (doc->accel == NULL)\n";
+    assert!(text.matches(a).count() == 1, "MuPDF epub-doc.c changed: update patch_epub");
+    let b = "\tdoc->layout_w = w;\n\tdoc->layout_h = h;\n\tdoc->layout_em = em;\n\tdoc->css_sum = css_sum;\n\n\tif (doc->accel == NULL)\n";
+    let mut t = text.replacen(a, b, 1);
+    t.push_str(
+        "\n/* rosie: uncompressed size of each spine item (0 if unreadable), for page estimates. */\n\
+         void rr_epub_chapter_sizes(fz_context *ctx, fz_document *doc_, int *out, int n);\n\
+         void rr_epub_chapter_sizes(fz_context *ctx, fz_document *doc_, int *out, int n)\n\
+         {\n\
+         \tepub_document *doc = (epub_document *)doc_;\n\
+         \tepub_chapter *ch;\n\
+         \tint i;\n\
+         \tfor (i = 0, ch = doc->spine; ch && i < n; ch = ch->next, i++)\n\
+         \t{\n\
+         \t\tfz_buffer *buf = NULL;\n\
+         \t\tfz_var(buf);\n\
+         \t\tout[i] = 0;\n\
+         \t\tfz_try(ctx)\n\
+         \t\t{\n\
+         \t\t\tbuf = fz_read_archive_entry(ctx, doc->zip, ch->path);\n\
+         \t\t\tout[i] = (int)fz_buffer_storage(ctx, buf, NULL);\n\
+         \t\t}\n\
+         \t\tfz_always(ctx)\n\
+         \t\t\tfz_drop_buffer(ctx, buf);\n\
+         \t\tfz_catch(ctx)\n\
+         \t\t\tout[i] = 0;\n\
+         \t}\n\
+         }\n",
+    );
     fs::write(&file, t).unwrap();
 }
 

@@ -186,7 +186,8 @@ impl Document {
         backend!(self, b => b.is_reflowable())
     }
 
-    /// Lays the book out again with new settings. Pages change; Locations don't.
+    /// Lays the book out again with new settings, every page counted now. Pages change;
+    /// Locations don't.
     pub fn relayout(&mut self, reflow: &Reflow) -> Result<()> {
         match &mut self.inner {
             Backend::Mupdf(b) => b.relayout(reflow),
@@ -194,8 +195,73 @@ impl Document {
         }
     }
 
+    /// Opens a book for reading at `at` (None: the start) and returns it with the page to show.
+    /// Unlike `open`, only the chapter at `at` is laid out: the other chapters' page counts are
+    /// estimated (or come from the page-count cache) and counted on a background thread; call
+    /// `refine` until `pending` is false. Use `settle` before showing a page.
+    pub fn open_at(path: &Path, reflow: &Reflow, at: Option<&Location>) -> Result<(Document, usize)> {
+        if djvu::is_djvu(path) {
+            let d = Document { inner: Backend::Djvu(djvu::Inner::open(path)?) };
+            let p = at.and_then(|l| d.page_of(l).ok()).unwrap_or(0);
+            return Ok((d, p));
+        }
+        let mut inner = imp::Inner::open_lazy(path, reflow)?;
+        let p = inner.focus(at.unwrap_or(&Location { chapter: 0, offset: 0.0 }))?;
+        Ok((Document { inner: Backend::Mupdf(inner) }, p))
+    }
+
+    /// Lays the book out again with new settings and returns the page that holds `at`. Like
+    /// `open_at`, only that chapter is laid out now.
+    pub fn relayout_at(&mut self, reflow: &Reflow, at: &Location) -> Result<usize> {
+        match &mut self.inner {
+            Backend::Mupdf(b) => {
+                b.layout(reflow)?;
+                b.focus(at)
+            }
+            Backend::Djvu(b) => b.page_of(at),
+        }
+    }
+
+    /// The page to show for `page`: lays its chapter out and clamps the number into it (a
+    /// chapter's page count may have been an estimate). `jump`: not a page turn but a jump
+    /// (contents, link, search); the pages around it then keep their numbers.
+    pub fn settle(&mut self, page: usize, jump: bool) -> usize {
+        match &mut self.inner {
+            Backend::Mupdf(b) => b.settle(page, jump),
+            Backend::Djvu(b) => page.min(b.page_count().saturating_sub(1)),
+        }
+    }
+
+    /// True while page counts are still being worked out in the background (`open_at`,
+    /// `relayout_at`).
+    pub fn pending(&self) -> bool {
+        match &self.inner {
+            Backend::Mupdf(b) => b.pending(),
+            Backend::Djvu(_) => false,
+        }
+    }
+
+    /// Takes in the background page counts once all are done. `Some(new)`: the page numbers
+    /// changed, and `page` (in the old numbering) is page `new` now. Also refresh `toc`.
+    pub fn refine(&mut self, page: usize) -> Option<usize> {
+        match &mut self.inner {
+            Backend::Mupdf(b) => b.refine(page),
+            Backend::Djvu(_) => None,
+        }
+    }
+
     pub fn page_count(&self) -> usize {
         backend!(self, b => b.page_count())
+    }
+
+    /// Changes whenever the page numbers change (a relayout, background counts taken in, a
+    /// renumbering in `settle`): page numbers kept from before, a page rendered ahead or the
+    /// contents' pages, are stale then.
+    pub fn numbering(&self) -> u32 {
+        match &self.inner {
+            Backend::Mupdf(b) => b.numbering(),
+            Backend::Djvu(_) => 0,
+        }
     }
 
     /// Renders a page fit inside `width` x `height` (aspect kept, centered on white).
@@ -252,6 +318,8 @@ impl Document {
 }
 
 mod css;
+mod pagecache;
+pub use pagecache::set_page_cache_dir;
 mod djvu;
 mod imp;
 mod view;

@@ -243,6 +243,7 @@ impl App {
         let (w, h) = p.display.size();
         let (b, wm) = p.light.as_ref().map(|l| l.get()).unwrap_or((60, 40));
         let paths = p.system.paths();
+        rosie_reader::set_page_cache_dir(Some(paths.data.join("cache/pages")));
         let lib = open_library(&paths, crate::sd::initial_sources(p));
         let prefs = if sim { crate::prefs::Prefs::load(&paths.data.join("sim")) } else { crate::prefs::Prefs::load(&paths.data) };
         let mut text = Text::new();
@@ -973,12 +974,13 @@ impl App {
             || crate::apps::wants_tick(self)
             || crate::readx::wants_tick(self)
             || crate::index::wants_tick(self)
+            || crate::screens::reader::wants_tick(self)
     }
 
     /// Let every feature look at its background work; redraw once if any asks.
     pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
         let mut change: Option<Change> = None;
-        for f in [crate::usb::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick] {
+        for f in [crate::usb::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick, crate::screens::reader::tick] {
             if let Some(c) = f(self, p)? {
                 change = Some(match change {
                     Some(Change::Screen) | None => c,

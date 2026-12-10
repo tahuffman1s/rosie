@@ -28,8 +28,17 @@ extern "C" {
         font_pt: c_float,
         user_css: *const c_char,
         hyphenate: c_int,
+        preset: *const c_int,
+        npreset: c_int,
     ) -> c_int;
+    fn rr_focus(d: *mut RrDoc, chapter: c_int, page_in: c_int, offset: c_double) -> c_int;
+    fn rr_settle(d: *mut RrDoc, page: c_int, jump: c_int) -> c_int;
+    fn rr_count_all(d: *mut RrDoc) -> c_int;
+    fn rr_pending(d: *mut RrDoc) -> c_int;
+    fn rr_refine(d: *mut RrDoc) -> c_int;
+    fn rr_chapter_counts(d: *mut RrDoc, out: *mut c_int, max: c_int) -> c_int;
     fn rr_page_count(d: *mut RrDoc) -> c_int;
+    fn rr_numbering(d: *mut RrDoc) -> std::ffi::c_uint;
     fn rr_render(d: *mut RrDoc, page: c_int, w: c_uint, h: c_uint, out: *mut u8) -> c_int;
     fn rr_toc(d: *mut RrDoc, cb: TocCb, user: *mut c_void) -> c_int;
     fn rr_location(d: *mut RrDoc, page: c_int, chapter: *mut c_int, page_in: *mut c_int, chapter_pages: *mut c_int) -> c_int;
@@ -41,8 +50,12 @@ extern "C" {
 pub struct Inner {
     // A raw pointer keeps this `!Send` and `!Sync`, as the contract wants.
     d: *mut RrDoc,
-    pages: usize,
     reflowable: bool,
+    /// The book file, for the page-count cache (None: opened from memory only).
+    source: Option<std::path::PathBuf>,
+    /// The page-count cache entry for the current layout, and whether it is written.
+    cache: Option<std::path::PathBuf>,
+    cached: bool,
     /// Metadata MuPDF does not provide (MOBI EXTH, RTF info); wins over MuPDF's.
     extra: Meta,
 }
@@ -102,6 +115,10 @@ fn cstr(s: &str) -> CString {
 
 impl Inner {
     pub fn open(path: &Path, reflow: &Reflow) -> Result<Inner> {
+        Inner::open_with(path, reflow, false)
+    }
+
+    fn open_with(path: &Path, reflow: &Reflow, lazy: bool) -> Result<Inner> {
         let p = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Open("path contains NUL".into()))?;
         let mut head = [0u8; 70];
         let n = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).map_err(|e| Error::Open(e.to_string()))?;
@@ -116,7 +133,8 @@ impl Inner {
                     match kf8::to_epub(&data) {
                         Ok(book) => {
                             let mut inner = Inner::from_mem(&book.epub, "epub", book.meta)?;
-                            inner.relayout(reflow).map_err(open_err)?;
+                            inner.source = Some(path.to_path_buf());
+                            inner.first_layout(reflow, lazy).map_err(open_err)?;
                             return Ok(inner);
                         }
                         Err(e) if probe == kf8::Probe::Only => return Err(e),
@@ -134,7 +152,8 @@ impl Inner {
                             inner.extra = m;
                         }
                     }
-                    inner.relayout(reflow).map_err(open_err)?;
+                    inner.source = Some(path.to_path_buf());
+                    inner.first_layout(reflow, lazy).map_err(open_err)?;
                     return Ok(inner);
                 }
                 Err(e) => {
@@ -145,6 +164,16 @@ impl Inner {
         Err(first_err.unwrap_or_else(|| Error::Open("unsupported format".into())))
     }
 
+    /// Like `open`, but nothing is laid out yet: call `focus`.
+    pub fn open_lazy(path: &Path, reflow: &Reflow) -> Result<Inner> {
+        Inner::open_with(path, reflow, true)
+    }
+
+    /// `relayout`, or with `lazy` only `layout` (the caller then calls `focus`).
+    fn first_layout(&mut self, r: &Reflow, lazy: bool) -> Result<()> {
+        if lazy { self.layout(r) } else { self.relayout(r) }
+    }
+
     pub(crate) fn from_mem(data: &[u8], magic: &str, extra: Meta) -> Result<Inner> {
         let mut err = [0 as c_char; 512];
         let m = CString::new(magic).unwrap();
@@ -153,7 +182,7 @@ impl Inner {
         if d.is_null() {
             return Err(Error::Open(err_string(&err)));
         }
-        Ok(Inner { d, pages: 0, reflowable: unsafe { rr_is_reflowable(d) } != 0, extra })
+        Ok(Inner { d, reflowable: unsafe { rr_is_reflowable(d) } != 0, source: None, cache: None, cached: false, extra })
     }
 
     fn try_open(p: &CString, path: &Path, plan: Plan) -> Result<Inner> {
@@ -186,7 +215,7 @@ impl Inner {
         if d.is_null() {
             return Err(Error::Open(err_string(&err)));
         }
-        Ok(Inner { d, pages: 0, reflowable: unsafe { rr_is_reflowable(d) } != 0, extra })
+        Ok(Inner { d, reflowable: unsafe { rr_is_reflowable(d) } != 0, source: None, cache: None, cached: false, extra })
     }
 
     /// The shim handle, for the reader-controls code in view.rs (same crate).
@@ -202,23 +231,106 @@ impl Inner {
         self.reflowable
     }
 
+    /// Lays the book out with `r`, every chapter counted now (exact page numbers at once).
     pub fn relayout(&mut self, r: &Reflow) -> Result<()> {
-        let css = cstr(&crate::css::user_css(r));
-        // SAFETY: d is live; css is NUL-terminated and outlives the call.
-        let rc = unsafe { rr_layout(self.d, r.width, r.height, r.dpi, r.font_size, css.as_ptr(), r.hyphenate as c_int) };
-        if rc != 0 {
+        self.layout(r)?;
+        if unsafe { rr_count_all(self.d) } != 0 {
             return Err(Error::Render(self.last_error()));
         }
-        self.pages = unsafe { rr_page_count(self.d) }.max(0) as usize;
+        self.store_counts();
         Ok(())
     }
 
+    /// Sets the layout without laying anything out (see `focus`). Page counts saved for these
+    /// settings and this file make every page number exact at once.
+    pub fn layout(&mut self, r: &Reflow) -> Result<()> {
+        let css = cstr(&crate::css::user_css(r));
+        self.cache = self.source.as_deref().and_then(|p| crate::pagecache::entry(p, r));
+        self.cached = false;
+        let preset = self.cache.as_deref().and_then(crate::pagecache::read).unwrap_or_default();
+        // SAFETY: d is live; css is NUL-terminated and outlives the call; preset holds its length.
+        let rc = unsafe {
+            rr_layout(self.d, r.width, r.height, r.dpi, r.font_size, css.as_ptr(), r.hyphenate as c_int, preset.as_ptr(), preset.len() as c_int)
+        };
+        if rc != 0 {
+            return Err(Error::Render(self.last_error()));
+        }
+        self.cached = !preset.is_empty() && unsafe { rr_chapter_counts(self.d, std::ptr::null_mut(), 0) } as usize == preset.len();
+        Ok(())
+    }
+
+    /// The reading place after `layout` or a jump: lays only its chapter out and returns its
+    /// page; the other chapters' pages are estimated and counted on a background thread.
+    pub fn focus(&mut self, loc: &Location) -> Result<usize> {
+        if !self.reflowable {
+            return self.page_of(loc);
+        }
+        let p = unsafe { rr_focus(self.d, loc.chapter.min(i32::MAX as u32) as c_int, -1, loc.offset.clamp(0.0, 1.0)) };
+        if p < 0 {
+            return Err(Error::Render(self.last_error()));
+        }
+        self.store_counts();
+        Ok(p as usize)
+    }
+
+    /// The page to show for `page` (after a page turn, or a jump when `jump`): its chapter is
+    /// laid out and the number clamped into it.
+    pub fn settle(&mut self, page: usize, jump: bool) -> usize {
+        let p = unsafe { rr_settle(self.d, page.min(i32::MAX as usize) as c_int, jump as c_int) };
+        if p < 0 { page.min(self.page_count().saturating_sub(1)) } else { p as usize }
+    }
+
+    /// True while chapters are still being counted in the background.
+    pub fn pending(&self) -> bool {
+        (unsafe { rr_pending(self.d) }) != 0
+    }
+
+    /// Takes in the background counts once they are complete. `Some(page)`: page numbers
+    /// changed, and `page` (in the old numbering) is now that page.
+    pub fn refine(&mut self, page: usize) -> Option<usize> {
+        if !self.pending() {
+            return None;
+        }
+        let loc = self.location(page).ok();
+        let changed = unsafe { rr_refine(self.d) } != 0;
+        if self.pending() {
+            return None;
+        }
+        self.store_counts();
+        if !changed {
+            return None;
+        }
+        let p = loc.and_then(|l| self.page_of(&l).ok()).unwrap_or(0);
+        Some(p)
+    }
+
+    /// Saves the exact page counts of this layout once they are all known.
+    fn store_counts(&mut self) {
+        if self.cached {
+            return;
+        }
+        let Some(path) = self.cache.clone() else { return };
+        let n = unsafe { rr_chapter_counts(self.d, std::ptr::null_mut(), 0) };
+        if n <= 0 {
+            return;
+        }
+        let mut v = vec![0 as c_int; n as usize];
+        if unsafe { rr_chapter_counts(self.d, v.as_mut_ptr(), n) } == n {
+            crate::pagecache::write(&path, &v);
+            self.cached = true;
+        }
+    }
+
     pub fn page_count(&self) -> usize {
-        self.pages
+        unsafe { rr_page_count(self.d) }.max(0) as usize
+    }
+
+    pub fn numbering(&self) -> u32 {
+        unsafe { rr_numbering(self.d) }
     }
 
     fn check(&self, page: usize) -> Result<()> {
-        if page < self.pages {
+        if page < self.page_count() {
             Ok(())
         } else {
             Err(Error::PageOutOfRange(page))
@@ -272,18 +384,19 @@ impl Inner {
     }
 
     pub fn page_of(&self, loc: &Location) -> Result<usize> {
-        if self.pages == 0 {
+        let pages = self.page_count();
+        if pages == 0 {
             return Err(Error::PageOutOfRange(0));
         }
         if !self.reflowable {
             let p = loc.offset.max(0.0) as usize;
-            return Ok(p.min(self.pages - 1));
+            return Ok(p.min(pages - 1));
         }
         let p = unsafe { rr_page_of(self.d, loc.chapter.min(i32::MAX as u32) as c_int, loc.offset.clamp(0.0, 1.0)) };
         if p < 0 {
             return Err(Error::Render(self.last_error()));
         }
-        Ok((p as usize).min(self.pages - 1))
+        Ok((p as usize).min(pages - 1))
     }
 
     pub fn search(&self, query: &str, from_page: usize, max_hits: usize, width: u32, height: u32) -> Result<Vec<SearchHit>> {
@@ -293,7 +406,7 @@ impl Inner {
         }
         let q = cstr(query);
         let mut buf = [0 as c_int; 4 * 128];
-        for page in from_page..self.pages {
+        for page in from_page..self.page_count() {
             if hits.len() >= max_hits {
                 break;
             }
