@@ -2,24 +2,32 @@
 //! optional `.syn`. Lookup is case-insensitive and falls back to simple English
 //! inflections ("walked", "boxes", "running").
 //!
-//! The index is read into memory when a dictionary is opened; entries are read from the
-//! data file on demand (dictzip: only the chunks that hold the entry).
-use flate2::read::DeflateDecoder;
+//! Opening streams the `.idx` once and keeps only a `Vec<u32>` of entry offsets (4 bytes
+//! per entry, not a `String` each). A lookup binary-searches the index *on disk* with
+//! small positioned reads, using StarDict's own order (ASCII case fold, then bytes). An
+//! index that is not in that order (some converters get it wrong) is handled with a sorted
+//! permutation of entry numbers (another 4 bytes per entry). Articles are read from the
+//! data file on demand (dictzip: only the chunks that hold the entry). A gzipped `.idx.gz`
+//! or `.syn.gz` is decompressed into memory instead.
+use flate2::{Decompress, FlushDecompress, Status};
+use std::cmp::Ordering;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-/// One dictionary on disk.
+/// One dictionary on disk. `Send + Sync`: open it on a thread and share it with `Arc`.
 pub struct Dictionary {
     /// `bookname` of the `.ifo`.
     pub name: String,
     ifo: PathBuf,
-    dict: PathBuf,
+    data: File,
     dz: Option<Dz>,
-    /// Entry table in file order: headword, offset, size.
-    words: Vec<(String, u64, u32)>,
-    /// Lowercase key (headword or synonym) to `words` index, sorted by key.
-    keys: Vec<(String, u32)>,
+    /// The `.idx`: entries are `headword\0 offset(4|8) size(4)`.
+    idx: Table,
+    /// The `.syn`: entries are `word\0 index(4)`.
+    syn: Option<Table>,
+    wide: bool,
     same_type: Option<String>,
 }
 
@@ -39,6 +47,14 @@ pub struct Definition {
     pub entries: Vec<Entry>,
 }
 
+/// What the `.ifo` alone says (see [`info`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info {
+    pub ifo: PathBuf,
+    pub name: String,
+    pub words: u32,
+}
+
 struct Dz {
     chunk_len: usize,
     /// Compressed start of each chunk (+ one past the end), from the file start.
@@ -49,45 +65,221 @@ fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// Where an index lives: a file read with positioned reads, or bytes (gzipped index).
+enum Source {
+    File(File),
+    Mem(Vec<u8>),
+}
+
+impl Source {
+    /// Reads up to `buf.len()` bytes at `off`; fewer only at the end.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Source::File(f) => {
+                let mut n = 0;
+                while n < buf.len() {
+                    match f.read_at(&mut buf[n..], off + n as u64) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(n)
+            }
+            Source::Mem(v) => {
+                let from = (off as usize).min(v.len());
+                let n = buf.len().min(v.len() - from);
+                buf[..n].copy_from_slice(&v[from..from + n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// A sorted list of `word\0 <tail bytes>` entries, addressed by their start offsets.
+struct Table {
+    src: Source,
+    /// Start of each entry, in file order.
+    offs: Vec<u32>,
+    /// `Some` only when the file is not in StarDict order: file indices in sorted order.
+    perm: Option<Vec<u32>>,
+    /// Bytes after the terminating NUL of a word.
+    tail: usize,
+}
+
+/// `g_ascii_strcasecmp`: bytewise, ASCII letters folded.
+fn fold_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+/// `stardict_strcmp`: the fold, then plain bytes as the tiebreak.
+fn stardict_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    fold_cmp(a, b).then_with(|| a.cmp(b))
+}
+
+/// Streams the entries once: start offsets, and whether they are in (folded) order.
+fn scan<R: BufRead>(mut r: R, tail: usize) -> io::Result<(Vec<u32>, bool)> {
+    let (mut offs, mut sorted) = (Vec::new(), true);
+    let (mut pos, mut word, mut prev, mut skip) = (0u64, Vec::new(), Vec::new(), vec![0u8; tail]);
+    loop {
+        word.clear();
+        if r.read_until(0, &mut word)? == 0 {
+            break;
+        }
+        if word.pop() != Some(0) {
+            return Err(bad("truncated index"));
+        }
+        r.read_exact(&mut skip).map_err(|_| bad("truncated index"))?;
+        if pos > u32::MAX as u64 || offs.len() >= u32::MAX as usize {
+            return Err(bad("index larger than 4 GiB"));
+        }
+        if !offs.is_empty() && fold_cmp(&prev, &word) == Ordering::Greater {
+            sorted = false;
+        }
+        offs.push(pos as u32);
+        pos += (word.len() + 1 + tail) as u64;
+        std::mem::swap(&mut prev, &mut word);
+    }
+    Ok((offs, sorted))
+}
+
+impl Table {
+    fn build(src: Source, tail: usize) -> io::Result<Table> {
+        let (offs, sorted) = match &src {
+            Source::File(f) => scan(BufReader::with_capacity(1 << 16, f), tail)?,
+            Source::Mem(v) => scan(&v[..], tail)?,
+        };
+        let mut t = Table { src, offs, perm: None, tail };
+        if !sorted {
+            // Not in StarDict order: sort the entry numbers by headword once (the words
+            // are read and dropped; only the permutation stays).
+            let mut v = Vec::with_capacity(t.offs.len());
+            for i in 0..t.offs.len() {
+                v.push((t.entry(i)?.0, i as u32));
+            }
+            v.sort_by(|a, b| stardict_cmp(&a.0, &b.0).then(a.1.cmp(&b.1)));
+            t.perm = Some(v.into_iter().map(|x| x.1).collect());
+        }
+        Ok(t)
+    }
+
+    fn len(&self) -> usize {
+        self.offs.len()
+    }
+
+    /// The word and the tail bytes of entry `i` (file order), by positioned reads.
+    fn entry(&self, i: usize) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let off = self.offs[i] as u64;
+        let mut cap = 256;
+        loop {
+            let mut buf = vec![0u8; cap];
+            let n = self.src.read_at(off, &mut buf)?;
+            buf.truncate(n);
+            if let Some(z) = buf.iter().position(|&c| c == 0) {
+                if z + 1 + self.tail <= n {
+                    let t = buf[z + 1..z + 1 + self.tail].to_vec();
+                    buf.truncate(z);
+                    return Ok((buf, t));
+                }
+            }
+            if n < cap {
+                return Err(bad("truncated index"));
+            }
+            cap *= 4;
+        }
+    }
+
+    /// File indices of the entries whose word equals `key` under the ASCII fold.
+    fn equal(&self, key: &[u8]) -> io::Result<Vec<usize>> {
+        let at = |k: usize| self.perm.as_ref().map_or(k, |p| p[k] as usize);
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fold_cmp(&self.entry(at(mid))?.0, key) == Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut out = Vec::new();
+        while lo < self.len() {
+            let i = at(lo);
+            if fold_cmp(&self.entry(i)?.0, key) != Ordering::Equal {
+                break;
+            }
+            out.push(i);
+            lo += 1;
+        }
+        Ok(out)
+    }
+}
+
+struct Ifo {
+    name: String,
+    same_type: Option<String>,
+    offset_bits: u32,
+    words: u32,
+}
+
+fn parse_ifo(ifo: &Path) -> io::Result<Ifo> {
+    let text = std::fs::read_to_string(ifo)?;
+    let mut lines = text.lines();
+    let magic = lines.next().unwrap_or("");
+    if !magic.starts_with("StarDict's dict ifo file") {
+        return Err(bad("not a StarDict .ifo"));
+    }
+    let mut r = Ifo { name: String::new(), same_type: None, offset_bits: 32, words: 0 };
+    for l in lines {
+        let Some((k, v)) = l.split_once('=') else { continue };
+        match k.trim() {
+            "bookname" => r.name = v.trim().to_string(),
+            "sametypesequence" => r.same_type = Some(v.trim().to_string()),
+            "idxoffsetbits" => r.offset_bits = v.trim().parse().unwrap_or(32),
+            "wordcount" => r.words = v.trim().parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if r.name.is_empty() {
+        r.name = ifo.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    }
+    Ok(r)
+}
+
+/// Reads only the `.ifo` of a dictionary: its name (`bookname`, else the file stem) and
+/// word count. Cheap; does not touch the index.
+pub fn info(ifo: &Path) -> io::Result<Info> {
+    let i = parse_ifo(ifo)?;
+    Ok(Info { ifo: ifo.to_path_buf(), name: i.name, words: i.words })
+}
+
+/// A table from `base.<ext>`, or from `base.<ext>.gz` (decompressed into memory).
+fn open_table(base: &Path, ext: &str, tail: usize, required: bool) -> io::Result<Option<Table>> {
+    match File::open(base.with_extension(ext)) {
+        Ok(f) => return Table::build(Source::File(f), tail).map(Some),
+        Err(e) if required && e.kind() != io::ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
+    match std::fs::read(base.with_extension(format!("{ext}.gz"))) {
+        Ok(gz) => {
+            let mut v = Vec::new();
+            flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut v)?;
+            Table::build(Source::Mem(v), tail).map(Some)
+        }
+        Err(e) if required => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 impl Dictionary {
     /// Opens the dictionary described by `ifo` (`name.ifo`; `name.idx`, `name.dict[.dz]`
-    /// and `name.syn` sit next to it).
+    /// and `name.syn` sit next to it). Reads the index sequentially once.
     pub fn open(ifo: &Path) -> io::Result<Dictionary> {
-        let text = std::fs::read_to_string(ifo)?;
-        let mut lines = text.lines();
-        let magic = lines.next().unwrap_or("");
-        if !magic.starts_with("StarDict's dict ifo file") {
-            return Err(bad("not a StarDict .ifo"));
-        }
-        let mut name = String::new();
-        let mut same_type = None;
-        let mut offset_bits = 32;
-        for l in lines {
-            let Some((k, v)) = l.split_once('=') else { continue };
-            match k.trim() {
-                "bookname" => name = v.trim().to_string(),
-                "sametypesequence" => same_type = Some(v.trim().to_string()),
-                "idxoffsetbits" => offset_bits = v.trim().parse().unwrap_or(32),
-                _ => {}
-            }
-        }
-        if name.is_empty() {
-            name = ifo.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        }
+        let i = parse_ifo(ifo)?;
+        let wide = i.offset_bits == 64;
         let base = ifo.with_extension("");
-        let idx_path = base.with_extension("idx");
-        let idx = match std::fs::read(&idx_path) {
-            Ok(b) => b,
-            Err(_) => {
-                // A gzipped index (`.idx.gz`) is allowed by the format.
-                let gz = std::fs::read(base.with_extension("idx.gz"))?;
-                let mut v = Vec::new();
-                flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut v)?;
-                v
-            }
-        };
-        let words = parse_idx(&idx, offset_bits == 64)?;
-        let (dict, dz) = {
+        let idx = open_table(&base, "idx", if wide { 12 } else { 8 }, true)?.ok_or_else(|| bad("no .idx"))?;
+        let (path, dz) = {
             let plain = base.with_extension("dict");
             if plain.exists() {
                 (plain, None)
@@ -97,24 +289,9 @@ impl Dictionary {
                 (dz, Some(hdr))
             }
         };
-        let mut keys: Vec<(String, u32)> = words.iter().enumerate().map(|(i, w)| (w.0.to_lowercase(), i as u32)).collect();
-        if let Ok(syn) = std::fs::read(base.with_extension("syn")) {
-            let mut p = 0;
-            while let Some(z) = syn[p..].iter().position(|&b| b == 0) {
-                let word = String::from_utf8_lossy(&syn[p..p + z]).to_lowercase();
-                let at = p + z + 1;
-                if at + 4 > syn.len() {
-                    break;
-                }
-                let i = u32::from_be_bytes([syn[at], syn[at + 1], syn[at + 2], syn[at + 3]]);
-                if (i as usize) < words.len() {
-                    keys.push((word, i));
-                }
-                p = at + 4;
-            }
-        }
-        keys.sort();
-        Ok(Dictionary { name, ifo: ifo.to_path_buf(), dict, dz, words, keys, same_type })
+        let data = File::open(path)?;
+        let syn = open_table(&base, "syn", 4, false).ok().flatten();
+        Ok(Dictionary { name: i.name, ifo: ifo.to_path_buf(), data, dz, idx, syn, wide, same_type: i.same_type })
     }
 
     pub fn path(&self) -> &Path {
@@ -122,26 +299,55 @@ impl Dictionary {
     }
 
     pub fn word_count(&self) -> usize {
-        self.words.len()
+        self.idx.len()
     }
 
     /// The articles whose headword or synonym is `word` (case-insensitive, exact).
+    ///
+    /// The index is searched under the ASCII fold, so the word is searched as typed, in
+    /// lowercase, uppercase and capitalised (which covers "École" for "école"); hits are
+    /// then kept only if the full Unicode lowercase forms are equal.
     pub fn lookup(&self, word: &str) -> io::Result<Vec<Entry>> {
         let key = word.to_lowercase();
-        let first = self.keys.partition_point(|(k, _)| k.as_str() < key.as_str());
-        let mut seen: Vec<u32> = Vec::new();
-        let mut out = Vec::new();
-        for (k, i) in &self.keys[first..] {
-            if *k != key {
-                break;
-            }
-            if seen.contains(i) {
+        let lower = |b: &[u8]| String::from_utf8_lossy(b).to_lowercase();
+        let mut variants = vec![word.to_string(), key.clone(), word.to_uppercase()];
+        let mut cs = key.chars();
+        if let Some(c) = cs.next() {
+            variants.push(c.to_uppercase().chain(cs).collect());
+        }
+        variants.dedup();
+        let mut seen: Vec<&str> = Vec::new();
+        let mut hits: Vec<usize> = Vec::new();
+        for v in &variants {
+            if seen.contains(&v.as_str()) {
                 continue;
             }
-            seen.push(*i);
-            let (hw, off, size) = &self.words[*i as usize];
-            let data = self.read_data(*off, *size)?;
-            out.push(Entry { headword: hw.clone(), text: render(&data, self.same_type.as_deref()) });
+            seen.push(v);
+            for i in self.idx.equal(v.as_bytes())? {
+                if lower(&self.idx.entry(i)?.0) == key {
+                    hits.push(i);
+                }
+            }
+            if let Some(syn) = &self.syn {
+                for s in syn.equal(v.as_bytes())? {
+                    let (w, t) = syn.entry(s)?;
+                    let target = u32::from_be_bytes([t[0], t[1], t[2], t[3]]) as usize;
+                    if lower(&w) == key && target < self.idx.len() {
+                        hits.push(target);
+                    }
+                }
+            }
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        let mut out = Vec::new();
+        for i in hits {
+            let (hw, t) = self.idx.entry(i)?;
+            let n = if self.wide { 8 } else { 4 };
+            let off = t[..n].iter().fold(0u64, |a, &x| a << 8 | x as u64);
+            let size = u32::from_be_bytes([t[n], t[n + 1], t[n + 2], t[n + 3]]);
+            let data = self.read_data(off, size)?;
+            out.push(Entry { headword: String::from_utf8_lossy(&hw).into_owned(), text: render(&data, self.same_type.as_deref()) });
         }
         Ok(out)
     }
@@ -158,12 +364,14 @@ impl Dictionary {
     }
 
     fn read_data(&self, off: u64, size: u32) -> io::Result<Vec<u8>> {
-        let mut f = File::open(&self.dict)?;
+        if size > 64 << 20 {
+            return Err(bad("article too large"));
+        }
+        let f = &self.data;
         let size = size as usize;
         let Some(dz) = &self.dz else {
-            f.seek(SeekFrom::Start(off))?;
             let mut v = vec![0u8; size];
-            f.read_exact(&mut v)?;
+            f.read_exact_at(&mut v, off)?;
             return Ok(v);
         };
         let mut out = Vec::with_capacity(size);
@@ -173,11 +381,9 @@ impl Dictionary {
             if c + 1 >= dz.starts.len() {
                 return Err(bad("entry beyond the dictzip data"));
             }
-            f.seek(SeekFrom::Start(dz.starts[c]))?;
             let mut comp = vec![0u8; (dz.starts[c + 1] - dz.starts[c]) as usize];
-            f.read_exact(&mut comp)?;
-            let mut raw = Vec::with_capacity(dz.chunk_len);
-            DeflateDecoder::new(&comp[..]).read_to_end(&mut raw)?;
+            f.read_exact_at(&mut comp, dz.starts[c])?;
+            let raw = inflate_chunk(&comp, dz.chunk_len)?;
             let base = c * dz.chunk_len;
             let from = (off as usize).saturating_sub(base).min(raw.len());
             let to = (off as usize + size).saturating_sub(base).min(raw.len());
@@ -190,23 +396,28 @@ impl Dictionary {
     }
 }
 
-fn parse_idx(b: &[u8], wide: bool) -> io::Result<Vec<(String, u64, u32)>> {
-    let n = if wide { 8 } else { 4 };
-    let mut out = Vec::new();
-    let mut p = 0;
-    while p < b.len() {
-        let z = b[p..].iter().position(|&c| c == 0).ok_or_else(|| bad("truncated .idx"))?;
-        let word = String::from_utf8_lossy(&b[p..p + z]).into_owned();
-        let at = p + z + 1;
-        if at + n + 4 > b.len() {
-            return Err(bad("truncated .idx"));
+/// Inflates one dictzip chunk. `dictzip` ends every chunk but the last with a full flush,
+/// not a final block, so the raw deflate data simply stops there: a decoder that insists on
+/// a final block (`DeflateDecoder::read_to_end`) fails with "incomplete deflate stream" on
+/// every real `.dict.dz`. Inflate until the chunk's input is used up instead.
+fn inflate_chunk(comp: &[u8], chunk_len: usize) -> io::Result<Vec<u8>> {
+    let cap = chunk_len.max(1);
+    let mut d = Decompress::new(false);
+    let mut raw: Vec<u8> = Vec::with_capacity(cap);
+    while (d.total_in() as usize) < comp.len() {
+        if raw.len() == raw.capacity() {
+            if raw.len() >= cap.saturating_mul(4) {
+                return Err(bad("dictzip chunk too large"));
+            }
+            raw.reserve(cap);
         }
-        let off = b[at..at + n].iter().fold(0u64, |a, &x| a << 8 | x as u64);
-        let s = &b[at + n..at + n + 4];
-        out.push((word, off, u32::from_be_bytes([s[0], s[1], s[2], s[3]])));
-        p = at + n + 4;
+        let before = (d.total_in(), d.total_out());
+        let st = d.decompress_vec(&comp[d.total_in() as usize..], &mut raw, FlushDecompress::Sync).map_err(|e| bad(format!("bad dictzip chunk: {e}")))?;
+        if st == Status::StreamEnd || ((d.total_in(), d.total_out()) == before && raw.len() < raw.capacity()) {
+            break;
+        }
     }
-    Ok(out)
+    Ok(raw)
 }
 
 /// Reads the dictzip header (gzip with an `RA` extra field listing the chunk sizes).
@@ -398,7 +609,9 @@ pub fn find(dir: &Path) -> Vec<PathBuf> {
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
-                if depth > 0 {
+                // Skip hidden folders (install scratch).
+                let hidden = e.file_name().to_string_lossy().starts_with('.');
+                if depth > 0 && !hidden {
                     walk(&p, depth - 1, out);
                 }
             } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ifo")) {

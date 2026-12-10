@@ -302,3 +302,68 @@ fn annotation_list_fills_its_pages() {
     let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
     assert!(pages >= 2, "{pages} pages");
 }
+
+fn defined(r: &Rig) -> (bool, String) {
+    let Some(Popup::Define { pages, found, .. }) = r.app.readx.ui.popup.clone() else { panic!("{:?}", r.app.readx.ui.popup) };
+    (found, pages[0].clone())
+}
+
+/// A long press followed by lifting the finger, so the next one starts clean.
+fn hold_and_lift(r: &mut Rig, x: i32, y: i32) {
+    r.app.readx.ui.popup = None;
+    r.hold(x, y);
+    r.t += 100;
+    let t = r.t;
+    r.st.borrow_mut().script.push_back(vec![touch(TouchPhase::Up, x, y, t)]);
+    r.run();
+}
+
+#[test]
+fn dictionaries_installed_changed_and_removed_while_running_are_noticed() {
+    let mut r = Rig::new();
+    demo_book(&mut r);
+    let (word, x, y) = some_word(&r.app).expect("a word on the page");
+    let key = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let books = r.p.system.paths().books.clone();
+    // Nothing installed: the card says so.
+    hold_and_lift(&mut r, x, y);
+    assert!(!defined(&r).0);
+    // An app installs one (and a hidden scratch folder is ignored): found at once.
+    std::fs::create_dir_all(books.join("dictionaries/.tmp")).unwrap();
+    write_dict(&books, "one", &[(&key, "first text")]).unwrap();
+    hold_and_lift(&mut r, x, y);
+    assert_eq!(defined(&r), (true, "first text".to_string()));
+    assert_eq!(r.app.readx.dicts.len(), 1);
+    // Rewritten with another size: the cached copy is replaced.
+    write_dict(&books, "one", &[(&key, "second, longer text"), ("zebra", "striped")]).unwrap();
+    hold_and_lift(&mut r, x, y);
+    assert_eq!(defined(&r), (true, "second, longer text".to_string()));
+    // Another one appears; the list is rescanned after the interval.
+    write_dict(&books, "two", &[(&key, "other")]).unwrap();
+    assert_eq!(r.app.readx.dicts.len(), 1);
+    r.app.readx.scanned = Some(Instant::now() - Duration::from_secs(60));
+    hold_and_lift(&mut r, x, y);
+    assert_eq!(r.app.readx.dicts.len(), 2);
+    // Removed: no dictionary any more.
+    std::fs::remove_dir_all(books.join("dictionaries")).unwrap();
+    hold_and_lift(&mut r, x, y);
+    assert!(!defined(&r).0);
+    assert!(r.app.readx.dicts.is_empty() && r.app.readx.dict.is_none());
+}
+
+#[test]
+fn opening_a_book_prewarms_the_dictionary_on_a_thread() {
+    let mut r = Rig::new();
+    let books = r.p.system.paths().books.clone();
+    write_dict(&books, "tiny", &[("walk", "to go on foot")]).unwrap();
+    demo_book(&mut r);
+    assert!(r.app.readx.pending.is_some() || r.app.readx.dict.is_some());
+    let want = String::new();
+    let (name, d) = r.app.readx.dictionary(&want).expect("dictionary");
+    assert!(name.contains("tiny"));
+    assert_eq!(d.lookup("walk").unwrap()[0].text, "to go on foot");
+    assert!(r.app.readx.pending.is_none());
+    // Asked again: the same opened dictionary.
+    let (_, d2) = r.app.readx.dictionary(&want).unwrap();
+    assert!(Arc::ptr_eq(&d, &d2));
+}

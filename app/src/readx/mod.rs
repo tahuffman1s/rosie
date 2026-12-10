@@ -27,7 +27,9 @@ use rosie_ui::widget::*;
 use stats::Stats;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 use store::{Annotations, BookKey, Kind, Mark};
 use zones::{Zone, Zones};
 
@@ -125,7 +127,12 @@ pub struct State {
     pub book: Option<BookState>,
     pub ui: Ui,
     pub dicts: Vec<DictInfo>,
-    dict: Option<(PathBuf, Rc<Dictionary>)>,
+    /// The opened dictionary, with the file stamp it was opened at.
+    dict: Option<(PathBuf, Stamp, Arc<Dictionary>)>,
+    /// A dictionary being opened on a background thread (see `prewarm`).
+    pending: Option<(PathBuf, Stamp, JoinHandle<io::Result<Dictionary>>)>,
+    /// When `dicts` was last scanned.
+    scanned: Option<Instant>,
     pub books: PathBuf,
     data: PathBuf,
     pub utc_off: i32,
@@ -153,6 +160,8 @@ impl State {
             },
             dicts: Vec::new(),
             dict: None,
+            pending: None,
+            scanned: None,
             books: paths.books.clone(),
             data: paths.data.clone(),
             utc_off: p.clock.utc_offset(),
@@ -168,34 +177,97 @@ impl State {
         self.books.join("dictionaries")
     }
 
-    /// Looks for dictionaries below `<books>/dictionaries`.
+    /// Looks for dictionaries below `<books>/dictionaries`. Reads only the `.ifo` files.
     pub fn scan_dicts(&mut self) {
         self.dicts = rosie_dict::find(&self.dict_dir())
             .into_iter()
             .map(|ifo| {
-                let name = Dictionary::open(&ifo).map(|d| d.name).unwrap_or_else(|_| ifo.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+                let name = rosie_dict::info(&ifo).map(|i| i.name).unwrap_or_else(|_| ifo.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
                 DictInfo { ifo, name }
             })
             .collect();
+        self.scanned = Some(Instant::now());
     }
 
-    /// The chosen dictionary (the first found when none is chosen), opened.
-    fn dictionary(&mut self, want: &str) -> Option<(String, Rc<Dictionary>)> {
-        if self.dicts.is_empty() {
+    /// The chosen dictionary's entry (the first found when none is chosen). Another app may
+    /// install or remove dictionaries while Rosie runs, so the (cheap, `.ifo`-only) scan is
+    /// repeated when the list is empty, when the wanted or opened `.ifo` is gone or the
+    /// wanted one is not listed, and otherwise at most every `RESCAN` of wall time.
+    fn pick(&mut self, want: &str) -> Option<DictInfo> {
+        let listed = |s: &State| s.dicts.iter().any(|d| d.ifo.to_string_lossy() == want);
+        let stale = self.dicts.is_empty()
+            || self.scanned.is_none_or(|t| t.elapsed() >= RESCAN)
+            || (!want.is_empty() && !listed(self))
+            || (!want.is_empty() && !Path::new(want).exists())
+            || self.dict.as_ref().is_some_and(|(p, ..)| !p.exists());
+        if stale {
             self.scan_dicts();
         }
-        let info = self.dicts.iter().find(|d| d.ifo.to_string_lossy() == want).or_else(|| self.dicts.first())?.clone();
-        if self.dict.as_ref().is_none_or(|(p, _)| *p != info.ifo) {
-            match Dictionary::open(&info.ifo) {
-                Ok(d) => self.dict = Some((info.ifo.clone(), Rc::new(d))),
+        self.dicts.iter().find(|d| d.ifo.to_string_lossy() == want).or_else(|| self.dicts.first()).cloned()
+    }
+
+    /// The chosen dictionary, opened: the cached one while its `.ifo`/`.idx` are unchanged
+    /// (path + length + mtime), else the prewarmed one, else opened here.
+    fn dictionary(&mut self, want: &str) -> Option<(String, Arc<Dictionary>)> {
+        let Some(info) = self.pick(want) else {
+            // Nothing left: let go of the files of a removed dictionary.
+            self.dict = None;
+            self.pending = None;
+            return None;
+        };
+        let stamp = stamp(&info.ifo);
+        if let Some((p, st, d)) = &self.dict {
+            if *p == info.ifo && *st == stamp {
+                return Some((info.name, d.clone()));
+            }
+        }
+        self.dict = None;
+        let mut opened = None;
+        if let Some((p, st, h)) = self.pending.take() {
+            // Same work as below, already under way: wait for it rather than start over.
+            if p == info.ifo && st == stamp {
+                opened = h.join().ok().and_then(Result::ok);
+            }
+        }
+        let d = match opened {
+            Some(d) => d,
+            None => match Dictionary::open(&info.ifo) {
+                Ok(d) => d,
                 Err(e) => {
                     eprintln!("rosie: dictionary {}: {e}", info.ifo.display());
                     return None;
                 }
-            }
-        }
-        self.dict.as_ref().map(|(_, d)| (info.name, d.clone()))
+            },
+        };
+        let d = Arc::new(d);
+        self.dict = Some((info.ifo.clone(), stamp, d.clone()));
+        Some((info.name, d))
     }
+
+    /// Starts opening the chosen dictionary on a thread (a book was just opened), so the
+    /// first long press finds it ready. Nothing to do when it is open or already opening.
+    pub fn prewarm(&mut self, want: &str) {
+        let Some(info) = self.pick(want) else { return };
+        let stamp = stamp(&info.ifo);
+        let have = self.dict.as_ref().is_some_and(|(p, st, _)| *p == info.ifo && *st == stamp);
+        let busy = self.pending.as_ref().is_some_and(|(p, st, _)| *p == info.ifo && *st == stamp);
+        if have || busy {
+            return;
+        }
+        let ifo = info.ifo.clone();
+        self.pending = Some((info.ifo, stamp, std::thread::spawn(move || Dictionary::open(&ifo))));
+    }
+}
+
+/// How long the list of dictionaries is trusted before it is scanned again.
+const RESCAN: Duration = Duration::from_secs(5);
+
+/// Length and modification time of the `.ifo` and the `.idx`: a changed file is reopened.
+type Stamp = [Option<(u64, SystemTime)>; 2];
+
+fn stamp(ifo: &Path) -> Stamp {
+    let m = |p: PathBuf| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+    [m(ifo.to_path_buf()), m(ifo.with_extension("idx"))]
 }
 
 /// Full screens of this feature (`Screen::Readx(Page)`).
@@ -315,6 +387,8 @@ pub fn open_book(app: &mut App, id: rosie_library::BookId, path: &Path, title: &
     app.readx.ui.marks_cache = None;
     app.readx.book = Some(BookState { id, bid, title: title.to_string(), author: author.to_string(), ann, last: app.now, turns: 0 });
     apply_refresh(app, refresh);
+    let want = app.prefs.str("readx.dict").unwrap_or("").to_string();
+    app.readx.prewarm(&want);
     opts
 }
 
