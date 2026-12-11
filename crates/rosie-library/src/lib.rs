@@ -353,6 +353,12 @@ impl Library {
         self.inner.set_progress(id, progress, location)
     }
 
+    /// Sets when the book was last read (Unix seconds), which `set_progress` stamps with the
+    /// current time: for imported reading history and demo data.
+    pub fn set_last_read(&mut self, id: BookId, at: Timestamp) -> Result<()> {
+        self.inner.set_last_read(id, at)
+    }
+
     /// The location last saved with `set_progress`.
     pub fn location(&self, id: BookId) -> Result<Option<String>> {
         self.inner.location(id)

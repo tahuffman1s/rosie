@@ -1004,6 +1004,11 @@ impl Inner {
         if n == 0 { Err(Error::NotFound(id)) } else { Ok(()) }
     }
 
+    pub fn set_last_read(&mut self, id: BookId, at: Timestamp) -> Result<()> {
+        let n = self.conn.execute("UPDATE books SET last_read=? WHERE id=?", params![at, id.0])?;
+        if n == 0 { Err(Error::NotFound(id)) } else { Ok(()) }
+    }
+
     pub fn location(&self, id: BookId) -> Result<Option<String>> {
         self.conn
             .query_row("SELECT loc FROM books WHERE id=?", [id.0], |r| r.get(0))

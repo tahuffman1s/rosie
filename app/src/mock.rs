@@ -543,26 +543,21 @@ pub fn apply_demo_state(lib: &mut Library, spaced: bool) -> Result<(), rosie_lib
     let mut reading: Vec<&Book> = demo.iter().filter(|b| b.status == Status::Reading).collect();
     // Least recent first.
     reading.sort_by_key(|b| std::cmp::Reverse(b.last_read_days_ago));
-    let mut tie = None;
+    // One second apart, the last one now: which book is the current one (the latest) must not
+    // depend on how fast this loop runs or on the ids the scan gave the books.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let last = reading.len().saturating_sub(1);
     for (k, b) in reading.iter().enumerate() {
         let Some(id) = id_of(&b.title) else { continue };
-        if spaced && k + 1 == reading.len() {
+        if spaced && k == last {
             std::thread::sleep(Duration::from_millis(1100));
         }
         let n = chapter_count(b) as f32;
         let at = b.progress * n;
-        let loc = format!("{}:{}", at.floor() as u32, at.fract());
-        lib.set_progress(id, b.progress, &loc)?;
-        if tie.as_ref().is_none_or(|t: &(rosie_library::BookId, f32, String)| id.0 > t.0 .0) {
-            tie = Some((id, b.progress, loc));
+        lib.set_progress(id, b.progress, &format!("{}:{}", at.floor() as u32, at.fract()))?;
+        if !spaced {
+            lib.set_last_read(id, now - (last - k) as i64)?;
         }
-    }
-    // Not spaced: the books above were stamped within one second, or the second turned over
-    // somewhere among them (a slow machine), and the book that counts as the current one
-    // (latest, then highest id) depended on where. Stamp the highest id once more, last: it is
-    // the current book either way.
-    if let (false, Some((id, progress, loc))) = (spaced, &tie) {
-        lib.set_progress(*id, *progress, loc)?;
     }
     for b in demo.iter().filter(|b| b.status == Status::Finished) {
         if let Some(id) = id_of(&b.title) {

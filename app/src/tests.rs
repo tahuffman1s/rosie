@@ -388,7 +388,7 @@ fn reader_pages_progress_and_reopen() {
     let start = r.page();
     let pages = r.app.reader.as_ref().unwrap().pages;
     assert!(pages >= 5, "{pages} pages");
-    assert!(start > 0 && start < pages - 3, "demo state puts the reader mid-book: {start}");
+    assert!(start > 0 && start < pages - 3, "demo state puts the reader mid-book: page {start} of {pages} in {:?}", r.app.current().map(|b| b.title.clone()));
     assert!(r.st.borrow().screen.iter().any(|&v| v == 0), "page text is drawn");
 
     // A page key: next page, a page-turn refresh.
