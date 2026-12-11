@@ -10,6 +10,10 @@
 //!   button a long press), the wheel as the page keys, the middle and side buttons as Back.
 //!   The cursor is drawn over the app's picture: what is under it is read back from the
 //!   panel, and put back when it moves on unless the app has drawn there meanwhile.
+//! - **Quick settings**: a swipe down from the top edge or a tap on the status bar (finger
+//!   or mouse) is reported to the caller ([`Host::event`] returns true), which shows Rosie's
+//!   panel over the app ([`super::quick_over`]). The app sees that touch too; a tap on its
+//!   status bar does nothing there.
 //! - **Keyboard**: an app built with an SDK that has [`rosie_app::RosieApp::typed`] (its
 //!   binary carries [`rosie_app::SDK_INPUT_MARK`]) reads the keyboard itself, and Rosie
 //!   leaves it alone. An older app would only see raw key codes, some of them meaning the
@@ -22,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use rosie_platform::eros::input::canonical_code as canonical_key_code;
 use rosie_platform::{nav_key, AppInput, Event, Frame, Key, Platform, Rect, Refresh, Waveform};
+use rosie_ui::gesture::{Dir, Gesture, Recognizer};
 use rosie_ui::pointer::{self as ptr, Out, Pointer};
 
 /// Does the app at `exec` read USB keyboards itself (new SDK)?
@@ -51,6 +56,8 @@ pub struct Host {
     /// Keyboards are translated (old app); else the app reads them itself.
     keys: bool,
     start: Instant,
+    /// Watches the touches (the app reads them itself) for the quick settings gesture.
+    rec: Recognizer,
 }
 
 impl Host {
@@ -73,7 +80,7 @@ impl Host {
         if translate_keys {
             p.input.grab_keyboards(true);
         }
-        Host { input, ptr: Pointer::new(w, h), w, h, scratch: vec![255; (w * h) as usize], drawn: None, keys: translate_keys, start: Instant::now() }
+        Host { input, ptr: Pointer::new(w, h), w, h, scratch: vec![255; (w * h) as usize], drawn: None, keys: translate_keys, start: Instant::now(), rec: Recognizer::new() }
     }
 
     fn now(&self) -> u64 {
@@ -87,25 +94,50 @@ impl Host {
         Duration::from_millis(ms)
     }
 
-    pub fn event(&mut self, p: &mut Platform, ev: Event) {
+    /// Does this touch end the gesture that opens the quick settings?
+    fn opens_quick(&mut self, ev: &Event) -> bool {
+        self.rec.feed(ev).iter().any(|g| match *g {
+            Gesture::Tap { y, .. } => y < rosie_ui::theme::STATUS_H as i32,
+            Gesture::Swipe { dir: Dir::Down, y, .. } => y < crate::app::QUICK_EDGE,
+            _ => false,
+        })
+    }
+
+    /// `true`: the user asked for the quick settings.
+    pub fn event(&mut self, p: &mut Platform, ev: Event) -> bool {
         match ev {
             Event::Pointer { ev, .. } => {
                 let outs = self.ptr.feed(ev, self.now(), false);
-                self.run(p, outs);
+                return self.run(p, outs);
             }
+            Event::Touch { .. } => return self.opens_quick(&ev),
             Event::Typed { code, down: true, mods, .. } if self.keys => {
                 if let Some(c) = nav_key(code, mods).and_then(canonical_key_code) {
                     self.send_key(c);
                 }
             }
-            // Touches, bezel keys, keyboards of new apps: the app reads those itself.
+            // Bezel keys, keyboards of new apps: the app reads those itself.
             _ => {}
+        }
+        false
+    }
+
+    /// `true`: as for [`event`](Self::event).
+    pub fn tick(&mut self, p: &mut Platform) -> bool {
+        let outs = self.ptr.tick(self.now());
+        self.run(p, outs)
+    }
+
+    /// Before Rosie draws over the app: the cursor comes off its picture.
+    pub fn hide_cursor(&mut self, p: &mut Platform) {
+        if let Err(e) = self.erase(p) {
+            eprintln!("rosie: cursor over app: {e}");
         }
     }
 
-    pub fn tick(&mut self, p: &mut Platform) {
-        let outs = self.ptr.tick(self.now());
-        self.run(p, outs);
+    /// The quick settings have closed: what was touched meanwhile was not a gesture here.
+    pub fn resume(&mut self) {
+        self.rec = Recognizer::new();
     }
 
     fn send_key(&mut self, code: u16) {
@@ -114,7 +146,8 @@ impl Host {
         }
     }
 
-    fn run(&mut self, p: &mut Platform, outs: Vec<Out>) {
+    fn run(&mut self, p: &mut Platform, outs: Vec<Out>) -> bool {
+        let mut quick = false;
         for o in outs {
             match o {
                 Out::Cursor { to, .. } => {
@@ -122,10 +155,11 @@ impl Host {
                         eprintln!("rosie: cursor over app: {e}");
                     }
                 }
-                Out::Touch { phase, x, y, .. } => {
+                Out::Touch { phase, x, y, time_ms } => {
                     if let Err(e) = self.input.touch(phase, x, y) {
                         eprintln!("rosie: app input: {e}");
                     }
+                    quick |= self.opens_quick(&Event::Touch { id: ptr::TOUCH_ID, phase, x, y, time_ms });
                 }
                 Out::Back => {
                     if let Some(c) = canonical_key_code(Key::Back) {
@@ -139,6 +173,7 @@ impl Host {
                 }
             }
         }
+        quick
     }
 
     /// Take the cursor off (if the app has not drawn over it) and draw it at `to`.

@@ -248,6 +248,11 @@ pub trait Input {
     /// Take USB keyboards for this process alone (`true`), or give them back. While taken,
     /// other processes (an app) get nothing from them.
     fn grab_keyboards(&mut self, _on: bool) {}
+    /// Take every input device (touch, keys, keyboards, mice) for this process alone
+    /// (`true`), or give them back (keyboards taken with [`grab_keyboards`](Self::grab_keyboards)
+    /// stay taken). Rosie uses it while its quick settings are shown over a paused app:
+    /// what is touched then is not for the app.
+    fn grab_all(&mut self, _on: bool) {}
 }
 
 /// See [`Input::app_input`]. Positions are portrait screen pixels, as in [`Event::Touch`].
@@ -740,4 +745,12 @@ mod tests {
         let t = LocalTime::from_unix(0, -3600);
         assert_eq!((t.year, t.month, t.day, t.hour), (1969, 12, 31, 23));
     }
+}
+
+/// Stop a process where it is (`true`, SIGSTOP) or let it go on (SIGCONT). Rosie pauses a
+/// hosted app while its own quick settings are shown over the app's picture.
+pub fn pause_process(pid: u32, pause: bool) {
+    let sig = if pause { libc::SIGSTOP } else { libc::SIGCONT };
+    // Safety: kill has no memory effects; a pid that is gone is an error we ignore.
+    unsafe { libc::kill(pid as libc::pid_t, sig) };
 }

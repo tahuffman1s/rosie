@@ -282,3 +282,38 @@ fn fonts_added_by_an_app_are_listed_when_it_exits() {
     assert_eq!(r.app.apps.notice, None);
     assert!(r.app.typo.families.iter().any(|f| f.id == "user:Added"), "listed without a restart");
 }
+
+#[test]
+fn update_all_updates_every_app_with_a_newer_version() {
+    const TWO: [Spec; 3] = [
+        Spec { id: "dev.test.one", name: "One", version: "1.0.0", description: "First.", script: "exit 0", seed: 1 },
+        Spec { id: "dev.test.two", name: "Two", version: "2.0.0", description: "Second.", script: "exit 0", seed: 2 },
+        Spec { id: "dev.test.new", name: "New", version: "1.0.0", description: "Not installed.", script: "exit 0", seed: 3 },
+    ];
+    let mut r = Rig::new();
+    let work = r.p.system.paths().data.parent().unwrap().join("store-all");
+    let store = fake::store(&work, &TWO, false);
+    r.app.apps.base_url = store.base;
+    r.app.apps.pubkey = store.pubkey;
+    let root = r.app.apps.apps_root.clone();
+    fake::write_app(&root, "dev.test.one", "One", "0.5.0", "", "exit 0", 1);
+    fake::write_app(&root, "dev.test.two", "Two", "1.9.0", "", "exit 0", 2);
+    r.app.apps.reload();
+    r.send(Msg::OpenStore);
+    r.settle(|a| !matches!(a.apps.store, Load::Loading));
+    assert_eq!(updatable(&r.app), ["dev.test.one", "dev.test.two"]);
+    // The button is on the store page; one tap does both, one after the other.
+    let b = r.find(&Msg::UpdateAll);
+    assert!(b.w > 0);
+    r.send(Msg::UpdateAll);
+    assert_eq!(r.app.apps.job.as_ref().map(|j| j.id.as_str()), Some("dev.test.one"));
+    assert_eq!(r.app.apps.queue, ["dev.test.two"]);
+    r.settle(|a| a.apps.job.is_none() && a.apps.queue.is_empty());
+    assert_eq!(r.app.apps.find("dev.test.one").unwrap().manifest.version, "1.0.0");
+    assert_eq!(r.app.apps.find("dev.test.two").unwrap().manifest.version, "2.0.0");
+    assert!(r.app.apps.find("dev.test.new").is_none(), "an app that is not installed is not installed by it");
+    assert_eq!(r.app.apps.job_error, None);
+    assert!(updatable(&r.app).is_empty());
+    // Nothing left to update: the button is gone.
+    assert!((0..1200).step_by(3).all(|y| (0..825).step_by(3).all(|x| r.app.hit(x, y).map(|(m, _)| m) != Some(AppMsg::Apps(Msg::UpdateAll)))));
+}

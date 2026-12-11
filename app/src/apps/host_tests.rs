@@ -208,3 +208,23 @@ fn app_process_gets_mouse_and_keys() {
     assert!(own.poll(Some(Duration::ZERO)).unwrap().iter().all(|e| !matches!(e, Event::Touch { .. } | Event::Key { .. })));
     h.finish(&mut p);
 }
+
+fn finger(phase: TouchPhase, x: i32, y: i32, t: u64) -> Event {
+    Event::Touch { id: 1, phase, x, y, time_ms: t }
+}
+
+#[test]
+fn a_swipe_from_the_top_or_a_tap_on_the_status_bar_asks_for_the_quick_settings() {
+    let (mut p, _st, mut h, rec, _d) = rig(false);
+    let mut go = |h: &mut Host, evs: &[Event]| evs.iter().fold(false, |q, e| q | h.event(&mut p, *e));
+    // Swipe down from the top edge.
+    assert!(go(&mut h, &[finger(TouchPhase::Down, 400, 20, 1000), finger(TouchPhase::Move, 400, 200, 1030), finger(TouchPhase::Up, 400, 400, 1060)]));
+    h.resume();
+    // The same swipe from the middle of the screen is the app's.
+    assert!(!go(&mut h, &[finger(TouchPhase::Down, 400, 500, 2000), finger(TouchPhase::Move, 400, 700, 2030), finger(TouchPhase::Up, 400, 900, 2060)]));
+    // A tap on the status bar; a tap below it is the app's.
+    assert!(go(&mut h, &[finger(TouchPhase::Down, 412, 20, 3000), finger(TouchPhase::Up, 412, 20, 3080)]));
+    assert!(!go(&mut h, &[finger(TouchPhase::Down, 412, 300, 4000), finger(TouchPhase::Up, 412, 300, 4080)]));
+    // Fingers are never passed on: the app reads the touch screen itself.
+    assert!(rec.borrow().touches.is_empty());
+}

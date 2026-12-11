@@ -696,6 +696,8 @@ pub struct ErosInput {
     announced: (u8, u8),
     /// Keyboards are grabbed (see [`crate::Input::grab_keyboards`]); new ones too.
     grab: bool,
+    /// Every device is grabbed (see [`crate::Input::grab_all`]); new ones too.
+    grab_all: bool,
 }
 
 impl ErosInput {
@@ -742,6 +744,7 @@ impl ErosInput {
             shared: Shared { kb: KeyboardState::new(), conf: LayoutConf::new() },
             announced: (0, 0),
             grab: false,
+            grab_all: false,
         };
         me.announce();
         me
@@ -786,7 +789,7 @@ impl ErosInput {
             }
             if let Some(f) = open_node(&path) {
                 let d = Device::new(f, Some(path));
-                if self.grab && d.is_keyboard() {
+                if self.grab_all || (self.grab && d.is_keyboard()) {
                     d.set_grab(true);
                 }
                 self.devices.push(d);
@@ -819,7 +822,14 @@ impl crate::Input for ErosInput {
     fn grab_keyboards(&mut self, on: bool) {
         self.grab = on;
         for d in self.devices.iter().filter(|d| d.is_keyboard()) {
-            d.set_grab(on);
+            d.set_grab(on || self.grab_all);
+        }
+    }
+
+    fn grab_all(&mut self, on: bool) {
+        self.grab_all = on;
+        for d in &self.devices {
+            d.set_grab(on || (self.grab && d.is_keyboard()));
         }
     }
 

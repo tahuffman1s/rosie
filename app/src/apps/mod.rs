@@ -77,6 +77,8 @@ pub struct Job {
     pub total: u64,
     pub done: Arc<AtomicU64>,
     rx: Receiver<Result<Manifest, String>>,
+    /// Started by "Update all" after another job: what failed before it is kept.
+    queued: bool,
 }
 
 pub struct Installed {
@@ -94,6 +96,8 @@ pub struct State {
     pub data_root: PathBuf,
     pub list: Vec<Installed>,
     icons: HashMap<String, Rc<GreyImage>>,
+    /// What the running app shows, while the quick settings are over it ([`quick_over`]).
+    pub under: Option<Rc<GreyImage>>,
     /// Long-press sheet of this app.
     pub sheet: Option<String>,
     /// Waiting for the user to confirm removing this app.
@@ -103,6 +107,8 @@ pub struct State {
     pub store: Load,
     fetch: Option<Receiver<Result<Index, FetchError>>>,
     pub job: Option<Job>,
+    /// "Update all": the apps (ids) to update after the running job, in order.
+    pub queue: Vec<String>,
     /// The last install or update failed with this.
     pub job_error: Option<String>,
     /// Unpacked size of the app whose details are open.
@@ -121,11 +127,13 @@ impl State {
             list: Vec::new(),
             icons: HashMap::new(),
             sheet: None,
+            under: None,
             confirm: None,
             notice: None,
             store: Load::Idle,
             fetch: None,
             job: None,
+            queue: vec![],
             job_error: None,
             size: None,
         };
@@ -178,8 +186,11 @@ impl State {
         let kind = if self.find(id).is_some() { JobKind::Update } else { JobKind::Install };
         let done = Arc::new(AtomicU64::new(0));
         let rx = net::spawn_install(entry.clone(), self.apps_root.clone(), self.data_root.clone(), VERSION.into(), done.clone());
-        self.job_error = None;
-        self.job = Some(Job { id: entry.id, name: entry.name, kind, total: entry.size, done, rx });
+        // A job of "Update all" keeps what failed before it (`tick`).
+        if self.queue.is_empty() {
+            self.job_error = None;
+        }
+        self.job = Some(Job { id: entry.id, name: entry.name, kind, total: entry.size, done, rx, queued: false });
     }
 
     /// Icon of an installed app at `px`: its SVG rendered at that size, or its PNG reduced
@@ -238,6 +249,9 @@ pub enum Page {
     StoreApp(String),
     /// An installed app's details (id).
     Details(String),
+    /// A running app's picture ([`State::under`]), while Rosie's quick settings are shown
+    /// over it ([`quick_over`]).
+    Running,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +268,8 @@ pub enum Msg {
     Dismiss,
     OpenStore,
     StoreRefresh,
+    /// Update every installed app the store has a newer version of, one after the other.
+    UpdateAll,
     Install(String),
     OpenWifi,
 }
@@ -284,6 +300,18 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         }
         Msg::Install(id) => {
             app.apps.start_job(&id);
+            Ok(Change::Content)
+        }
+        Msg::UpdateAll => {
+            if app.apps.job.is_none() {
+                let mut ids = updatable(app);
+                if !ids.is_empty() {
+                    let first = ids.remove(0);
+                    app.apps.job_error = None;
+                    app.apps.queue = ids;
+                    app.apps.start_job(&first);
+                }
+            }
             Ok(Change::Content)
         }
         Msg::Launch(id) => {
@@ -375,9 +403,22 @@ pub fn tick(app: &mut App, _p: &mut Platform) -> io::Result<Option<Change>> {
         match r {
             Some(r) => {
                 let j = s.job.take().expect("job");
-                s.job_error = r.err().map(|e| format!("{} was not installed: {e}", j.name));
+                let failed = r.err().map(|e| format!("{} was not installed: {e}", j.name));
                 s.icons.retain(|k, _| !k.contains(&j.id));
                 s.reload();
+                // "Update all": the next one, also after a failure (it is told at the end).
+                let earlier = s.job_error.take().filter(|_| j.queued);
+                while s.job.is_none() && !s.queue.is_empty() {
+                    let next = s.queue.remove(0);
+                    s.start_job(&next);
+                    if let Some(n) = s.job.as_mut() {
+                        n.queued = true;
+                    }
+                }
+                s.job_error = match (earlier, failed) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                    (a, b) => a.or(b),
+                };
             }
             // Still going: the progress bar moves.
             None => {}
@@ -424,7 +465,7 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
     let translate_keys = !host::reads_keyboard(&m.exec_path(&env.dir));
     // Hosted apps draw in portrait: the UI goes back to it while one runs (see `rotate`).
     let turned = crate::rotate::enter_app(app, p);
-    let outcome = run_child(p, &m, &env, &data, &request, translate_keys);
+    let outcome = run_child(app, p, &m, &env, &data, &request, translate_keys);
     crate::rotate::leave_app(app, p, turned);
     app.apps.notice = match outcome {
         Ok(Some(0)) => None,
@@ -470,7 +511,7 @@ fn open_request(app: &mut App, request: &Path) {
 
 /// Exit code (`None`: ended by a signal).
 /// `translate_keys`: the app predates keyboard support (see [`host`]).
-fn run_child(p: &mut Platform, m: &Manifest, env: &AppEnv, data: &Path, request: &Path, translate_keys: bool) -> io::Result<Option<i32>> {
+fn run_child(app: &mut App, p: &mut Platform, m: &Manifest, env: &AppEnv, data: &Path, request: &Path, translate_keys: bool) -> io::Result<Option<i32>> {
     use std::process::{Command, Stdio};
     let log = std::fs::OpenOptions::new().create(true).append(true).open(data.join("log.txt"))?;
     let log2 = log.try_clone()?;
@@ -495,7 +536,7 @@ fn run_child(p: &mut Platform, m: &Manifest, env: &AppEnv, data: &Path, request:
         }
     }
     let result = match (child, err) {
-        (Some(mut c), _) => wait_child(p, &mut c, host.as_mut()),
+        (Some(mut c), _) => wait_child(app, p, &mut c, host.as_mut()),
         (None, Some(e)) => Err(e),
         (None, None) => Err(io::Error::other("could not start")),
     };
@@ -505,8 +546,61 @@ fn run_child(p: &mut Platform, m: &Manifest, env: &AppEnv, data: &Path, request:
     result
 }
 
+/// Rosie's quick settings over the running app: a swipe down from the top edge or a tap on
+/// the status bar opens them in every app, also apps that know nothing about it.
+///
+/// The app draws on the panel and reads the touch screen itself, so while the panel is up
+/// it is paused (`pause(true)`: SIGSTOP) and Rosie takes the input devices for itself; the
+/// app's picture is read back from the panel, shown under the panel and put back when the
+/// panel closes. Then the app goes on (`pause(false)`) and has seen none of it.
+pub(crate) fn quick_over(app: &mut App, p: &mut Platform, pause: &mut dyn FnMut(bool)) -> io::Result<()> {
+    let (w, h) = p.display.size();
+    if app.size() != (w, h) {
+        return Ok(());
+    }
+    pause(true);
+    // What the app was drawing when it stopped is on the panel first.
+    let _ = p.display.wait_idle(Duration::from_secs(2));
+    let mut pic = vec![255u8; (w * h) as usize];
+    match p.display.read_rect(rosie_platform::Rect::new(0, 0, w, h), &mut pic) {
+        Ok(true) => {}
+        other => {
+            pause(false);
+            return other.map(|_| ());
+        }
+    }
+    p.input.grab_all(true);
+    let back = std::mem::replace(&mut app.screen, Screen::Apps(Page::Running));
+    let page = app.page;
+    app.set_shown(&pic);
+    app.apps.under = Some(Rc::new(GreyImage { width: w, height: h, pixels: pic }));
+    app.quick.open = false;
+    let shown = (|| {
+        app.dispatch(p, AppMsg::Quick(crate::quick::Msg::Toggle))?;
+        while app.quick.open {
+            if !app.quick_step(p)? {
+                break;
+            }
+        }
+        app.quick.open = false;
+        app.quick.note = None;
+        // The app's picture again, in full quality (nobody would clean up a fast update
+        // later: Rosie's loop does not run under an app), before the app goes on drawing.
+        app.redraw(p, Change::Image)?;
+        app.flush_cleanup(p)?;
+        let _ = p.display.wait_idle(Duration::from_secs(2));
+        Ok(())
+    })();
+    app.screen = back;
+    app.page = page;
+    app.apps.under = None;
+    p.input.grab_all(false);
+    pause(false);
+    shown
+}
+
 /// Wait for the app, bringing it the mouse and keyboard meanwhile.
-fn wait_child(p: &mut Platform, c: &mut std::process::Child, mut host: Option<&mut host::Host>) -> io::Result<Option<i32>> {
+fn wait_child(app: &mut App, p: &mut Platform, c: &mut std::process::Child, mut host: Option<&mut host::Host>) -> io::Result<Option<i32>> {
     loop {
         if let Some(st) = c.try_wait()? {
             return Ok(st.code());
@@ -515,15 +609,24 @@ fn wait_child(p: &mut Platform, c: &mut std::process::Child, mut host: Option<&m
             // Nothing to translate: just wait.
             return c.wait().map(|st| st.code());
         };
+        let mut quick = false;
         match p.input.poll(Some(h.timeout())) {
             Ok(evs) => {
                 for ev in evs {
-                    h.event(p, ev);
+                    quick |= h.event(p, ev);
                 }
             }
             Err(_) => std::thread::sleep(h.timeout()),
         }
-        h.tick(p);
+        quick |= h.tick(p);
+        if quick {
+            h.hide_cursor(p);
+            let pid = c.id();
+            if let Err(e) = quick_over(app, p, &mut |on| rosie_platform::pause_process(pid, on)) {
+                eprintln!("rosie: quick settings over the app: {e}");
+            }
+            h.resume();
+        }
     }
 }
 
@@ -585,6 +688,13 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::Store => store_view(app),
         Page::StoreApp(id) => store_app_view(app, &id),
         Page::Details(id) => details_view(app, &id),
+        // The app's own picture, pixel for pixel.
+        Page::Running => {
+            return match &app.apps.under {
+                Some(pic) => image(pic.clone()).radius(0.0).outline(false).el(),
+                None => spacer_el(),
+            }
+        }
     };
     overlays(app, v)
 }
@@ -717,6 +827,36 @@ fn status_of(app: &App, e: &IndexEntry) -> Status {
     }
 }
 
+/// Installed apps the store has a newer version of (ids, in the store's order).
+fn updatable(app: &App) -> Vec<String> {
+    match &app.apps.store {
+        Load::Ready(ix) => ix.apps.iter().filter(|e| status_of(app, e) == Status::Update).map(|e| e.id.clone()).collect(),
+        _ => vec![],
+    }
+}
+
+/// "3 updates available" with the Update all button; nothing while a job runs or when no
+/// app has an update.
+fn update_all_strip(app: &App) -> Option<E> {
+    if app.apps.job.is_some() {
+        return None;
+    }
+    let n = updatable(app).len();
+    if n == 0 {
+        return None;
+    }
+    let text = if n == 1 { "1 update available".to_string() } else { format!("{n} updates available") };
+    Some(
+        row(vec![])
+            .gap(M)
+            .cross(Cross::Center)
+            .flex(1, label(text, BODY).lines(1).el())
+            .push(primary("Update all", AppMsg::Apps(Msg::UpdateAll)).icon(Icon::Download).el())
+            .padding((S, MARGIN, S, MARGIN))
+            .el(),
+    )
+}
+
 fn status_button(st: Status, id: &str) -> E {
     let m = AppMsg::Apps(Msg::Install(id.to_string()));
     match st {
@@ -732,7 +872,11 @@ fn job_strip(app: &App) -> Option<E> {
     let done = j.done.load(Ordering::Relaxed);
     let verb = if j.kind == JobKind::Update { "Updating" } else { "Installing" };
     let frac = if j.total > 0 { done as f32 / j.total as f32 } else { 0.0 };
-    let phase = if j.total > 0 && done >= j.total { format!("{verb} {}\u{2026}", j.name) } else { format!("Downloading {}\u{2026}", j.name) };
+    let more = match app.apps.queue.len() {
+        0 => String::new(),
+        n => format!(" ({n} more)"),
+    };
+    let phase = if j.total > 0 && done >= j.total { format!("{verb} {}\u{2026}{more}", j.name) } else { format!("Downloading {}\u{2026}{more}", j.name) };
     Some(
         column(vec![label(phase, BODY).lines(1).el(), gap(S as u32), progress(frac).label(format!("{} / {}", human(done), human(j.total))).el()])
             .padding((M, MARGIN, M, MARGIN))
@@ -752,6 +896,9 @@ fn store_view(app: &mut App) -> E {
     }
     if let Some(e) = error_strip(app) {
         top = top.push(e);
+    }
+    if let Some(u) = update_all_strip(app) {
+        top = top.push(u);
     }
     let content: E = match &app.apps.store {
         Load::Idle | Load::Loading => centered_message("Loading the store\u{2026}", "", None),

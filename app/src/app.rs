@@ -975,6 +975,59 @@ impl App {
     }
 
     /// A touch of the mouse, through the same path as a finger.
+    /// The panel shows this now (a hosted app drew it): the next redraw is diffed against it.
+    pub(crate) fn set_shown(&mut self, pixels: &[u8]) {
+        self.shown.copy_from_slice(pixels);
+        self.pressed = None;
+    }
+
+    /// One wait for input while the quick settings are shown over a paused app
+    /// (`crate::apps::quick_over`). Only the panel takes part: touches and the mouse work
+    /// it, the power key sleeps, any other key closes it. `false`: the sim script is used up.
+    pub(crate) fn quick_step(&mut self, p: &mut Platform) -> io::Result<bool> {
+        let now = self.now_ms();
+        let deadline = [self.rec.next_deadline_ms(now), self.planner.next_deadline_ms(now), self.pointer.next_deadline_ms(now)]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(Duration::from_millis);
+        let events = p.input.poll(deadline.or(Some(TICK)))?;
+        if events.is_empty() {
+            let Some(d) = deadline else {
+                return Ok(!self.sim);
+            };
+            if self.sim {
+                self.skew_ms += d.as_millis() as u64;
+            }
+            for g in self.rec.tick(self.now_ms()) {
+                self.gesture(p, g)?;
+            }
+            crate::pointer::tick(self, p)?;
+            crate::eink::tick(self, p)?;
+            return Ok(true);
+        }
+        for ev in events {
+            self.last_ms = ev.time_ms();
+            self.last_at = Instant::now();
+            self.skew_ms = 0;
+            match ev {
+                Event::Touch { .. } => self.feed_touch(p, ev)?,
+                Event::Key { key: rosie_platform::Key::Power, down: true, .. } => {
+                    self.quick.open = false;
+                    crate::settings::power_key(self, p)?;
+                }
+                // Esc on a USB keyboard, or any key of the device.
+                Event::Key { down: true, .. } | Event::Typed { code: 1, down: true, .. } => self.dispatch(p, Msg::Quick(crate::quick::Msg::Close))?,
+                Event::Pointer { .. } => crate::pointer::event(self, p, ev)?,
+                _ => {}
+            }
+            if !self.quick.open {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn feed_touch(&mut self, p: &mut Platform, ev: Event) -> io::Result<()> {
         for g in self.rec.feed(&ev) {
             self.gesture(p, g)?;
@@ -985,6 +1038,15 @@ impl App {
     /// The refresh policy's settings changed (`crate::eink`).
     pub(crate) fn set_refresh_policy(&mut self, pol: rosie_ui::refresh::Policy) {
         self.planner.set_policy(pol);
+    }
+
+    /// Every fast-mode area gets its quality update now, without waiting for the timer.
+    pub(crate) fn flush_cleanup(&mut self, p: &mut Platform) -> io::Result<()> {
+        let plan = self.planner.flush(&self.shown);
+        if !plan.is_empty() {
+            crate::rotate::present(p, self.quick.rotation, &self.canvas, &plan)?;
+        }
+        Ok(())
     }
 
     /// Deferred refreshes that are due now (`None`: nothing).

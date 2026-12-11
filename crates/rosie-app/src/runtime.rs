@@ -123,7 +123,14 @@ pub struct Ctx {
     pressed: Option<Rect>,
     keyboards: u8,
     pointers: u8,
+    /// Wi-Fi is connected, as of `wifi_at` (asked again before a redraw when older than
+    /// [`WIFI_EVERY`]).
+    wifi: Option<bool>,
+    wifi_at: Option<Instant>,
 }
+
+/// How old the Wi-Fi state shown in the status bar may get.
+const WIFI_EVERY: Duration = Duration::from_secs(5);
 
 impl Ctx {
     fn new(platform: Platform, env: AppEnv) -> Ctx {
@@ -141,7 +148,36 @@ impl Ctx {
             pressed: None,
             keyboards: 0,
             pointers: 0,
+            wifi: None,
+            wifi_at: None,
         }
+    }
+
+    /// Ask the system for the Wi-Fi state when what we know is old (before a redraw).
+    fn refresh_wifi(&mut self) {
+        if self.wifi_at.is_some_and(|t| t.elapsed() < WIFI_EVERY) {
+            return;
+        }
+        self.wifi_at = Some(Instant::now());
+        self.wifi = self.platform.wifi.as_mut().map(|w| w.status().is_ok_and(|s| s.state == rosie_platform::WifiState::Connected));
+    }
+
+    /// Is Wi-Fi connected (as the status bar shows it)? `None`: this device has no Wi-Fi.
+    /// At most a few seconds old at each redraw.
+    pub fn wifi_connected(&self) -> Option<bool> {
+        self.wifi
+    }
+
+    /// The user's clock format (Settings, Date & time): `true` 24-hour, `false` 12-hour
+    /// with AM/PM. Use [`clock_text`](Self::clock_text) to write a time of day.
+    pub fn hour24(&self) -> bool {
+        self.platform.clock.hour24()
+    }
+
+    /// A time of day in the user's format: "9:05" / "14:30", or "9:05 AM" / "2:30 PM" with
+    /// the 12-hour clock. Use it for every time an app shows (event times, alarms, logs).
+    pub fn clock_text(&self, hour: u8, minute: u8) -> String {
+        rosie_platform::fmt_clock(hour, minute, self.hour24())
     }
 
     /// Number of USB keyboards attached (from the platform's `Devices` events; 0 until the
@@ -296,6 +332,7 @@ impl<A: RosieApp> Runner<A> {
     }
 
     fn redraw(&mut self, change: Change) -> io::Result<()> {
+        self.cx.refresh_wifi();
         let mut tree = self.app.view(&self.cx);
         let mut c = Canvas::new(self.cx.canvas.width, self.cx.canvas.height);
         widget::render(&mut tree, &mut self.cx.text, &mut c);

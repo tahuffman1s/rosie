@@ -215,3 +215,58 @@ fn status_bar_shows_the_airplane() {
     r.app.redraw(&mut r.p, Change::Content).unwrap();
     assert_ne!(before, wifi_px(&r));
 }
+
+#[test]
+fn over_a_running_app_the_panel_works_and_the_apps_picture_comes_back() {
+    let mut r = Rig::new();
+    r.app.show(Screen::Root(Tab::Apps));
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    // Where the controls are in the panel an app gets (no rotation, text size or date tiles).
+    r.app.quick.in_app = true;
+    r.app.quick.open = true;
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
+    let air = r.find(&r.q(Msg::Airplane));
+    let light = r.find(&AppMsg::ToggleLight);
+    for gone in [Msg::Rotate, Msg::Font(1), Msg::DateTime, Msg::AutoRotate] {
+        let m = r.q(gone);
+        assert!((0..1200).step_by(7).all(|y| (0..825).step_by(7).all(|x| r.app.hit(x, y).map(|(h, _)| h) != Some(m.clone()))), "{m:?} is not offered in an app");
+    }
+    r.app.quick.open = false;
+    // The app's picture: stripes Rosie never draws.
+    let pic: Vec<u8> = (0..825 * 1200).map(|i| if (i / 825 / 40) % 2 == 0 { 255 } else { 102 }).collect();
+    r.st.borrow_mut().screen.copy_from_slice(&pic);
+    let (was_air, was_light, screen) = (r.app.quick.airplane, r.app.light_on, r.app.screen.clone());
+    r.touch(TouchPhase::Down, air.x + 20, air.y + 20, 300);
+    r.touch(TouchPhase::Up, air.x + 20, air.y + 20, 80);
+    r.touch(TouchPhase::Down, light.x + light.w as i32 - 40, light.y + 20, 300);
+    r.touch(TouchPhase::Up, light.x + light.w as i32 - 40, light.y + 20, 80);
+    // Outside the card: close.
+    r.touch(TouchPhase::Down, 412, 1100, 300);
+    r.touch(TouchPhase::Up, 412, 1100, 80);
+    let mut paused = vec![];
+    crate::apps::quick_over(&mut r.app, &mut r.p, &mut |on| paused.push(on)).unwrap();
+    assert_eq!(paused, [true, false], "the app is stopped while the panel is up, then goes on");
+    assert_eq!(r.app.quick.airplane, !was_air);
+    assert_eq!(r.app.light_on, !was_light);
+    assert!(!r.app.quick.open);
+    assert!(r.st.borrow().script.is_empty(), "the closing tap was taken");
+    assert_eq!(r.app.screen, screen, "Rosie is where it was");
+    assert!(r.app.apps.under.is_none());
+    assert!(r.st.borrow().screen == pic, "the app's picture is back, pixel for pixel");
+}
+
+#[test]
+fn over_a_running_app_a_key_closes_the_panel() {
+    let mut r = Rig::new();
+    r.app.quick.in_app = true;
+    let pic = vec![204u8; 825 * 1200];
+    r.st.borrow_mut().screen.copy_from_slice(&pic);
+    r.st.borrow_mut().script.push_back(vec![Event::Key { key: Key::PageForward, down: true, time_ms: 2000 }]);
+    // Would toggle airplane mode if the panel were still up.
+    r.touch(TouchPhase::Down, 300, 300, 300);
+    let mut n = 0;
+    crate::apps::quick_over(&mut r.app, &mut r.p, &mut |_| n += 1).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(r.st.borrow().script.len(), 1, "input after the panel closed is left alone");
+    assert!(r.st.borrow().screen == pic);
+}

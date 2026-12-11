@@ -105,11 +105,20 @@ Only changed areas are refreshed. `Stay` leaves the screen as is (and undoes pre
   `Power` overrides the default; exit then is your job (`Flow::Exit`).
 - `Ctx`: `size()` (825x1200), `env()`, `platform_mut()` (light, power, wifi, clock, system, ...),
   `text()` / `text_mut()` (the text engine, see below), `open_in_reader(path)`, `time_text()`, `battery()`, `request_full_refresh()` (next update is GC16),
+  `hour24()` and `clock_text(hour, minute)` (the user's 12/24-hour choice: write every time of
+  day with `clock_text`), `wifi_connected()`,
   `draw_raw(|canvas| ..)` / `draw_raw_as(change, ..)`: paint pixels yourself (games); the
   result goes through the same planner. The next `Flow::Redraw` shows `view()` again.
-- `rosie_app::ui::app_frame(cx, title, close_msg, body)`: Rosie's status bar (time, battery),
-  a header with a close (X) button and the title in Title type, the body below it (full
-  width: pad with `MARGIN` yourself).
+- `rosie_app::ui::app_frame(cx, title, close_msg, body)`: Rosie's status bar (time, Wi-Fi,
+  an attached keyboard or mouse, battery), a header with a close (X) button and the title in
+  Title type, the body below it (full width: pad with `MARGIN` yourself). An app with its own
+  frame puts `rosie_app::ui::app_status_bar(cx)` on top.
+- Quick settings: a swipe down from the top edge (the top 120 px) or a tap on the status bar
+  (the top 40 px) opens Rosie's quick settings over the app (light, Wi-Fi, airplane mode,
+  refresh, sleep). Rosie does this for every app: it pauses the app (SIGSTOP), draws the panel
+  over the app's picture, puts the picture back and lets the app go on. The app still sees
+  that swipe or tap, so keep controls out of the top 40 px and do not bind a swipe down that
+  starts at the top edge.
 - Widgets, theme constants (grey levels, spacing, type styles) and the design rules:
   `rosie_app::rosie_ui` and `docs/streams/B-design.md`. Targets at least 56 px; no scrolling,
   page your lists; only the panel's 16 greys. `rosie_app::rosie_platform` is re-exported too.

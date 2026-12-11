@@ -200,8 +200,12 @@ pub fn sim_shots(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path)
     app.quick.open = true;
     app.quick.note = Some("Airplane mode is on: turn it off to use Wi-Fi".into());
     shot(app, p, "airplane")?;
-    app.quick.open = false;
+    // Over a running app: only what applies there.
+    app.quick.in_app = true;
     app.quick.note = None;
+    shot(app, p, "in-app")?;
+    app.quick.in_app = false;
+    app.quick.open = false;
     shot(app, p, "airplane-bar")?;
     app.quick.airplane = false;
     crate::rotate::apply(app, p, crate::rotate::Rotation::R180);
@@ -242,6 +246,15 @@ pub fn overlay(app: &mut App, root: E) -> E {
         .flex(1, spacer_el())
         .flex(1, spacer_el())
         .flex(1, spacer_el());
+    // Over a running app: no rotation (apps are upright), no reader text size, and nothing
+    // that opens a screen of Rosie.
+    let in_app = q.in_app;
+    let r_app = row(vec![])
+        .gap(M)
+        .flex(1, tile(Icon::Wifi, "Wi-Fi", wifi_on, Msg::Wifi))
+        .flex(1, tile(Icon::Airplane, "Airplane", q.airplane, Msg::Airplane))
+        .flex(1, tile(Icon::Refresh, "Refresh", false, Msg::Refresh))
+        .flex(1, tile(Icon::Moon, "Sleep", false, Msg::Sleep));
     let mut col = column(vec![
         gap_px(S as u32),
         list_row("Frontlight")
@@ -251,11 +264,13 @@ pub fn overlay(app: &mut App, root: E) -> E {
         slider_row(Icon::Sun, app.brightness, AppMsg::Brightness),
         slider_row(Icon::Warmth, app.warmth, AppMsg::Warmth),
         gap_px(M as u32),
-        padding((0, MARGIN, 0, MARGIN), r1.el()).el(),
-        gap_px(M as u32),
-        padding((0, MARGIN, 0, MARGIN), r2.el()).el(),
     ]);
-    if app.orient.has_accel {
+    if in_app {
+        col = col.push(padding((0, MARGIN, 0, MARGIN), r_app.el()).el());
+    } else {
+        col = col.push(padding((0, MARGIN, 0, MARGIN), r1.el()).el()).push(gap_px(M as u32)).push(padding((0, MARGIN, 0, MARGIN), r2.el()).el());
+    }
+    if app.orient.has_accel && !in_app {
         col = col.push(gap_px(M as u32)).push(padding((0, MARGIN, 0, MARGIN), r3.el()).el());
     }
     if let Some(n) = &q.note {

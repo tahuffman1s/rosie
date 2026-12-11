@@ -105,7 +105,7 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
 
     // Progress, drawn from a job that is not really running.
     let (tx, rx) = channel();
-    app.apps.job = Some(Job { id: "dev.example.sudoku".into(), name: "Sudoku".into(), kind: JobKind::Install, total: 480 << 10, done: Arc::new(AtomicU64::new(190 << 10)), rx });
+    app.apps.job = Some(Job { id: "dev.example.sudoku".into(), name: "Sudoku".into(), kind: JobKind::Install, total: 480 << 10, done: Arc::new(AtomicU64::new(190 << 10)), rx, queued: false });
     shot(app, p, state, out, "installing")?;
     drop(tx);
     app.apps.job = None;
