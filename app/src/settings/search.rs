@@ -68,6 +68,7 @@ pub const TABLE: &[Item] = &[
     Item { name: "Boot logo", section: "Display", keywords: "startup image splash picture", root: true, target: || open(Page::Images(Kind::Logo)) },
     Item { name: "Sleep image", section: "Display", keywords: "standby screensaver picture cover", root: true, target: || open(Page::Images(Kind::Sleep)) },
     Item { name: "Sleep after", section: "Display", keywords: "auto sleep idle minutes timeout power screen off", root: true, target: || AppMsg::CycleSleep },
+    Item { name: "Power off after", section: "Display", keywords: "auto power off shutdown sleep hours battery switch off", root: true, target: || AppMsg::Set(SMsg::PowerOffAfter) },
     Item { name: "Storage", section: "Device", keywords: "sd card microsd eject unmount internal memory space free disk", root: true, target: || open(Page::Storage) },
     Item { name: "USB connection", section: "Device", keywords: "usb drive computer cable connect charge only mass storage pc books transfer", root: true, target: || AppMsg::Set(SMsg::Usb(crate::usb::Msg::CycleMode)) },
     Item { name: "Overnight tasks", section: "Device", keywords: "night wake alarm update check calibre sync scheduled automatic maintenance", root: true, target: || AppMsg::Set(SMsg::Overnight) },

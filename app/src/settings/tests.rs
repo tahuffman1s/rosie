@@ -293,6 +293,8 @@ fn fit_leaves_white_bars_and_fill_does_not() {
 #[test]
 fn power_key_shows_the_sleep_image_then_suspends() {
     let mut r = Rig::new();
+    // These look at the sleep alone: no power-off alarm in the log.
+    r.app.prefs.set(crate::overnight::PREF_OFF, 0u32);
     let paths = r.paths();
     let pix: Vec<u8> = (0..825 * 1200)
         .map(|i| ((i % 825) / 52 * 17) as u8)
@@ -315,6 +317,8 @@ fn power_key_shows_the_sleep_image_then_suspends() {
 #[test]
 fn power_key_without_an_image_still_sleeps() {
     let mut r = Rig::new();
+    // These look at the sleep alone: no power-off alarm in the log.
+    r.app.prefs.set(crate::overnight::PREF_OFF, 0u32);
     r.key(Key::Power);
     assert_eq!(r.power_log(), vec!["suspend".to_string()]);
     assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
@@ -384,12 +388,16 @@ fn logs_and_device_info_show_the_system_facts() {
 fn suspend_retries_ebusy_three_times() {
     // Two refusals: the third attempt sleeps.
     let mut r = Rig::new();
+    // These look at the sleep alone: no power-off alarm in the log.
+    r.app.prefs.set(crate::overnight::PREF_OFF, 0u32);
     r.st.borrow_mut().suspend_busy = 2;
     r.key(Key::Power);
     assert_eq!(r.power_log(), vec!["suspend busy", "suspend busy", "suspend"]);
     assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
     // Four refusals: gives up after three retries, and the screen comes back.
     let mut r = Rig::new();
+    // These look at the sleep alone: no power-off alarm in the log.
+    r.app.prefs.set(crate::overnight::PREF_OFF, 0u32);
     r.st.borrow_mut().suspend_busy = 4;
     r.key(Key::Power);
     assert_eq!(r.power_log(), vec!["suspend busy"; 4]);

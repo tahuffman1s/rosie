@@ -81,6 +81,7 @@ pub enum Msg {
     Usb(crate::usb::Msg),
     /// Cycle the overnight-tasks setting (`crate::overnight`).
     Overnight,
+    PowerOffAfter,
     /// USB accessories (`crate::usbhost`).
     UsbHost(crate::usbhost::Msg),
 }
@@ -214,6 +215,7 @@ pub fn root_view(app: &mut App) -> E {
             nav_row("Boot logo", Some(custom(m.img.has(Kind::Logo))), open(Page::Images(Kind::Logo)), false),
             nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), false),
             list_row("Sleep after").trailing(Trailing::Text(crate::idle::label(app))).on_tap(AppMsg::CycleSleep).el(),
+            crate::overnight::off_row(app, set(Msg::PowerOffAfter)),
         ]),
         ("Apps", crate::apps::settings_rows(app)),
         ("Device", vec![
@@ -329,6 +331,10 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::UsbHost(m) => crate::usbhost::update(app, p, m),
         Msg::Overnight => {
             crate::overnight::cycle(app);
+            Ok(Change::Content)
+        }
+        Msg::PowerOffAfter => {
+            crate::overnight::off_cycle(app);
             Ok(Change::Content)
         }
     }

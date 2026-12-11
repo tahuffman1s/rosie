@@ -12,6 +12,12 @@
 //!
 //! Any key or touch in between, USB drive mode, or a running download/install ends the
 //! maintenance at once and Rosie carries on as awake (the caller redraws).
+//!
+//! Power off after a long sleep (`power.off_after_h`, 2 hours unless changed, 0: never):
+//! the same alarm also wakes the device that long after it went to sleep, and it then
+//! switches itself off with the sleep image still on the screen. A key press in between
+//! starts the count again at the next sleep. On the charger it sleeps on and looks again
+//! after the same time. A device that is off cannot run the overnight tasks.
 use std::time::{Duration, Instant};
 
 use crate::app::App;
@@ -23,6 +29,10 @@ pub const PREF_ENABLED: &str = "overnight.enabled";
 pub const PREF_HOUR: &str = "overnight.hour";
 pub const PREF_LAST: &str = "overnight.last_run";
 pub const DEFAULT_HOUR: u32 = 3;
+/// Settings key: hours asleep before the device switches itself off (0: never).
+pub const PREF_OFF: &str = "power.off_after_h";
+pub const OFF_CHOICES: [u32; 5] = [1, 2, 4, 8, 0];
+pub const DEFAULT_OFF_H: u32 = 2;
 pub const HOURS: [u32; 5] = [1, 2, 3, 4, 5];
 
 /// Minutes after the hour (a constant spread of devices would need a device id).
@@ -88,6 +98,33 @@ pub fn settings_row(app: &App, on_tap: crate::app::Msg) -> El<crate::app::Msg> {
     list_row("Overnight tasks")
         .subtitle("Wakes to check for updates and sync Calibre, then sleeps again")
         .trailing(Trailing::Text(label(app)))
+        .on_tap(on_tap)
+        .el()
+}
+
+pub fn off_hours(app: &App) -> u32 {
+    app.prefs.get_or(PREF_OFF, DEFAULT_OFF_H)
+}
+
+pub fn off_label(app: &App) -> String {
+    match off_hours(app) {
+        0 => "never".to_string(),
+        1 => "1 hour".to_string(),
+        n => format!("{n} hours"),
+    }
+}
+
+/// 1, 2, 4, 8 hours, never.
+pub fn off_cycle(app: &mut App) {
+    let i = OFF_CHOICES.iter().position(|&h| h == off_hours(app)).map_or(0, |i| (i + 1) % OFF_CHOICES.len());
+    app.prefs.set(PREF_OFF, OFF_CHOICES[i]);
+}
+
+/// The Settings row (tap: next choice).
+pub fn off_row(app: &App, on_tap: crate::app::Msg) -> El<crate::app::Msg> {
+    list_row("Power off after")
+        .subtitle("Switches off when it has slept this long")
+        .trailing(Trailing::Text(off_label(app)))
         .on_tap(on_tap)
         .el()
 }
@@ -184,9 +221,13 @@ fn plan(app: &App, p: &Platform) -> Plan {
     }
 }
 
-/// Arm the alarm for the coming sleep, or clear one armed before.
-fn arm(app: &mut App, p: &mut Platform) {
-    let at = next_alarm(&plan(app, p));
+/// Arm the alarm for the coming sleep, or clear one armed before: the overnight time or
+/// the power-off time (`off_at`), whichever comes first.
+fn arm(app: &mut App, p: &mut Platform, off_at: Option<i64>) {
+    let at = match (next_alarm(&plan(app, p)), off_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let Some(pw) = p.power.as_mut() else { return };
     match at {
         Some(t) => app.overnight.armed = pw.set_wake_alarm(Some(t)).is_ok(),
@@ -207,19 +248,51 @@ enum Outcome {
     Stay,
 }
 
+/// The alarm may be this early and still count as the power-off time (RTC rounding).
+const OFF_SLACK: i64 = 2;
+
+fn on_charger(p: &Platform) -> bool {
+    p.battery.as_ref().and_then(|b| b.state()).is_some_and(|s| s.charging)
+}
+
 /// Suspend as `settings::sleep_now` needs it: arms the alarm first, and when the alarm ends
-/// the sleep runs the maintenance and sleeps again. Returns when a key (or a failure,
-/// or input during the maintenance) ends the sleep, as `Power::suspend` does.
+/// the sleep runs the maintenance and sleeps again, or switches the device off when it has
+/// slept for the power-off time. Returns when a key (or a failure, or input during the
+/// maintenance) ends the sleep, as `Power::suspend` does.
 pub fn sleep(app: &mut App, p: &mut Platform) -> std::io::Result<()> {
     let mut maintained = false;
+    let off_s = i64::from(off_hours(app)) * 3600;
+    let mut off_at = (off_s > 0).then(|| p.clock.unix() + off_s);
     let r = loop {
-        arm(app, p);
+        // Slept long enough (the alarm, or the maintenance ran past the time): off, unless
+        // it is charging; a refused power-off is not tried again.
+        if off_at.is_some_and(|t| p.clock.unix() >= t - OFF_SLACK) {
+            if on_charger(p) {
+                off_at = Some(p.clock.unix() + off_s);
+            } else {
+                off_at = None;
+                match p.power.as_mut().map(|pw| pw.power_off()) {
+                    // Only a platform that does not really switch off comes back from this.
+                    Some(Ok(())) => break Ok(()),
+                    Some(Err(e)) => eprintln!("rosie: power off after sleep: {e}"),
+                    None => {}
+                }
+            }
+        }
+        arm(app, p, off_at);
         let Some(pw) = p.power.as_mut() else { break Err(std::io::Error::from(std::io::ErrorKind::Unsupported)) };
         let r = pw.suspend();
-        if r.is_err() || !enabled(app) || pw.last_wake() != WakeReason::Alarm {
+        if r.is_err() || pw.last_wake() != WakeReason::Alarm {
             break r;
         }
+        // The lights stay off after an alarm wake: put them back on any way out but off.
         maintained = true;
+        if off_at.is_some_and(|t| p.clock.unix() >= t - OFF_SLACK) {
+            continue;
+        }
+        if !enabled(app) {
+            break r;
+        }
         if let Outcome::Stay = maintain(app, p) {
             break r;
         }
@@ -446,13 +519,105 @@ mod tests {
     #[test]
     fn disabled_arms_and_logs_nothing() {
         let (_r, mut p, st, mut app) = rig();
+        app.prefs.set(PREF_OFF, 0u32);
         crate::settings::sleep_now(&mut app, &mut p).unwrap();
         assert_eq!(log(&st), ["suspend"]);
+    }
+
+    /// A clock that moves on by `step` seconds with every sleep (the sim's stands still).
+    struct SleepClock {
+        st: SimHandle,
+        base: i64,
+        step: i64,
+    }
+    impl rosie_platform::Clock for SleepClock {
+        fn unix(&self) -> i64 {
+            let slept = self.st.borrow().power_log.iter().filter(|l| *l == "suspend").count() as i64;
+            self.base + self.step * slept
+        }
+        fn utc_offset(&self) -> i32 {
+            0
+        }
+        fn set_utc_offset(&mut self, _offset_s: i32) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn sleep_clock(p: &mut Platform, st: &SimHandle, base: i64, step: i64) {
+        p.clock = Box::new(SleepClock { st: st.clone(), base, step });
+    }
+    fn charger(p: &mut Platform, charging: bool) {
+        p.battery = Some(Box::new(sim::SimBattery { state: rosie_platform::BatteryState { percent: 50, charging } }));
+    }
+
+    #[test]
+    fn off_cycle_and_label() {
+        let (p, _st) = sim::headless();
+        let mut app = App::new(&p, true);
+        assert_eq!(off_label(&app), "2 hours");
+        let mut seen = vec![];
+        for _ in 0..5 {
+            off_cycle(&mut app);
+            seen.push(off_label(&app));
+        }
+        assert_eq!(seen, ["4 hours", "8 hours", "never", "1 hour", "2 hours"]);
+    }
+
+    #[test]
+    fn a_key_before_the_power_off_time_just_wakes() {
+        let (_r, mut p, st, mut app) = rig();
+        crate::settings::sleep_now(&mut app, &mut p).unwrap();
+        assert_eq!(log(&st), [format!("alarm {}", T0 + 2 * 3600), "suspend".into()]);
+    }
+
+    #[test]
+    fn slept_for_the_power_off_time_switches_off() {
+        let (_r, mut p, st, mut app) = rig();
+        app.prefs.set(PREF_OFF, 1u32);
+        st.borrow_mut().alarm_wakes = 1;
+        charger(&mut p, false);
+        sleep_clock(&mut p, &st, T0, 3600);
+        crate::settings::sleep_now(&mut app, &mut p).unwrap();
+        assert_eq!(log(&st), [format!("alarm {}", T0 + 3600), "suspend".into(), "power_off".into(), "lights".into()]);
+    }
+
+    #[test]
+    fn on_the_charger_it_sleeps_on() {
+        let (_r, mut p, st, mut app) = rig();
+        app.prefs.set(PREF_OFF, 1u32);
+        st.borrow_mut().alarm_wakes = 1;
+        charger(&mut p, true);
+        sleep_clock(&mut p, &st, T0, 3600);
+        crate::settings::sleep_now(&mut app, &mut p).unwrap();
+        assert_eq!(
+            log(&st),
+            [format!("alarm {}", T0 + 3600), "suspend".into(), format!("alarm {}", T0 + 7200), "suspend".into(), "lights".into()]
+        );
+    }
+
+    #[test]
+    fn an_overnight_wake_before_the_power_off_time_still_runs() {
+        let (_r, mut p, st, mut app) = rig();
+        app.prefs.set(PREF_ENABLED, true);
+        app.prefs.set(PREF_HOUR, 3u32);
+        app.prefs.set(PREF_OFF, 8u32);
+        // 23:00: the overnight time (3:07) comes before the eight hours are over.
+        let d = day_start(T0, 0);
+        sleep_clock(&mut p, &st, d + 23 * 3600, 4 * 3600 + 420);
+        st.borrow_mut().alarm_wakes = 1;
+        crate::settings::sleep_now(&mut app, &mut p).unwrap();
+        let l = log(&st);
+        assert_eq!(l[0], format!("alarm {}", d + DAY + 3 * 3600 + 420));
+        assert_eq!(l[1], "suspend");
+        // After the maintenance it sleeps again, now towards the power-off time.
+        assert_eq!(l[2], format!("alarm {}", d + 31 * 3600));
+        assert_eq!(l[3], "suspend");
+        assert!(!l.contains(&"power_off".to_string()), "{l:?}");
     }
 
     #[test]
     fn alarm_wake_runs_headless_and_sleeps_again() {
         let (_r, mut p, st, mut app) = rig();
+        app.prefs.set(PREF_OFF, 0u32);
         app.prefs.set(PREF_ENABLED, true);
         app.prefs.set(PREF_HOUR, 3u32);
         st.borrow_mut().alarm_wakes = 1;
@@ -485,6 +650,7 @@ mod tests {
     fn input_during_maintenance_stays_awake_with_the_light() {
         use rosie_platform::{Event, Key};
         let (_r, mut p, st, mut app) = rig();
+        app.prefs.set(PREF_OFF, 0u32);
         app.prefs.set(PREF_ENABLED, true);
         st.borrow_mut().alarm_wakes = 1;
         st.borrow_mut().script.push_back(vec![Event::Key { key: Key::Power, down: true, time_ms: 1 }]);
