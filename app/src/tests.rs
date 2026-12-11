@@ -375,6 +375,16 @@ fn demo_library_is_loaded() {
 fn reader_pages_progress_and_reopen() {
     let mut r = Rig::new();
     let id = open_current(&mut r);
+    // The other chapters are counted on a background thread; until its result is taken in,
+    // the page numbers are estimates (on a slow machine this test used to read those).
+    for _ in 0..6000 {
+        crate::screens::reader::tick(&mut r.app, &mut r.p).unwrap();
+        if !crate::screens::reader::wants_tick(&r.app) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!crate::screens::reader::wants_tick(&r.app), "page counting finished");
     let start = r.page();
     let pages = r.app.reader.as_ref().unwrap().pages;
     assert!(pages >= 5, "{pages} pages");
