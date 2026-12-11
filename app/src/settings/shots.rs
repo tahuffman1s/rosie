@@ -90,6 +90,38 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
 
     go(app, p, Page::Wifi)?;
     shot(app, p, state, out, "wifi")?;
+    // VPN: two tunnels as the system would report them, one up (nothing is run: the
+    // simulator has no eros-vpn)
+    app.vpn.available = true;
+    app.vpn.tunnels = vec!["Home".into(), "Office".into()];
+    app.vpn.up = Some(crate::vpn::Up { name: "Home".into(), handshake: i64::MAX / 2, ..Default::default() });
+    app.vpn.auto = Some("Home".into());
+    app.screen = Screen::Setting(Page::Vpn);
+    shot(app, p, state, out, "vpn")?;
+    app.screen = Screen::Setting(Page::Group(super::Group::Connections));
+    shot(app, p, state, out, "group-connections-vpn")?;
+    app.vpn.kill = true;
+    app.vpn.up = None;
+    app.screen = Screen::Setting(Page::Vpn);
+    shot(app, p, state, out, "vpn-blocked")?;
+    app.vpn.kill = false;
+    // Firewall: as the system would report it (nothing is run in the simulator)
+    app.firewall.available = true;
+    app.firewall.enabled = true;
+    app.firewall.active = true;
+    app.firewall.rules = ["1 in tcp 22 any", "2 in tcp 8080 lan", "3 out both 25 any"].iter().filter_map(|l| crate::firewall::parse_rule(l)).collect();
+    app.firewall.pending = Some(3);
+    app.screen = Screen::Setting(Page::Firewall);
+    shot(app, p, state, out, "firewall")?;
+    app.firewall.pending = None;
+    app.firewall.draft = crate::firewall::Draft { port: "8080".into(), lan: true, ..Default::default() };
+    app.screen = Screen::Setting(Page::FirewallAdd);
+    shot(app, p, state, out, "firewall-add")?;
+    app.firewall.available = false;
+    app.vpn.available = false;
+    app.vpn.up = None;
+    app.vpn.auto = None;
+    app.screen = Screen::Setting(Page::Wifi);
     go(app, p, Page::WifiNetwork("Hearth".into()))?;
     shot(app, p, state, out, "wifi-detail")?;
     go(app, p, Page::WifiPassword("Meridian 5G".into()))?;

@@ -52,6 +52,12 @@ pub enum Page {
     DeviceInfo,
     /// Internal storage and the SD card.
     Storage,
+    /// WireGuard tunnels.
+    Vpn,
+    /// The packet filter: switch and rules.
+    Firewall,
+    /// Make a firewall rule.
+    FirewallAdd,
     /// What the status light shows.
     StatusLight,
     /// Look for, download and install a new eros.
@@ -111,6 +117,8 @@ pub enum Msg {
     PowerOffAfter,
     /// USB accessories (`crate::usbhost`).
     UsbHost(crate::usbhost::Msg),
+    Vpn(crate::vpn::Msg),
+    Firewall(crate::firewall::Msg),
 }
 
 pub struct State {
@@ -228,7 +236,7 @@ pub fn root_view(app: &mut App) -> E {
     let group = |g: Group| set(Msg::Open(Page::Group(g)));
     let ic = |name: &str, or: Icon| Icon::named(name).unwrap_or(or);
     let rows = vec![
-        category(Icon::Wifi, Group::Connections.title(), "Wi-Fi, airplane mode, Calibre, USB", Some(m.wifi.summary()), group(Group::Connections)),
+        category(Icon::Wifi, Group::Connections.title(), "Wi-Fi, VPN, firewall, Calibre, USB", Some(m.wifi.summary()), group(Group::Connections)),
         category(Icon::Sun, "Light", "Brightness and warmth", Some(light), open(Page::Frontlight)),
         category(Icon::Book, Group::Reading.title(), "Font, tap zones, dictionary, statistics", None, group(Group::Reading)),
         category(Icon::Contrast, Group::Screen.title(), "Rotation, refresh and speed", Some(display::label(app)), group(Group::Screen)),
@@ -257,6 +265,8 @@ fn group_rows(app: &App, g: Group) -> Vec<E> {
         Group::Connections => {
             let mut v = vec![nav_row("Wi-Fi", Some(m.wifi.summary()), open(Page::Wifi), false)];
             v.extend(crate::quick::settings_rows(app));
+            v.push(crate::vpn::settings_row(app));
+            v.push(crate::firewall::settings_row(app));
             v.extend(tail(crate::cal::settings_rows(app)));
             v.push(crate::usb::settings_row(app));
             v.push(crate::usbhost::settings_row(app));
@@ -357,6 +367,9 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::DeviceInfo => dev::info_view(app),
         Page::Update => update::view(app),
         Page::Storage => storage::storage_view(app),
+        Page::Vpn => crate::vpn::view(app),
+        Page::Firewall => crate::firewall::view(app),
+        Page::FirewallAdd => crate::firewall::add_view(app),
         Page::StatusLight => storage::light_view(app),
         Page::Sleeping => sleeping_view(app),
         Page::Search => search::view(app),
@@ -400,6 +413,8 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Storage(m) => storage::update(app, p, m),
         Msg::Usb(m) => crate::usb::update(app, p, m),
         Msg::UsbHost(m) => crate::usbhost::update(app, p, m),
+        Msg::Vpn(m) => crate::vpn::update(app, p, m),
+        Msg::Firewall(m) => crate::firewall::update(app, p, m),
         Msg::Overnight => {
             crate::overnight::cycle(app);
             Ok(Change::Content)
@@ -431,6 +446,9 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
         }
         Page::Update => app.settings.upd.on_open(),
         Page::Storage => storage::on_open(app, p),
+        Page::Vpn => crate::vpn::on_open(app),
+        Page::Firewall => crate::firewall::on_open(app),
+        Page::FirewallAdd => crate::firewall::on_open_add(app),
         Page::StatusLight => app.sd.note = None,
         Page::Search => search::on_open(app),
         Page::Logs => app.settings.dev.load_logs(p),

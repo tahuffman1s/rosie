@@ -19,6 +19,8 @@ mod timeset;
 mod typo;
 mod usb;
 mod usbhost;
+mod vpn;
+mod firewall;
 mod hwkeys;
 mod pointer;
 #[allow(dead_code)]

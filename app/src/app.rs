@@ -270,6 +270,10 @@ pub struct App {
     pub usb: crate::usb::State,
     /// USB accessories (`crate::usbhost`).
     pub usbhost: crate::usbhost::State,
+    /// WireGuard tunnels (`crate::vpn`).
+    pub vpn: crate::vpn::State,
+    /// The packet filter (`crate::firewall`).
+    pub firewall: crate::firewall::State,
     /// The mouse cursor (`crate::pointer`).
     pub(crate) pointer: crate::pointer::State,
     /// Attached USB keyboards and mice (`crate::hwkeys`).
@@ -354,6 +358,8 @@ impl App {
             sd: crate::sd::State::new(p),
             usb: crate::usb::State::new(p),
             usbhost: crate::usbhost::State::new(p),
+            vpn: crate::vpn::State::new(p),
+            firewall: crate::firewall::State::new(p),
             pointer: crate::pointer::State::new(w, h),
             hwkeys: Default::default(),
             prefs,
@@ -1306,6 +1312,8 @@ impl App {
         crate::settings::start(self, p);
         crate::timeset::start(self, p);
         crate::usbhost::start(self, p);
+        crate::vpn::start(self, p);
+        crate::firewall::start(self, p);
         self.redraw(p, Change::Screen)?;
         loop {
             // Wake every second only while something is busy; otherwise wake rarely (the Wi-Fi
@@ -1339,6 +1347,11 @@ impl App {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            // VPN: a look at the tunnel once a minute, only while one is up or automatic.
+            let timeout = match (timeout, crate::vpn::poll_timeout(self)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             // The status bar clock (next minute) and the auto-sleep deadline are the only
             // timers an idle reader needs.
             let timeout = match (timeout, crate::idle::next_wake(self, p)) {
@@ -1368,7 +1381,7 @@ impl App {
     /// Let every feature look at its background work; redraw once if any asks.
     pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
         let mut change: Option<Change> = None;
-        for f in [crate::usb::tick, crate::usbhost::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::orient::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick, crate::screens::reader::tick] {
+        for f in [crate::usb::tick, crate::usbhost::tick, crate::vpn::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::orient::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick, crate::screens::reader::tick] {
             if let Some(c) = f(self, p)? {
                 change = Some(match change {
                     Some(Change::Screen) | None => c,

@@ -39,7 +39,7 @@ pub fn thousands(n: usize) -> String {
 
 /// The status bar with clock, Wi-Fi and battery.
 pub fn status(app: &App) -> E {
-    let mut sb = status_bar(app.time()).wifi(app.wifi_on).airplane(app.quick.airplane).usb(app.usbhost.powered).keyboard(app.hwkeys.keyboard()).mouse(app.hwkeys.pointers > 0);
+    let mut sb = status_bar(app.time()).wifi(app.wifi_on).airplane(app.quick.airplane).usb(app.usbhost.powered).vpn(app.vpn.up.is_some()).keyboard(app.hwkeys.keyboard()).mouse(app.hwkeys.pointers > 0);
     if let Some(b) = app.battery() {
         sb = sb.battery(b.percent, b.charging);
     }

@@ -437,6 +437,8 @@ pub struct StatusBar {
     airplane: bool,
     /// A USB accessory is powered: "USB" next to the Wi-Fi icon.
     usb: bool,
+    /// A VPN tunnel is up: "VPN" next to the Wi-Fi icon.
+    vpn: bool,
     /// A hardware (USB) keyboard / mouse is attached: "KB" / "Mouse" next to the Wi-Fi icon.
     keyboard: bool,
     mouse: bool,
@@ -444,7 +446,7 @@ pub struct StatusBar {
     r: Rect,
 }
 pub fn status_bar(time: impl Into<String>) -> StatusBar {
-    StatusBar { time: time.into(), wifi: None, airplane: false, usb: false, keyboard: false, mouse: false, battery: None, r: ZERO }
+    StatusBar { time: time.into(), wifi: None, airplane: false, usb: false, vpn: false, keyboard: false, mouse: false, battery: None, r: ZERO }
 }
 impl StatusBar {
     pub fn wifi(mut self, connected: bool) -> Self {
@@ -459,6 +461,11 @@ impl StatusBar {
     /// A USB accessory is powered (host mode): shows "USB".
     pub fn usb(mut self, on: bool) -> Self {
         self.usb = on;
+        self
+    }
+    /// A VPN tunnel is up: shows "VPN".
+    pub fn vpn(mut self, on: bool) -> Self {
+        self.vpn = on;
         self
     }
     /// A USB keyboard is attached: shows "KB".
@@ -510,12 +517,7 @@ impl<M> Widget<M> for StatusBar {
             x -= 24 + if self.battery.is_some() { M } else { 0 };
             ic(c, if on { Icon::Wifi } else { Icon::WifiOff }, x);
         }
-        if self.usb {
-            let w = cx.text.width("USB", &st) as i32 + 2;
-            x -= w + M;
-            draw_centered(cx, c, "USB", &st, Rect::new(x, r.y, w as u32, r.h), TextAlign::Right);
-        }
-        for (on, name) in [(self.keyboard, "KB"), (self.mouse, "Mouse")] {
+        for (on, name) in [(self.vpn, "VPN"), (self.usb, "USB"), (self.keyboard, "KB"), (self.mouse, "Mouse")] {
             if on {
                 let w = cx.text.width(name, &st) as i32 + 2;
                 x -= w + M;

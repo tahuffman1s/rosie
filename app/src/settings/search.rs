@@ -73,6 +73,8 @@ pub const TABLE: &[Item] = &[
     Item { name: "Storage", section: "Storage", keywords: "sd card microsd eject unmount internal memory space free disk", root: true, target: || open(Page::Storage) },
     Item { name: "USB connection", section: "Wi-Fi & connections", keywords: "usb drive computer cable connect charge only mass storage pc books transfer", root: true, target: || AppMsg::Set(SMsg::Usb(crate::usb::Msg::CycleMode)) },
     Item { name: "Overnight tasks", section: "Sleep & power", keywords: "night wake alarm update check calibre sync scheduled automatic maintenance", root: true, target: || AppMsg::Set(SMsg::Overnight) },
+    Item { name: "VPN", section: "Wi-Fi & connections", keywords: "wireguard tunnel private network secure proxy kill switch killswitch block traffic", root: true, target: || open(Page::Vpn) },
+    Item { name: "Firewall", section: "Wi-Fi & connections", keywords: "firewall rules ports block allow incoming outgoing ufw nftables security", root: true, target: || open(Page::Firewall) },
     Item { name: "USB accessories", section: "Wi-Fi & connections", keywords: "usb keyboard mouse pedal page turner presenter otg host peripheral power", root: true, target: || AppMsg::Set(SMsg::UsbHost(crate::usbhost::Msg::Toggle)) },
     Item { name: "Keyboard", section: "Device & updates", keywords: "layout usb hardware typing us uk de fr german french english qwerty qwertz azerty", root: true, target: || open(Page::Keyboard) },
     Item { name: "Eject SD card", section: "Storage", keywords: "sd microsd unmount remove safely storage", root: false, target: || open(Page::Storage) },
