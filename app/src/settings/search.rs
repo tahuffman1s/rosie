@@ -59,6 +59,7 @@ pub const TABLE: &[Item] = &[
     Item { name: "Wi-Fi", section: "Connections", keywords: "wifi wireless network internet", root: true, target: || open(Page::Wifi) },
     Item { name: "Airplane mode", section: "Connections", keywords: "flight offline radio", root: true, target: || AppMsg::Quick(crate::quick::Msg::Airplane) },
     Item { name: "Calibre", section: "Connections", keywords: "wireless device library sync books", root: true, target: || AppMsg::Cal(crate::cal::Msg::Open(crate::cal::Page::Main)) },
+    Item { name: "Orientation", section: "Display", keywords: "rotate rotation portrait landscape auto turn upside down screen", root: true, target: || open(Page::Rotation) },
     Item { name: "Full refresh every", section: "Display", keywords: "refresh ghosting flash pages screen", root: true, target: || AppMsg::CycleFull },
     Item { name: "Screen speed", section: "Display", keywords: "refresh speed quality balanced waveform e-ink fast", root: true, target: || AppMsg::Eink(crate::eink::Msg::CycleBias) },
     Item { name: "Fast mode", section: "Display", keywords: "refresh fast typing keyboard e-ink black white", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleFast) },
@@ -71,6 +72,7 @@ pub const TABLE: &[Item] = &[
     Item { name: "USB connection", section: "Device", keywords: "usb drive computer cable connect charge only mass storage pc books transfer", root: true, target: || AppMsg::Set(SMsg::Usb(crate::usb::Msg::CycleMode)) },
     Item { name: "Overnight tasks", section: "Device", keywords: "night wake alarm update check calibre sync scheduled automatic maintenance", root: true, target: || AppMsg::Set(SMsg::Overnight) },
     Item { name: "USB accessories", section: "Device", keywords: "usb keyboard mouse pedal page turner presenter otg host peripheral power", root: true, target: || AppMsg::Set(SMsg::UsbHost(crate::usbhost::Msg::Toggle)) },
+    Item { name: "Keyboard", section: "Device", keywords: "layout usb hardware typing us uk de fr german french english qwerty qwertz azerty", root: true, target: || open(Page::Keyboard) },
     Item { name: "Eject SD card", section: "Device", keywords: "sd microsd unmount remove safely storage", root: false, target: || open(Page::Storage) },
     Item { name: "Status light", section: "Device", keywords: "led charging indicator storage activity blink off", root: true, target: || open(Page::StatusLight) },
     Item { name: "Device info", section: "Device", keywords: "about model serial memory storage battery version kernel", root: true, target: || open(Page::DeviceInfo) },
@@ -167,7 +169,7 @@ pub fn view(app: &mut App) -> E {
     }));
     let head = column(vec![header("Search").back(AppMsg::Back).el(), padding((S, MARGIN, S, MARGIN), field.el()).el()]);
     let mut body = column(vec![head.el()]).flex(1, list.el());
-    if typing {
+    if typing && crate::hwkeys::osk(app) {
         body = body.push(keyboard(kb, |k| s(Msg::Key(k))).enter_label("Done").el());
     }
     crate::screens::frame(app, body.el(), None, false)

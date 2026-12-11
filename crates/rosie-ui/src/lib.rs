@@ -5,6 +5,7 @@ pub use rosie_platform::{Frame, Rect, Refresh, Waveform};
 pub mod canvas;
 pub mod gesture;
 pub mod icons;
+pub mod pointer;
 pub mod refresh;
 pub mod svg;
 pub mod text;

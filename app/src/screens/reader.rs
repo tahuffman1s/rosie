@@ -217,6 +217,7 @@ pub fn turn(app: &mut App, d: i32) -> Change {
     if let Some(c) = crate::readx::advance_view(app, d) {
         return c;
     }
+    crate::orient::page_turn(app);
     let Some(r) = &app.reader else { return Change::Content };
     app.lib.hold_background(crate::index::HOLD);
     let target = (r.page as i64 + d as i64).clamp(0, r.pages as i64 - 1) as usize;

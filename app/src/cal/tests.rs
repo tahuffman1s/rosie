@@ -136,12 +136,25 @@ fn rb(id: u64, title: &str) -> RemoteBook {
     }
 }
 
+/// The real server worker also answers the Browse request (127.0.0.1:1 refuses at once) with
+/// the current token. Wait for that answer before the test feeds its own, or it can land after
+/// the test's and replace the listing with "Failed" (the old flake).
+fn worker_gives_up(t: &mut T) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(t.app.cal.srv.books, Load::Failed(_)) {
+        assert!(std::time::Instant::now() < end, "the worker never answered");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        poll_server(&mut t.app);
+    }
+}
+
 #[test]
 fn server_replies_fill_the_listing_and_downloads_rescan() {
     let mut t = rig();
     t.app.prefs.set("calibre.server", "127.0.0.1:1");
     update(&mut t.app, &mut t.p, Msg::Browse(Src { title: "Newest".into(), query: String::new(), order: Order::Newest })).unwrap();
     assert!(matches!(t.app.cal.srv.books, Load::Loading));
+    worker_gives_up(&mut t);
     let token = t.app.cal.srv.token;
     // A stale answer is ignored.
     t.app.cal.srv.reply.send(SMsg::Books { token: token - 1, lib: "x".into(), libs: vec![], res: Err("old".into()) }).unwrap();
@@ -187,6 +200,7 @@ fn server_book_list_fills_its_pages_and_covers_follow_the_shown_page() {
     t.app.prefs.set("calibre.server", "127.0.0.1:1");
     let src = Src { title: "Newest".into(), query: String::new(), order: Order::Newest };
     update(&mut t.app, &mut t.p, Msg::Browse(src.clone())).unwrap();
+    worker_gives_up(&mut t);
     let token = t.app.cal.srv.token;
     let items: Vec<RemoteBook> = (0..40).map(|i| rb(i, &format!("Book {i}"))).collect();
     let page = rosie_calibre::Paged { items, total: 40, offset: 0 };

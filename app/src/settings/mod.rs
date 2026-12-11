@@ -1,7 +1,9 @@
 //! Settings pages below the Settings tab: frontlight, Wi-Fi, boot logo and sleep image,
 //! developer tools, device info. Own state and messages; `app.rs` only routes to here.
 mod dev;
+mod display;
 mod images;
+mod keyboard;
 pub mod parts;
 mod search;
 mod shots;
@@ -58,6 +60,10 @@ pub enum Page {
     Sleeping,
     /// Search the settings by name.
     Search,
+    /// Layout of USB keyboards.
+    Keyboard,
+    /// Auto, portrait or landscape (`display`).
+    Rotation,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +74,8 @@ pub enum Msg {
     Dev(dev::Msg),
     Update(update::Msg),
     Search(search::Msg),
+    Keyboard(keyboard::Msg),
+    Display(display::Msg),
     Storage(storage::Msg),
     /// USB drive mode (`crate::usb`).
     Usb(crate::usb::Msg),
@@ -101,6 +109,16 @@ impl State {
     }
 }
 
+/// A key for the settings search field (`crate::hwkeys`).
+pub(crate) fn search_key(k: KeyPress) -> AppMsg {
+    AppMsg::Set(Msg::Search(search::Msg::Key(k)))
+}
+
+/// A key for the Wi-Fi password field (`crate::hwkeys`).
+pub(crate) fn wifi_key(k: KeyPress) -> AppMsg {
+    AppMsg::Set(Msg::Wifi(wifi::Msg::Key(k)))
+}
+
 /// Background work of the settings pages (Wi-Fi waiting for the radio).
 pub use wifi::{busy as wifi_busy, FAST as WIFI_FAST, POLL as WIFI_POLL, PROBE as WIFI_PROBE};
 
@@ -125,10 +143,7 @@ pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
     let polled = wifi::poll(app, p);
     let upd = update::tick(app, p);
     // The Orientation page shows the live reading (once a second via `wants_tick`).
-    let ori = crate::orient::on_orientation_page(app).then(|| {
-        crate::orient::refresh(app, p);
-        Change::Content
-    });
+    let ori = crate::orient::on_orientation_page(app).then(|| crate::orient::refresh(app, p)).filter(|c| *c).map(|_| Change::Content);
     Ok(if busy || polled { Some(Change::Content) } else { upd.or(ori) })
 }
 
@@ -190,6 +205,7 @@ pub fn root_view(app: &mut App) -> E {
         ("Connections", conn),
         ("Display", vec![
             section("Display"),
+            nav_row("Orientation", Some(display::label(app)), open(Page::Rotation), false),
             list_row("Full refresh every").trailing(Trailing::Text(refresh)).on_tap(AppMsg::CycleFull).el(),
             list_row("Screen speed").trailing(Trailing::Text(crate::eink::bias_label(pol.bias).into())).on_tap(AppMsg::Eink(crate::eink::Msg::CycleBias)).el(),
             list_row("Fast mode").trailing(Trailing::Text(crate::eink::on_off(pol.fast).into())).on_tap(AppMsg::Eink(crate::eink::Msg::ToggleFast)).el(),
@@ -206,6 +222,7 @@ pub fn root_view(app: &mut App) -> E {
             crate::usb::settings_row(app),
             crate::overnight::settings_row(app, set(Msg::Overnight)),
             crate::usbhost::settings_row(app),
+            nav_row("Keyboard", Some(crate::hwkeys::layout().label().to_string()), open(Page::Keyboard), false),
             nav_row("Status light", Some(app.sd.light.label().to_string()), open(Page::StatusLight), false),
             nav_row("Device info", None, open(Page::DeviceInfo), false),
             nav_row("System update", update::row_value(app), open(Page::Update), false),
@@ -271,6 +288,8 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::StatusLight => storage::light_view(app),
         Page::Sleeping => sleeping_view(app),
         Page::Search => search::view(app),
+        Page::Keyboard => keyboard::view(app),
+        Page::Rotation => display::view(app),
     }
 }
 
@@ -303,6 +322,8 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::Dev(m) => dev::update(app, p, m),
         Msg::Update(m) => update::update(app, p, m),
         Msg::Search(m) => search::update(app, p, m),
+        Msg::Keyboard(m) => keyboard::update(app, p, m),
+        Msg::Display(m) => display::update(app, p, m),
         Msg::Storage(m) => storage::update(app, p, m),
         Msg::Usb(m) => crate::usb::update(app, p, m),
         Msg::UsbHost(m) => crate::usbhost::update(app, p, m),
@@ -381,6 +402,7 @@ pub fn sleep_now(app: &mut App, p: &mut Platform) -> io::Result<()> {
         .and_then(|_| p.display.wait_idle(Duration::from_secs(10)))
         .and_then(|_| match p.power.as_mut() {
             Some(_) => {
+                crate::orient::pause(app);
                 let r = crate::overnight::sleep(app, p);
                 app.last_wake = Some(std::time::Instant::now());
                 // The network may have come or gone while asleep.

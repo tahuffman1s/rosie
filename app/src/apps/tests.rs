@@ -269,3 +269,16 @@ fn store_list_fills_its_pages() {
     let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
     assert!(pages >= 2, "40 store apps need several pages");
 }
+
+#[test]
+fn fonts_added_by_an_app_are_listed_when_it_exits() {
+    let mut r = Rig::new();
+    let root = r.app.apps.apps_root.clone();
+    let script = "mkdir -p \"$ROSIE_BOOKS/fonts\" && printf x > \"$ROSIE_BOOKS/fonts/Added-Regular.ttf\"";
+    fake::write_app(&root, "dev.test.fonts", "Fonts", "1.0.0", "", script, 1);
+    r.app.apps.reload();
+    assert!(!r.app.typo.families.iter().any(|f| f.id == "user:Added"));
+    r.send(Msg::Launch("dev.test.fonts".into()));
+    assert_eq!(r.app.apps.notice, None);
+    assert!(r.app.typo.families.iter().any(|f| f.id == "user:Added"), "listed without a restart");
+}

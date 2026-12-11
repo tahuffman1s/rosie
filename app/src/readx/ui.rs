@@ -622,13 +622,16 @@ fn annots_view(app: &mut App) -> E {
 fn note_view(app: &mut App) -> E {
     let ui = &app.readx.ui;
     let quote = ui.note_sel.as_ref().map(|s| s.text.clone()).unwrap_or_default();
-    let body = column(vec![
+    let mut body = column(vec![
         header("Note").back(AppMsg::Back).el(),
         padding((S, MARGIN, S, MARGIN), label(format!("\u{201c}{quote}\u{201d}"), BODY_SERIF.color(INK_2)).lines(3).el()).el(),
         padding((S, MARGIN, S, MARGIN), text_field(&ui.note, "Write a note").focused(true).el()).el(),
     ])
     .flex(1, spacer_el())
-    .push(keyboard(ui.note_kb, |k| msg(Msg::Key(k))).enter_label("Save").el());
+    ;
+    if crate::hwkeys::osk(app) {
+        body = body.push(keyboard(ui.note_kb, |k| msg(Msg::Key(k))).enter_label("Save").el());
+    }
     frame(app, body.el(), None, false)
 }
 

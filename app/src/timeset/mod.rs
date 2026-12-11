@@ -331,7 +331,7 @@ fn zones_view(app: &mut App) -> E {
         col = col.push(note(format!("Now: {}.", zone_label(&app.timeset)), BODY.color(INK_2)));
     }
     let mut body = column(vec![col.el()]).flex(1, list.el());
-    if typing {
+    if typing && crate::hwkeys::osk(app) {
         body = body.push(keyboard(app.timeset.kb, |k| m(Msg::Key(k))).enter_label("Done").el());
     }
     crate::screens::frame(app, body.el(), None, false)

@@ -3,12 +3,14 @@
 
 use crate::env::AppEnv;
 use rosie_platform::{
-    retry_busy, sim, BatteryState, Event, Key, Platform, Rect, TouchPhase, SUSPEND_RETRIES, SUSPEND_RETRY_GAP,
+    nav_key, retry_busy, sim, BatteryState, Event, Key, Mods, Platform, PointerButton, PointerEv, Rect, TouchPhase,
+    SUSPEND_RETRIES, SUSPEND_RETRY_GAP,
 };
 use rosie_ui::canvas::Canvas;
 use rosie_ui::gesture::{Dir, Gesture, Recognizer};
 use rosie_ui::refresh::{Change, Planner};
 use rosie_ui::text::Text;
+use rosie_ui::widget::KeyPress;
 use rosie_ui::widget::{self, El};
 use std::collections::VecDeque;
 use std::io;
@@ -23,6 +25,40 @@ pub enum Flow {
     Stay,
     /// Leave with this exit code.
     Exit(i32),
+}
+
+/// One key of a USB keyboard (see `Event::Typed`). `code` is the evdev code, `ch` the
+/// character it types under the chosen layout with `mods` (None for Enter, Tab, Backspace,
+/// Delete, Esc, arrows, F-keys, modifiers, a pending dead key, and letters while Ctrl or Alt
+/// is held). `repeat` is true for auto-repeat key-downs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypedKey {
+    pub code: u16,
+    pub down: bool,
+    pub repeat: bool,
+    pub mods: Mods,
+    pub ch: Option<char>,
+    pub time_ms: u64,
+}
+
+impl TypedKey {
+    /// This key as a press of Rosie's on-screen keyboard, for an app whose text fields
+    /// are written against `KeyboardState::apply`: a typed character is `Literal` (shift
+    /// already applied), Backspace, Enter, Left and Right map to their `KeyPress`. Key-ups,
+    /// Ctrl/Alt/Meta combinations and every other key (arrows up/down, Esc, F-keys, Tab,
+    /// Delete) are `None`; handle those by `code` if the field needs them.
+    pub fn key_press(&self) -> Option<KeyPress> {
+        if !self.down || self.mods.ctrl || self.mods.alt || self.mods.meta {
+            return None;
+        }
+        match self.code {
+            14 => Some(KeyPress::Backspace),
+            28 | 96 => Some(KeyPress::Enter),
+            105 => Some(KeyPress::Left),
+            106 => Some(KeyPress::Right),
+            _ => self.ch.filter(|c| !c.is_control()).map(KeyPress::Literal),
+        }
+    }
 }
 
 pub trait RosieApp {
@@ -47,6 +83,23 @@ pub trait RosieApp {
             None
         }
     }
+    /// A key of a USB keyboard, every edge (down, repeat, up). The default maps key-downs
+    /// (also repeats) through [`rosie_platform::nav_key`] (page keys, arrows, space, Enter, Esc,
+    /// Home, Menu) to [`key`](RosieApp::key), so an app that only knows `key` is
+    /// usable from a keyboard. Override it to take text: type `key.ch`, handle Backspace etc.
+    /// by `key.code`. Return `None` for the default handling (Home exits).
+    fn typed(&mut self, key: TypedKey, cx: &mut Ctx) -> Option<Self::Msg> {
+        if !key.down {
+            return None;
+        }
+        nav_key(key.code, key.mods).and_then(|k| self.key(k, cx))
+    }
+    /// The attached keyboards or mice changed (hot-plug). The counts are also in
+    /// [`Ctx::keyboards`] / [`Ctx::pointers`]; return a message to redraw (hide or show an
+    /// on-screen keyboard). Default: nothing.
+    fn devices_changed(&mut self, _keyboards: u8, _pointers: u8, _cx: &mut Ctx) -> Option<Self::Msg> {
+        None
+    }
     fn swipe(&mut self, _dir: Dir, _cx: &mut Ctx) -> Option<Self::Msg> {
         None
     }
@@ -68,6 +121,8 @@ pub struct Ctx {
     shown: Vec<u8>,
     planner: Planner,
     pressed: Option<Rect>,
+    keyboards: u8,
+    pointers: u8,
 }
 
 impl Ctx {
@@ -84,7 +139,25 @@ impl Ctx {
             shown: vec![255; (w * h) as usize],
             planner,
             pressed: None,
+            keyboards: 0,
+            pointers: 0,
         }
+    }
+
+    /// Number of USB keyboards attached (from the platform's `Devices` events; 0 until the
+    /// first one arrives).
+    pub fn keyboards(&self) -> u8 {
+        self.keyboards
+    }
+
+    /// Number of mice attached.
+    pub fn pointers(&self) -> u8 {
+        self.pointers
+    }
+
+    /// Is a hardware keyboard attached? Hide the on-screen keyboard while it is.
+    pub fn has_keyboard(&self) -> bool {
+        self.keyboards > 0
     }
 
     /// Screen size in pixels (825 x 1200 portrait on the InkPad Lite).
@@ -285,6 +358,33 @@ impl<A: RosieApp> Runner<A> {
         Ok(())
     }
 
+    fn typed(&mut self, key: TypedKey) -> io::Result<()> {
+        if let Some(m) = self.app.typed(key, &mut self.cx) {
+            return self.dispatch(m);
+        }
+        // The default Home exits, as for a device key (Power has no keyboard equivalent).
+        if key.down && nav_key(key.code, key.mods) == Some(Key::Home) {
+            self.exit = Some(0);
+        }
+        Ok(())
+    }
+
+    fn devices(&mut self, keyboards: u8, pointers: u8) -> io::Result<()> {
+        self.cx.keyboards = keyboards;
+        self.cx.pointers = pointers;
+        if let Some(m) = self.app.devices_changed(keyboards, pointers, &mut self.cx) {
+            self.dispatch(m)?;
+        }
+        Ok(())
+    }
+
+    /// A mouse event: ignored on purpose. Rosie translates the mouse for every app (touches
+    /// and page keys through the app's input bridge, the cursor drawn by Rosie; see
+    /// `docs/apps.md`, "Mouse and keyboard in apps"), so handling it here too would act twice.
+    fn pointer(&mut self, _ev: PointerEv, _time_ms: u64) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Sim only: the virtual clock is the script's time. Fire `tick` for every
     /// `tick_every` that has passed since the last one.
     fn sim_ticks(&mut self) -> io::Result<()> {
@@ -350,10 +450,7 @@ impl<A: RosieApp> Runner<A> {
             }
         }
         for ev in events {
-            let (time_ms, touch) = match ev {
-                Event::Touch { time_ms, .. } => (time_ms, true),
-                Event::Key { time_ms, .. } => (time_ms, false),
-            };
+            let (time_ms, touch) = (ev.time_ms(), matches!(ev, Event::Touch { .. }));
             self.last_ms = time_ms;
             self.last_at = Instant::now();
             self.skew_ms = 0;
@@ -371,6 +468,12 @@ impl<A: RosieApp> Runner<A> {
                 }
             } else if let Event::Key { key, down, time_ms } = ev {
                 self.key(key, down, time_ms)?;
+            } else if let Event::Typed { code, down, repeat, mods, ch, time_ms } = ev {
+                self.typed(TypedKey { code, down, repeat, mods, ch, time_ms })?;
+            } else if let Event::Devices { keyboards, pointers, .. } = ev {
+                self.devices(keyboards, pointers)?;
+            } else if let Event::Pointer { ev, time_ms } = ev {
+                self.pointer(ev, time_ms)?;
             }
             if self.exit.is_some() {
                 return Ok(true);
@@ -437,10 +540,17 @@ pub fn run_with<A: RosieApp>(app: A, platform: Platform, env: AppEnv) -> io::Res
     Ok(code)
 }
 
+/// Marks an app binary built with an SDK that takes USB keyboards itself ([`RosieApp::typed`]).
+/// Rosie searches the app's executable for it: an app without it gets the keyboard
+/// translated into the keys it knows (page keys, Enter, Back, Home, Menu) instead.
+pub const SDK_INPUT_MARK: &[u8] = b"rosie-sdk-input:typed:1";
+
 /// Start the app the way Rosie does: platform from `ROSIE_PLATFORM`, then exit the
 /// process with the app's code. In sim mode, plays `ROSIE_SIM_SCRIPT` and saves the
 /// last frame to `ROSIE_SIM_OUT`.
 pub fn run<A: RosieApp>(app: A) -> ! {
+    // Kept in the binary: Rosie looks for it to know this app reads USB keyboards itself.
+    std::hint::black_box(SDK_INPUT_MARK);
     let env = AppEnv::from_env();
     let code = match run_env(app, env) {
         Ok(c) => c,
@@ -481,6 +591,11 @@ fn run_env<A: RosieApp>(app: A, env: AppEnv) -> io::Result<i32> {
 /// swipe X0 Y0 X1 Y1  a finger dragged
 /// key NAME           home power back menu enter pageforward pageback
 /// wait MS            time passes (the run goes on; the virtual clock moves and `tick` fires)
+/// typed CODE CH [shift] [ctrl] [alt] [altgr] [meta] [caps] [up] [repeat]
+///                    a USB keyboard key (evdev CODE; CH the typed character or `-` for none,
+///                    `space` for ' '); down then up, or only `up`, or a `repeat` down
+/// devices KB PTR     the attached keyboards and pointers (hot-plug)
+/// pointer move DX DY | pointer button left|right|middle down|up | pointer wheel DY
 /// ```
 ///
 /// The sim's clock is the script's: events carry their times, and after every step the
@@ -535,6 +650,69 @@ pub fn parse_script(text: &str) -> Result<VecDeque<Vec<Event>>, String> {
                     Event::Key { key, down: false, time_ms: t + 50 },
                 ]);
                 t += 200;
+            }
+            "typed" => {
+                let code = num(1)?;
+                let ch = match w.get(2).copied() {
+                    Some("-") => None,
+                    Some("space") => Some(' '),
+                    Some(c) if c.chars().count() == 1 => c.chars().next(),
+                    _ => return Err(format!("line {}: typed needs a character or - at word 3", n + 1)),
+                };
+                let mut mods = Mods::default();
+                let (mut up, mut repeat) = (false, false);
+                for m in &w[3..] {
+                    match *m {
+                        "shift" => mods.shift = true,
+                        "ctrl" => mods.ctrl = true,
+                        "alt" => mods.alt = true,
+                        "altgr" => mods.altgr = true,
+                        "meta" => mods.meta = true,
+                        "caps" => mods.caps_lock = true,
+                        "up" => up = true,
+                        "repeat" => repeat = true,
+                        m => return Err(format!("line {}: unknown typed flag {m:?}", n + 1)),
+                    }
+                }
+                let code = u16::try_from(code).map_err(|_| format!("line {}: bad key code", n + 1))?;
+                let ev = |down, repeat, time_ms| Event::Typed { code, down, repeat, mods, ch, time_ms };
+                if up {
+                    out.push_back(vec![ev(false, false, t)]);
+                } else if repeat {
+                    out.push_back(vec![ev(true, true, t)]);
+                } else {
+                    out.push_back(vec![ev(true, false, t), ev(false, false, t + 50)]);
+                }
+                t += 200;
+            }
+            "devices" => {
+                let (k, p) = (num(1)?, num(2)?);
+                let (keyboards, pointers) = (k.clamp(0, 255) as u8, p.clamp(0, 255) as u8);
+                out.push_back(vec![Event::Devices { keyboards, pointers, time_ms: t }]);
+                t += 100;
+            }
+            "pointer" => {
+                let ev = match (w.get(1).copied(), w.get(2).copied(), w.get(3).copied()) {
+                    (Some("move"), _, _) => PointerEv::Move { dx: num(2)?, dy: num(3)? },
+                    (Some("wheel"), _, _) => PointerEv::Wheel { dx: 0, dy: num(2)? },
+                    (Some("button"), Some(b), Some(d)) => {
+                        let button = match b {
+                            "left" => PointerButton::Left,
+                            "right" => PointerButton::Right,
+                            "middle" => PointerButton::Middle,
+                            b => return Err(format!("line {}: unknown button {b:?}", n + 1)),
+                        };
+                        let down = match d {
+                            "down" => true,
+                            "up" => false,
+                            d => return Err(format!("line {}: expected down or up, got {d:?}", n + 1)),
+                        };
+                        PointerEv::Button { button, down }
+                    }
+                    _ => return Err(format!("line {}: pointer move|button|wheel ...", n + 1)),
+                };
+                out.push_back(vec![Event::Pointer { ev, time_ms: t }]);
+                t += 100;
             }
             "wait" => {
                 t += num(1)?.max(0) as u64;

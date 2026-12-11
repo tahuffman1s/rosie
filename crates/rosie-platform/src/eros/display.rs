@@ -117,6 +117,19 @@ impl ErosDisplay {
         bilevel
     }
 
+    /// The inverse of [`copy_rect`](Self::copy_rect): what the framebuffer holds in `r`.
+    fn read_back(&self, r: Rect, out: &mut [u8]) {
+        // SAFETY: the mapping is map_len bytes; reading only.
+        let fb = unsafe { std::slice::from_raw_parts(self.map, self.map_len) };
+        let last_row = self.panel_h as usize - 1;
+        let w = r.w as usize;
+        for (i, y) in (r.y as usize..r.bottom() as usize).enumerate() {
+            for (j, x) in (r.x as usize..r.right() as usize).enumerate() {
+                out[i * w + j] = fb[(last_row - x) * self.stride + y];
+            }
+        }
+    }
+
     /// INFO, at most every 10 s unless `force`.
     fn read_info(&mut self, force: bool) -> Option<ioctl::Info> {
         if !force {
@@ -274,6 +287,14 @@ impl Display for ErosDisplay {
             temperature: info.map(|i| i.temperature),
         }
     }
+    fn read_rect(&mut self, r: Rect, out: &mut [u8]) -> io::Result<bool> {
+        let (sw, sh) = self.size();
+        if r.intersect(&Rect::new(0, 0, sw, sh)) != r || out.len() < (r.w * r.h) as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "area outside the screen"));
+        }
+        self.read_back(r, out);
+        Ok(true)
+    }
     fn wait_idle(&mut self, timeout: Duration) -> io::Result<()> {
         let ms = timeout.as_millis().min(60000) as u32;
         match self.io.wait(ioctl::WAIT_ALL, ms) {
@@ -354,6 +375,23 @@ mod tests {
         assert_eq!(ioctl::EROS_IOC_INFO, 2157463266);
         assert_eq!(std::mem::size_of::<UpdateReq>(), 32);
         assert_eq!(std::mem::size_of::<ioctl::Info>(), 152);
+    }
+
+    #[test]
+    fn read_rect_returns_what_was_presented() {
+        let mut f = fix();
+        f.d.first = false;
+        let p = pattern();
+        let r = Rect::new(37, 101, 18, 29);
+        f.d.present(&frame(&p), &[Refresh { rect: r, waveform: Waveform::Gc16, full: false }]).unwrap();
+        let mut out = vec![0u8; 18 * 29];
+        assert!(f.d.read_rect(r, &mut out).unwrap());
+        for y in 0..29 {
+            for x in 0..18 {
+                assert_eq!(out[y * 18 + x], p[(101 + y) * 825 + 37 + x]);
+            }
+        }
+        assert!(f.d.read_rect(Rect::new(820, 0, 18, 29), &mut out).is_err(), "off screen");
     }
 
     #[test]

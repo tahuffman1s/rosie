@@ -18,6 +18,7 @@ use std::rc::Rc;
 /// Cover width in the grid; three to a row.
 const GRID_COVER_W: u32 = 216;
 const COLS: usize = 3;
+const GRID_COVER_W_LANDSCAPE: u32 = 156;
 /// Title (two lines), author and the space between cover and text.
 const CELL_TEXT: u32 = 94;
 const ROW_GAP: i32 = L;
@@ -92,8 +93,11 @@ fn book_row(cx: &mut Ctx, covs: &Covs, b: &Book, numbered: bool) -> E {
     sized(None, Some(BOOK_ROW), r.el()).el()
 }
 
-fn grid_gap(cw: u32) -> i32 {
-    ((825 - 2 * MARGIN - COLS as i32 * cw as i32) / (COLS as i32 - 1)).max(0)
+/// Columns, cover width and gap of the cover grid for a screen `w` wide: smaller covers and
+/// more of them across when the UI is turned to landscape.
+fn grid_dims(w: u32) -> (usize, u32, i32) {
+    let (cols, cw) = if w > 1000 { (6, GRID_COVER_W_LANDSCAPE) } else { (COLS, GRID_COVER_W) };
+    (cols, cw, ((w as i32 - 2 * MARGIN - cols as i32 * cw as i32) / (cols as i32 - 1)).max(0))
 }
 
 /// A virtual grid of covers (`Layout::Covers`) or list of the books.
@@ -101,10 +105,10 @@ fn books_list(app: &App, books: Rc<Vec<Book>>, grid: bool, numbered: bool) -> E 
     let covs = app.covers.clone();
     let n = books.len();
     if grid {
-        let cw = GRID_COVER_W;
+        let (cols, cw, gap) = grid_dims(app.size().0);
         paged_list(app)
             .padding((0, MARGIN, 0, MARGIN))
-            .grid(COLS, grid_gap(cw), ROW_GAP)
+            .grid(cols, gap, ROW_GAP)
             .uniform(n, cover_h(cw) + CELL_TEXT, move |cx, i| book_cell(cx, &covs, &books[i], cw))
             .el()
     } else {

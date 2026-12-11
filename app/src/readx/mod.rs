@@ -704,6 +704,13 @@ fn save_zones(app: &mut App) {
 }
 
 /// Pops the reader sub-pages (Go to, Notes, ...) back to the book itself.
+/// The screen has another size (`crate::rotate`): a selection and the highlight cache are
+/// page coordinates of the old layout.
+pub fn resized(app: &mut App) {
+    app.readx.ui.popup = None;
+    app.readx.ui.marks_cache = None;
+}
+
 fn leave_pages(app: &mut App) {
     while matches!(app.screen, Screen::Readx(_)) {
         if !app.pop() {

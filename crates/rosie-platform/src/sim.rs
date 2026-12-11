@@ -187,6 +187,15 @@ impl Display for SimDisplay {
     fn caps(&mut self) -> crate::DisplayCaps {
         crate::DisplayCaps { fast: !self.0.borrow().fast_unavailable, temperature: Some(22) }
     }
+    fn read_rect(&mut self, r: crate::Rect, out: &mut [u8]) -> io::Result<bool> {
+        let s = self.0.borrow();
+        let r = r.intersect(&crate::Rect::new(0, 0, s.width, s.height));
+        for (i, y) in (r.y..r.bottom()).enumerate() {
+            let start = (y as u32 * s.width + r.x as u32) as usize;
+            out[i * r.w as usize..(i + 1) * r.w as usize].copy_from_slice(&s.screen[start..start + r.w as usize]);
+        }
+        Ok(true)
+    }
 }
 
 struct SimInput(SimHandle);
@@ -897,20 +906,78 @@ mod tests {
     }
 }
 
-/// A fixed accelerometer reading from `ROSIE_SIM_ACCEL="x,y,z"` (m/s^2); none when unset.
-pub struct SimAccel(pub [f32; 3]);
+/// The sim accelerometer: `ROSIE_SIM_ACCEL="x,y,z"` (m/s^2) is a fixed reading, or
+/// `ROSIE_SIM_ACCEL_TRACE=path` replays lines `t_ms x y z` (the last line at or before the
+/// elapsed time); `ROSIE_SIM_ACCEL_DELAY_MS` makes every read sleep that
+/// long (a real sysfs read of the SC7A20 blocks for seconds; for perf runs). None when none
+/// of the first two is set.
+pub struct SimAccel {
+    fixed: [f32; 3],
+    trace: Vec<(u64, [f32; 3])>,
+    start: std::time::Instant,
+    delay: std::time::Duration,
+}
 
 impl SimAccel {
+    pub fn fixed(v: [f32; 3]) -> SimAccel {
+        SimAccel { fixed: v, trace: Vec::new(), start: std::time::Instant::now(), delay: std::time::Duration::ZERO }
+    }
+
+    /// A trace of `(t_ms, reading)`, sorted by time.
+    pub fn trace(trace: Vec<(u64, [f32; 3])>) -> SimAccel {
+        let fixed = trace.first().map_or([0.0, 9.8, 0.0], |t| t.1);
+        SimAccel { trace, ..SimAccel::fixed(fixed) }
+    }
+
+    pub fn with_delay(mut self, d: std::time::Duration) -> SimAccel {
+        self.delay = d;
+        self
+    }
+
+    /// Parse trace text: `t_ms x y z` per line, `#` comments and blank lines ignored.
+    pub fn parse_trace(text: &str) -> Vec<(u64, [f32; 3])> {
+        let mut out: Vec<(u64, [f32; 3])> = text
+            .lines()
+            .filter_map(|l| {
+                let n: Vec<&str> = l.split_whitespace().collect();
+                if n.len() != 4 || n[0].starts_with('#') {
+                    return None;
+                }
+                Some((n[0].parse().ok()?, [n[1].parse().ok()?, n[2].parse().ok()?, n[3].parse().ok()?]))
+            })
+            .collect();
+        out.sort_by_key(|t| t.0);
+        out
+    }
+
     pub fn from_env() -> Option<SimAccel> {
-        let v = std::env::var("ROSIE_SIM_ACCEL").ok()?;
-        let n: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-        (n.len() == 3).then(|| SimAccel([n[0], n[1], n[2]]))
+        let delay = std::env::var("ROSIE_SIM_ACCEL_DELAY_MS").ok().and_then(|v| v.trim().parse().ok()).map(std::time::Duration::from_millis);
+        let a = if let Some(path) = std::env::var_os("ROSIE_SIM_ACCEL_TRACE") {
+            let t = SimAccel::parse_trace(&std::fs::read_to_string(path).ok()?);
+            (!t.is_empty()).then(|| SimAccel::trace(t))?
+        } else {
+            let v = std::env::var("ROSIE_SIM_ACCEL").ok()?;
+            let n: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+            (n.len() == 3).then(|| SimAccel::fixed([n[0], n[1], n[2]]))?
+        };
+        Some(match delay {
+            Some(d) => a.with_delay(d),
+            None => a,
+        })
     }
 }
 
 impl crate::Accel for SimAccel {
     fn read(&mut self) -> std::io::Result<[f32; 3]> {
-        Ok(self.0)
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        if self.trace.is_empty() {
+            return Ok(self.fixed);
+        }
+        let t = self.start.elapsed().as_millis() as u64;
+        let i = self.trace.partition_point(|s| s.0 <= t);
+        Ok(self.trace[i.saturating_sub(1)].1)
     }
 }
 

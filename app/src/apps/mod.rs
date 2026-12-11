@@ -8,6 +8,7 @@
 //! (index, verify, install, remove) is `rosie_app::store`; network work runs on threads
 //! (`net`) that `tick` polls.
 mod fake;
+pub mod host;
 mod net;
 mod shots;
 #[cfg(test)]
@@ -395,8 +396,9 @@ pub fn settings_rows(_app: &App) -> Vec<E> {
 // ---------------------------------------------------------------- launching
 
 /// Run an installed app and wait for it. cwd = the app folder, environment from
-/// `AppEnv::to_vars`, stdout and stderr appended to `<data>/log.txt`. Rosie draws and reads
-/// nothing meanwhile; afterwards the input that queued up is dropped. Problems are put in
+/// `AppEnv::to_vars`, stdout and stderr appended to `<data>/log.txt`. Meanwhile Rosie only
+/// brings the mouse and the keyboard to the app ([`host`]); afterwards the input that
+/// queued up is dropped. Problems are put in
 /// `app.apps.notice`. The caller redraws in full (`Msg::Launch` does).
 pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
     let Some(a) = app.apps.find(id) else {
@@ -419,7 +421,11 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
     };
     let _ = std::fs::create_dir_all(&data);
     let request = data.join("request.toml");
-    let outcome = run_child(&m, &env, &data, &request);
+    let translate_keys = !host::reads_keyboard(&m.exec_path(&env.dir));
+    // Hosted apps draw in portrait: the UI goes back to it while one runs (see `rotate`).
+    let turned = crate::rotate::enter_app(app, p);
+    let outcome = run_child(p, &m, &env, &data, &request, translate_keys);
+    crate::rotate::leave_app(app, p, turned);
     app.apps.notice = match outcome {
         Ok(Some(0)) => None,
         Ok(Some(c)) => Some(format!("{} stopped with an error (code {c}). Its log is in {}.", m.name, data.join("log.txt").display())),
@@ -435,6 +441,8 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
     }
     // An app (Buttons) may have changed the keymap: apply it now, not after a restart.
     crate::keymap::reload(app, p);
+    // An app (Fonts) may have added or removed reader fonts.
+    crate::typo::fonts_folder_changed(app);
     open_request(app, &request);
 }
 
@@ -461,21 +469,62 @@ fn open_request(app: &mut App, request: &Path) {
 }
 
 /// Exit code (`None`: ended by a signal).
-fn run_child(m: &Manifest, env: &AppEnv, data: &Path, request: &Path) -> io::Result<Option<i32>> {
+/// `translate_keys`: the app predates keyboard support (see [`host`]).
+fn run_child(p: &mut Platform, m: &Manifest, env: &AppEnv, data: &Path, request: &Path, translate_keys: bool) -> io::Result<Option<i32>> {
     use std::process::{Command, Stdio};
     let log = std::fs::OpenOptions::new().create(true).append(true).open(data.join("log.txt"))?;
     let log2 = log.try_clone()?;
+    // The bridge must exist before the app opens its input devices.
+    let mut host = host::Host::start(p, translate_keys);
+    let mut child = None;
+    let mut err = None;
     for attempt in 0..5 {
         let mut cmd = Command::new(m.exec_path(&env.dir));
         cmd.current_dir(&env.dir).envs(env.to_vars()).env("ROSIE_REQUEST", request).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log2.try_clone()?);
-        match cmd.status() {
-            Ok(st) => return Ok(st.code()),
+        match cmd.spawn() {
+            Ok(c) => {
+                child = Some(c);
+                break;
+            }
             // A script written a moment ago may still be open in another thread.
             Err(e) if e.raw_os_error() == Some(26) && attempt < 4 => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
         }
     }
-    unreachable!()
+    let result = match (child, err) {
+        (Some(mut c), _) => wait_child(p, &mut c, host.as_mut()),
+        (None, Some(e)) => Err(e),
+        (None, None) => Err(io::Error::other("could not start")),
+    };
+    if let Some(h) = host {
+        h.finish(p);
+    }
+    result
+}
+
+/// Wait for the app, bringing it the mouse and keyboard meanwhile.
+fn wait_child(p: &mut Platform, c: &mut std::process::Child, mut host: Option<&mut host::Host>) -> io::Result<Option<i32>> {
+    loop {
+        if let Some(st) = c.try_wait()? {
+            return Ok(st.code());
+        }
+        let Some(h) = host.as_deref_mut() else {
+            // Nothing to translate: just wait.
+            return c.wait().map(|st| st.code());
+        };
+        match p.input.poll(Some(h.timeout())) {
+            Ok(evs) => {
+                for ev in evs {
+                    h.event(p, ev);
+                }
+            }
+            Err(_) => std::thread::sleep(h.timeout()),
+        }
+        h.tick(p);
+    }
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -563,7 +612,7 @@ fn main_view(app: &mut App) -> E {
         let body = column(vec![hdr]).flex(1, empty);
         return frame(app, body.el(), Some(Tab::Apps), false);
     }
-    let cw = ((825 - 2 * MARGIN - (COLS as i32 - 1) * TILE_GAP) / COLS as i32) as u32;
+    let cw = ((app.size().0 as i32 - 2 * MARGIN - (COLS as i32 - 1) * TILE_GAP) / COLS as i32) as u32;
     let mut cells: Vec<E> = Vec::new();
     for i in 0..n {
         let g = app.apps.app_icon(i, GRID_ICON_PX);

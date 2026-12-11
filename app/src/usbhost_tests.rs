@@ -25,7 +25,20 @@ fn rig(available: bool) -> Rig {
     p.usbhost = available.then(|| Box::new(SimUsbHost(st.clone())) as Box<dyn rosie_platform::UsbHost>);
     let mut app = App::new(&p, true);
     app.screen = Screen::Root(crate::app::Tab::Settings);
+    // The tests below start from "off" (the default is on: see `default_is_on`).
+    app.prefs.set(PREF, false);
     Rig { p, st, app, _dir: dir }
+}
+
+#[test]
+fn default_is_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut p, st) = sim::headless_in(dir.path());
+    p.usbhost = Some(Box::new(SimUsbHost(st.clone())) as Box<dyn rosie_platform::UsbHost>);
+    let mut app = App::new(&p, true);
+    assert!(enabled(&app), "nothing stored: on");
+    start(&mut app, &mut p);
+    assert!(st.borrow().usbhost.allowed, "the gate is opened at start");
 }
 
 impl Rig {

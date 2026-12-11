@@ -179,3 +179,28 @@ fn font_list_fills_its_pages() {
     let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
     assert!(pages >= 1);
 }
+
+#[test]
+fn removed_user_font_falls_back_after_an_app() {
+    let mut r = Rig::new();
+    let dir = r.app.typo.fonts_dir().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Mine-Regular.ttf"), rosie_ui::text::bundled_font("Bitter-Regular.ttf").unwrap()).unwrap();
+    std::fs::write(dir.join("Mine-Bold.ttf"), rosie_ui::text::bundled_font("Bitter-Bold.ttf").unwrap()).unwrap();
+    // Added while Rosie was not looking (an app ran): listed without opening the Font page.
+    crate::typo::fonts_folder_changed(&mut r.app);
+    assert!(r.app.typo.families.iter().any(|f| f.id == "user:Mine"));
+    r.send(Msg::Family("user:Mine".into()));
+    r.open_book();
+    // The Fonts app removes it while the book is open.
+    std::fs::remove_file(dir.join("Mine-Regular.ttf")).unwrap();
+    std::fs::remove_file(dir.join("Mine-Bold.ttf")).unwrap();
+    crate::typo::fonts_folder_changed(&mut r.app);
+    assert_eq!(r.app.typo.family, "Literata");
+    assert_eq!(r.app.prefs.str("reader.font_family"), Some("user:Mine"), "the saved choice stays");
+    let rf = crate::typo::reflow(&r.app, 825, 1200);
+    assert!(rf.font.unwrap().ends_with("Literata-Regular.ttf"));
+    let rd = r.app.reader.as_ref().unwrap();
+    assert!(rd.error.is_none() && rd.doc.is_some());
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+}

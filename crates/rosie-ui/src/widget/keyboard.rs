@@ -6,6 +6,9 @@ use crate::theme::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyPress {
     Char(char),
+    /// A character typed on a hardware keyboard: inserted as given (the keyboard layout
+    /// already applied shift), whatever the on-screen shift state is. Never sent by the widget.
+    Literal(char),
     Backspace,
     Enter,
     Space,
@@ -42,7 +45,7 @@ impl KeyboardState {
         let n = text.chars().count();
         *cursor = (*cursor).min(n);
         let byte = |text: &str, i: usize| text.char_indices().nth(i).map_or(text.len(), |c| c.0);
-        let mut insert = |text: &mut String, cursor: &mut usize, s: &str| {
+        let insert = |text: &mut String, cursor: &mut usize, s: &str| {
             let at = byte(text, *cursor);
             text.insert_str(at, s);
             *cursor += s.chars().count();
@@ -56,6 +59,7 @@ impl KeyboardState {
                 }
                 self.shift = false;
             }
+            KeyPress::Literal(c) => insert(text, cursor, c.encode_utf8(&mut [0; 4])),
             KeyPress::Space => insert(text, cursor, " "),
             KeyPress::Backspace => {
                 if *cursor > 0 {
@@ -181,9 +185,11 @@ impl<M> Keyboard<M> {
         let chars = |s: &str| s.chars().map(ch).collect::<Vec<_>>();
         row(0, chars("1234567890"));
         if st.symbols {
-            row(1, chars("@#$%&*()+="));
-            row(2, chars("-_/:;!?'\""));
-            row(3, chars(",.<>[]{}\\|"));
+            // Every ASCII punctuation mark is on this page: passwords use
+            // all of them.
+            row(1, chars(SYMBOL_ROWS[0]));
+            row(2, chars(SYMBOL_ROWS[1]));
+            row(3, chars(SYMBOL_ROWS[2]));
         } else {
             row(1, chars("qwertyuiop"));
             row(2, chars("asdfghjkl"));
@@ -239,6 +245,9 @@ impl<M> Keyboard<M> {
         }
     }
 }
+
+/// The three symbol rows under the digits.
+const SYMBOL_ROWS: [&str; 3] = ["@#$%^&*()~", "-_+=/:;!?'\"", "`,.<>[]{}\\|"];
 
 fn draw_text_centered(cx: &mut Ctx, c: &mut Canvas, s: &str, st: &TextStyle, r: Rect) {
     let (_, h) = cx.text.measure(s, st, Some(r.w.max(1)), Some(1));
@@ -560,6 +569,16 @@ mod tests {
         assert_eq!(t, "abc");
     }
 
+    #[test]
+    fn literal_chars_ignore_the_shift_state() {
+        let mut st = KeyboardState { shift: true, caps: true, symbols: false };
+        let mut t = String::new();
+        st.apply(KeyPress::Literal('a'), &mut t);
+        st.apply(KeyPress::Literal('B'), &mut t);
+        assert_eq!(t, "aB");
+        assert!(st.shift && st.caps, "the on-screen shift state is left alone");
+    }
+
     fn field(value: &str, cursor: Option<usize>, focused: bool) -> (TextField<usize>, Text) {
         let mut t = Text::new();
         let mut f = text_field::<usize>(value, "hint").focused(focused).on_tap_at(|i| i);
@@ -643,4 +662,14 @@ mod tests {
         let on = tapped(true);
         assert!(on.contains(&KeyPress::Left) && on.contains(&KeyPress::Right) && on.contains(&KeyPress::Space), "{on:?}");
     }
+
+    #[test]
+    fn symbols_page_has_every_ascii_punctuation_mark() {
+        let all: String = SYMBOL_ROWS.concat();
+        for c in (0x21u8..0x7f).map(char::from).filter(|c| c.is_ascii_punctuation()) {
+            assert_eq!(all.matches(c).count(), 1, "{c:?} is on the symbols page once");
+        }
+        assert_eq!(all.chars().count(), 32);
+    }
+
 }

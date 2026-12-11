@@ -103,14 +103,17 @@ fn edit(app: &mut App, f: Field) -> E {
     if f.secret() {
         fld = fld.masked(e.masked).trailing_icon(if e.masked { Icon::Eye } else { Icon::EyeOff }, c(Msg::ToggleMask));
     }
-    let col = column(vec![
+    let mut col = column(vec![
         header(f.title()).back(AppMsg::Back).el(),
         gap(S as u32),
         note(f.hint(), BODY.color(INK_2)),
         padding((S, MARGIN, S, MARGIN), fld.el()).el(),
     ])
     .flex(1, spacer_el())
-    .push(keyboard(e.kb, |k| c(Msg::Key(k))).enter_label(if f == Field::Search { "Search" } else { "Save" }).el());
+    ;
+    if crate::hwkeys::osk(app) {
+        col = col.push(keyboard(e.kb, |k| c(Msg::Key(k))).enter_label(if f == Field::Search { "Search" } else { "Save" }).el());
+    }
     frame(app, col.el(), None, false)
 }
 

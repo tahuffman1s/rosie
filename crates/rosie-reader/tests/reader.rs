@@ -258,6 +258,20 @@ fn user_font_changes_layout() {
 }
 
 #[test]
+fn missing_font_file_falls_back() {
+    // A user font removed from disk (the Fonts app) while it is still the chosen one: MuPDF
+    // warns and uses its own font; opening, relayout and rendering still work.
+    let p = write("missing-font.epub", &make_epub());
+    let gone = Some(tmp("no-such-font-Regular.ttf"));
+    let rf = Reflow { font: gone.clone(), font_bold: gone, ..small() };
+    let mut doc = Document::open(&p, &rf).unwrap();
+    assert!(doc.page_count() > 0);
+    assert!(has_dark_and_white(&doc.render(0, 400, 600).unwrap()));
+    doc.relayout(&Reflow { font_size: 14.0, ..rf }).unwrap();
+    assert!(has_dark_and_white(&doc.render(0, 400, 600).unwrap()));
+}
+
+#[test]
 fn css_only_relayout_takes_effect() {
     let p = write("d.epub", &make_epub());
     let mut doc = Document::open(&p, &small()).unwrap();

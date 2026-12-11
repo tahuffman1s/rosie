@@ -10,6 +10,10 @@ const COVER_H: u32 = 245;
 const COVER_GAP: i32 = 30;
 
 pub fn view(app: &mut App) -> E {
+    let (w, h) = app.size();
+    if w > h {
+        return landscape(app);
+    }
     let mut items: Vec<E> = Vec::new();
     items.push(gap(XXL as u32 - 8));
     if let Some(cur) = app.current() {
@@ -64,5 +68,46 @@ pub fn view(app: &mut App) -> E {
     items.push(grid(4, COVER_GAP, 0, cells).el());
 
     let body = column(items).padding((0, MARGIN, 0, MARGIN));
+    frame(app, body.el(), Some(Tab::Home), true)
+}
+
+/// Landscape: the book being read on the left, the recent covers beside it (the portrait
+/// stack would not fit under the tab bar).
+fn landscape(app: &mut App) -> E {
+    const HERO: (u32, u32) = (190, 285);
+    const COVER: (u32, u32) = (108, 162);
+    let caps = TextStyle { weight: 600, ..CAPTION };
+    let mut left: Vec<E> = vec![label("CONTINUE READING", caps).el(), gap(L as u32)];
+    if let Some(cur) = app.current() {
+        let prog = cur.progress;
+        let cover = app.cover(&cur, HERO.0, HERO.1);
+        let hero_cover = tappable(sized(Some(HERO.0), Some(HERO.1), image(cover).el()).el(), Msg::Open(cur.id)).el();
+        let mut info = column(vec![label(&cur.title, TITLE).lines(3).el(), gap(S as u32), label(author(&cur), BODY.color(INK_2)).el()]);
+        if let Some(s) = &cur.series {
+            let book = s.index.map(|i| format!(" \u{b7} Book {}", index(i))).unwrap_or_default();
+            info = info.push(gap(XS as u32)).push(label(format!("{}{book}", s.name), CAPTION).lines(2).el());
+        }
+        info = info
+            .spacer()
+            .push(progress(prog).label(percent(prog)).el())
+            .push(gap(M as u32))
+            .push(primary("Continue", Msg::Read(cur.id)).el());
+        left.push(row(vec![Align::new(Pos::Start, Pos::Start, hero_cover).el()]).cross(Cross::Stretch).gap(L).flex(1, info.el()).el());
+    }
+    let recent: Vec<Book> = app.recently_added(6);
+    let cells: Vec<E> = recent
+        .iter()
+        .map(|b| {
+            let img = app.cover(b, COVER.0, COVER.1);
+            tappable(column(vec![image(img).el(), gap(S as u32), label(&b.title, BOOK_TITLE).lines(1).el()]).el(), Msg::Open(b.id)).el()
+        })
+        .collect();
+    let right = column(vec![
+        row(vec![label("Recently added", TITLE).el()]).spacer().push(quiet("See all", Msg::SeeAll).el()).padding((0, -XL, 0, 0)).el(),
+        gap(M as u32),
+        grid(3, L, M, cells).el(),
+    ]);
+    let body = row(vec![]).gap(XL).flex(1, column(left).el()).flex(1, right.el());
+    let body = column(vec![gap(L as u32)]).flex(1, body.el()).padding((0, MARGIN, 0, MARGIN));
     frame(app, body.el(), Some(Tab::Home), true)
 }

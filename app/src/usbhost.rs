@@ -1,6 +1,6 @@
 //! USB accessories: power keyboards, mice and page-turn pedals from the USB-C port.
 //!
-//! The setting `usb.accessories` (default off) is applied to the kernel gate
+//! The setting `usb.accessories` (default on, [`DEFAULT`]) is applied to the kernel gate
 //! (`Platform::usbhost`, eros: `/sys/module/wusb3801/parameters/allow_source`) at start and
 //! on every change. The board has no over-current signal, so while an accessory is powered
 //! Rosie watches the battery's discharge current once a second: above [`LIMIT_MA`] on
@@ -25,12 +25,19 @@ use rosie_ui::widget::*;
 type E = El<AppMsg>;
 
 pub const PREF: &str = "usb.accessories";
+/// On by default: the kernel powers the port only for an accessory (a Type-C sink); with
+/// nothing plugged in the boost and the port switch stay off (measured 2026-12-10), and a
+/// computer or charger is never powered (it is the source). So "on" costs nothing until a
+/// keyboard or mouse is plugged in, which is when the owner wants it to work.
+pub const DEFAULT: bool = true;
 /// Discharge current above which the accessory is cut off, mA.
 pub const LIMIT_MA: u32 = 1200;
 /// Consecutive reads above the limit that trip the guard.
 pub const TRIP_READS: u32 = 2;
 /// Time between looks at the port while the setting is on and nothing is powered.
-pub const STATE_POLL: Duration = Duration::from_secs(2);
+/// (The kernel powers an accessory by itself; this only updates the status bar and arms the
+/// guard, so it can be slow.)
+pub const STATE_POLL: Duration = Duration::from_secs(5);
 /// Time between current reads while an accessory is powered.
 pub const LOAD_POLL: Duration = Duration::from_secs(1);
 pub const TRIPPED_TEXT: &str = "USB accessory drew too much power and was switched off";
@@ -64,7 +71,7 @@ pub enum Msg {
 }
 
 pub fn enabled(app: &App) -> bool {
-    app.prefs.bool(PREF, false)
+    app.prefs.bool(PREF, DEFAULT)
 }
 
 /// Should the gate be open: the setting is on and the guard has not cut it off.
@@ -110,7 +117,7 @@ pub fn settings_row(app: &App) -> E {
         crate::eink::on_off(enabled(app))
     };
     list_row("USB accessories")
-        .subtitle("Power keyboards, mice and page-turn pedals from the USB-C port. Uses battery.")
+        .subtitle("Power a keyboard, mouse or page-turn pedal plugged into the USB-C port (with a USB-C adapter). Uses battery while one is plugged in.")
         .trailing(Trailing::Text(value.into()))
         .on_tap(AppMsg::Set(SMsg::UsbHost(Msg::Toggle)))
         .el()

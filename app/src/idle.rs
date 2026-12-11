@@ -5,7 +5,8 @@
 //! idle device wakes for nothing else. [`tick`] then redraws the clock when its text
 //! changed (a partial update of the clock's area only) or sleeps when the delay has passed.
 use std::io;
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::app::{App, Screen};
 use rosie_platform::Platform;
@@ -17,6 +18,18 @@ pub const CHOICES: [u32; 7] = [0, 1, 2, 5, 10, 15, 30];
 pub const DEFAULT_MIN: u32 = 10;
 /// Wake this long after the minute starts, so the clock has surely changed.
 const SLACK: Duration = Duration::from_millis(50);
+
+/// The launcher heartbeat (inert unless started by `rosie-launch`). `tick` runs only after
+/// `App::run` drew the first screen, so its first call is the first drawn screen.
+fn heartbeat() -> MutexGuard<'static, rosie_update::launch::Heartbeat> {
+    static H: OnceLock<Mutex<rosie_update::launch::Heartbeat>> = OnceLock::new();
+    H.get_or_init(|| Mutex::new(rosie_update::launch::Heartbeat::from_env())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tell the launcher an intentional exit follows (restart after an update); no-op without it.
+pub fn announce_restart() {
+    heartbeat().restart();
+}
 
 pub fn minutes(app: &App) -> u32 {
     app.prefs.get_or(PREF, DEFAULT_MIN)
@@ -54,7 +67,12 @@ pub fn next_wake(app: &App, p: &Platform) -> Option<Duration> {
         Duration::from_secs(60 - into) + SLACK
     });
     let sleep = sleep_in(app);
-    match (clock, sleep) {
+    let beat = heartbeat().next_due(Instant::now());
+    let wake = match (clock, sleep) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match (wake, beat) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
@@ -72,6 +90,7 @@ fn sleep_in(app: &App) -> Option<Duration> {
 
 /// Redraw the clock if the minute changed; sleep if the idle delay has passed.
 pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<()> {
+    heartbeat().tick(Instant::now());
     if sleep_in(app) == Some(Duration::ZERO) {
         return crate::settings::sleep_now(app, p);
     }

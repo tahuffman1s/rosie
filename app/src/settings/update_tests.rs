@@ -3,6 +3,7 @@ use super::*;
 use crate::app::Tab;
 use rosie_platform::sim::{self, SimHandle};
 use rosie_platform::{Event, Key, WifiStatus};
+use rosie_update::rosiepkg::PackageManifest;
 use rosie_update::system::{BootPackage, BootPlan, SystemAsset, SystemImage};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
@@ -69,6 +70,44 @@ struct Fake {
     installs: AtomicUsize,
     confirms: AtomicUsize,
     reboots: AtomicUsize,
+    // ---- Rosie. `launch`: None = a system without the launcher.
+    rosie_running: Mutex<Option<String>>,
+    launch: Mutex<Option<LaunchStatus>>,
+    rosie_check: Mutex<Box<dyn Fn() -> sys::Result<RosieCheck> + Send>>,
+    rosie_install_err: Mutex<Option<String>>,
+    rosie_checks: AtomicUsize,
+    rosie_downloads: AtomicUsize,
+    rosie_installs: AtomicUsize,
+    rosie_restarts: AtomicUsize,
+    notices_cleared: AtomicUsize,
+}
+
+fn signed(v: &str) -> Signed {
+    Signed {
+        manifest: PackageManifest {
+            format: 1,
+            kind: "rosie-package".into(),
+            version: v.into(),
+            rev: "0".repeat(40),
+            target: rosiepkg::TARGET.into(),
+            interface_min: 1,
+            interface_max: 1,
+            size: 20_000_000,
+            sha256: "0".repeat(64),
+            gz_url: "http://x/rosie.gz".into(),
+            gz_size: 8_000_000,
+            gz_sha256: "0".repeat(64),
+            toolchain: String::new(),
+            built: String::new(),
+            notes_md: String::new(),
+        },
+        manifest_bytes: b"{}".to_vec(),
+        sig_bytes: b"sig".to_vec(),
+    }
+}
+
+fn launch_ok(notice: Option<&str>) -> Option<LaunchStatus> {
+    Some(LaunchStatus { interface: 1, selected: "builtin".into(), notice: notice.map(String::from), ..Default::default() })
 }
 
 fn release(v: &str) -> SystemRelease {
@@ -99,6 +138,15 @@ impl Fake {
             installs: AtomicUsize::new(0),
             confirms: AtomicUsize::new(0),
             reboots: AtomicUsize::new(0),
+            rosie_running: Mutex::new(None),
+            launch: Mutex::new(None),
+            rosie_check: Mutex::new(Box::new(|| Ok(RosieCheck::UpToDate))),
+            rosie_install_err: Mutex::new(None),
+            rosie_checks: AtomicUsize::new(0),
+            rosie_downloads: AtomicUsize::new(0),
+            rosie_installs: AtomicUsize::new(0),
+            rosie_restarts: AtomicUsize::new(0),
+            notices_cleared: AtomicUsize::new(0),
         })
     }
     fn set_plan(&self, needed: bool, migration: bool) {
@@ -106,6 +154,11 @@ impl Fake {
     }
     fn set_check(&self, f: impl Fn() -> sys::Result<CheckOutcome> + Send + 'static) {
         *self.check.lock().unwrap() = Box::new(f);
+    }
+    /// A system with the launcher; the check says `f`.
+    fn set_rosie(&self, f: impl Fn() -> sys::Result<RosieCheck> + Send + 'static) {
+        *self.launch.lock().unwrap() = launch_ok(None);
+        *self.rosie_check.lock().unwrap() = Box::new(f);
     }
 }
 
@@ -169,6 +222,43 @@ impl Backend for Fake {
         self.reboots.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+    fn rosie_running(&self) -> Option<String> {
+        self.rosie_running.lock().unwrap().clone()
+    }
+    fn launch_status(&self) -> sys::Result<LaunchStatus> {
+        self.launch.lock().unwrap().clone().ok_or_else(|| SystemError::Unsupported("this system has no rosie-launch".into()))
+    }
+    fn rosie_check(&self, _: &str, _: u32) -> sys::Result<RosieCheck> {
+        self.rosie_checks.fetch_add(1, Ordering::SeqCst);
+        (self.rosie_check.lock().unwrap())()
+    }
+    fn rosie_download(&self, s: &Signed, staging: &Path, progress: &mut dyn FnMut(u64, u64)) -> sys::Result<rosiepkg::Downloaded> {
+        self.rosie_downloads.fetch_add(1, Ordering::SeqCst);
+        std::fs::create_dir_all(staging)?;
+        std::fs::write(staging.join("rosie"), b"binary")?;
+        std::fs::write(staging.join("rosie-package.json"), &s.manifest_bytes)?;
+        progress(s.manifest.gz_size / 2, s.manifest.gz_size);
+        progress(s.manifest.gz_size, s.manifest.gz_size);
+        Ok(rosiepkg::Downloaded { binary: staging.join("rosie"), manifest: staging.join("rosie-package.json"), sig: staging.join("rosie-package.json.minisig") })
+    }
+    fn rosie_install(&self, _: &rosiepkg::Downloaded, ev: &mut dyn FnMut(InstallEvent)) -> sys::Result<()> {
+        self.rosie_installs.fetch_add(1, Ordering::SeqCst);
+        ev(InstallEvent::Stage("copy".into()));
+        ev(InstallEvent::Progress(50));
+        if let Some(e) = self.rosie_install_err.lock().unwrap().clone() {
+            return Err(SystemError::Install(e));
+        }
+        ev(InstallEvent::Stage("commit".into()));
+        ev(InstallEvent::Progress(100));
+        Ok(())
+    }
+    fn clear_notice(&self) -> sys::Result<()> {
+        self.notices_cleared.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn restart_rosie(&self) {
+        self.rosie_restarts.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 struct Rig {
@@ -224,6 +314,11 @@ impl Rig {
         let dir = root.join(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into())).join("shots");
         std::fs::create_dir_all(&dir).unwrap();
         self.st.borrow().save_png(&dir.join(format!("{name}.png"))).unwrap();
+    }
+    fn check_summary(&mut self) {
+        self.open();
+        self.send(Msg::Check);
+        self.settle(|u| u.phase == Phase::Summary);
     }
     fn check_available(&mut self) {
         self.open();
@@ -740,4 +835,312 @@ fn install_stage_updates_the_status_and_unknown_stages_keep_it() {
     r.send(Msg::Install);
     r.settle(|u| u.phase == Phase::Done);
     assert_eq!(r.app.settings.upd.stage_text, Some("Writing the kernel"));
+}
+
+// ---------------------------------------------------------------- Rosie
+
+fn rosie_available() -> sys::Result<RosieCheck> {
+    Ok(RosieCheck::Available(signed("0.3.0")))
+}
+
+/// What the page's check view lists, as the model has it.
+fn results(r: &Rig) -> (SysRes, RosieRes) {
+    (r.app.settings.upd.sys_res.clone(), r.app.settings.upd.rosie_res.clone())
+}
+
+#[test]
+fn both_up_to_date() {
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    r.fake.set_rosie(|| Ok(RosieCheck::UpToDate));
+    r.open();
+    r.send(Msg::Check);
+    r.settle(|u| u.phase == Phase::UpToDate);
+    assert_eq!(results(&r), (SysRes::UpToDate, RosieRes::UpToDate));
+    assert_eq!(r.fake.checks.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.rosie_checks.load(Ordering::SeqCst), 1);
+    assert!(!badge(&r.app));
+    assert_eq!(r.app.prefs.str(PREF_ROSIE_AVAILABLE), Some(""));
+    assert_eq!(row_value(&r.app), None);
+}
+
+#[test]
+fn version_rows_say_built_in_or_update() {
+    let mut r = Rig::new(false);
+    assert_eq!(r.app.settings.upd.rosie_version(), env!("CARGO_PKG_VERSION"));
+    r.open();
+    r.shot("update-versions-builtin");
+    *r.fake.rosie_running.lock().unwrap() = Some("0.2.0".into());
+    r.open();
+    assert_eq!(r.app.settings.upd.rosie_version(), "0.2.0");
+    assert_eq!(r.app.settings.upd.rosie_running.as_deref(), Some("0.2.0"));
+    r.shot("update-versions-package");
+}
+
+#[test]
+fn only_rosie_available_installs_and_offers_the_restart() {
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    r.fake.set_rosie(rosie_available);
+    r.check_summary();
+    assert_eq!(results(&r).0, SysRes::UpToDate);
+    assert!(matches!(results(&r).1, RosieRes::Available(_)));
+    assert_eq!(r.app.prefs.str(PREF_ROSIE_AVAILABLE), Some("0.3.0"));
+    assert!(rosie_badge(&r.app) && badge(&r.app) && !system_badge(&r.app));
+    assert_eq!(row_value(&r.app).as_deref(), Some("New Rosie"));
+    r.shot("update-summary-rosie");
+    // the staging directory is below the system one
+    assert_eq!(r.app.settings.upd.rosie_staging, r.app.settings.upd.staging.join("rosie"));
+    r.send(Msg::InstallRosie);
+    assert_eq!(r.phase(), Phase::Downloading { done: 0, total: 8_000_000 });
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(r.fake.rosie_downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.rosie_installs.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.installs.load(Ordering::SeqCst), 0, "the system is not touched");
+    assert!(!r.app.settings.upd.rosie_staging.exists(), "staging cleaned after the install");
+    assert_eq!(r.app.settings.upd.stage_text, Some("Installing"));
+    r.shot("update-rosie-done");
+    assert_eq!(r.fake.rosie_restarts.load(Ordering::SeqCst), 0, "Later keeps running");
+    r.send(Msg::RestartRosie);
+    assert_eq!(r.fake.rosie_restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.reboots.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn restart_rosie_only_after_a_rosie_install() {
+    let mut r = Rig::new(false);
+    r.fake.set_rosie(rosie_available);
+    r.check_summary();
+    r.send(Msg::RestartRosie);
+    assert_eq!(r.fake.rosie_restarts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rosie_install_progress_texts() {
+    assert_eq!(rosie_stage_text("verify-signature"), Some("Checking the signature"));
+    assert_eq!(rosie_stage_text("copy"), Some("Copying Rosie"));
+    assert_eq!(rosie_stage_text("commit"), Some("Installing"));
+    assert_eq!(rosie_stage_text("write"), None);
+    assert_eq!(stage_text("copy"), None);
+    let mut r = Rig::new(false);
+    r.fake.set_rosie(rosie_available);
+    r.check_summary();
+    r.send(Msg::InstallRosie);
+    r.settle(|u| u.phase == Phase::Done);
+    r.app.settings.upd.phase = Phase::Installing(50);
+    let fmt = |t: i64| format!("<{t}>");
+    assert!(apply(&mut r.app, Ev::Stage("copy".into()), 0, &fmt).is_some());
+    assert_eq!(r.app.settings.upd.stage_text, Some("Copying Rosie"));
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
+}
+
+#[test]
+fn only_system_available_is_as_before() {
+    let mut r = Rig::new(false);
+    r.fake.set_rosie(|| Ok(RosieCheck::UpToDate));
+    r.check_available();
+    assert_eq!(results(&r), (SysRes::Available, RosieRes::UpToDate));
+    assert_eq!(row_value(&r.app).as_deref(), Some("New"));
+    r.send(Msg::Install);
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(r.fake.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.rosie_installs.load(Ordering::SeqCst), 0);
+    r.send(Msg::Restart);
+    assert_eq!(r.fake.reboots.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.rosie_restarts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn both_available_are_listed_and_independent() {
+    let mut r = Rig::new(false);
+    r.fake.set_rosie(rosie_available);
+    r.check_summary();
+    assert_eq!(results(&r).0, SysRes::Available);
+    assert!(matches!(results(&r).1, RosieRes::Available(_)));
+    assert_eq!(row_value(&r.app).as_deref(), Some("New + Rosie"));
+    r.shot("update-summary-both");
+    // both buttons are on the page
+    let has = |r: &Rig, want: Msg| (0..1200).step_by(4).any(|y| (0..825).step_by(4).any(|x| r.app.hit(x, y).is_some_and(|(m, _)| m == AppMsg::Set(SMsg::Update(want.clone())))));
+    assert!(has(&r, Msg::InstallRosie) && has(&r, Msg::ShowSystem));
+    // the system part opens its notes and installs as before
+    r.send(Msg::ShowSystem);
+    assert_eq!(r.phase(), Phase::Available);
+    r.send(Msg::Install);
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(r.fake.installs.load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.rosie_installs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_system_release_that_needs_a_newer_rosie_says_so_next_to_the_rosie_update() {
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Err(SystemError::MinRosie { need: "0.3.0".into(), have: "0.2.0".into() }));
+    r.fake.set_rosie(rosie_available);
+    r.check_summary();
+    let SysRes::Failed(m) = results(&r).0 else { panic!("{:?}", results(&r)) };
+    assert!(m.contains("needs Rosie 0.3.0") && m.contains("Update Rosie first"), "{m}");
+    assert!(matches!(results(&r).1, RosieRes::Available(_)), "the system failure does not hide Rosie");
+    r.shot("update-summary-min-rosie");
+    r.send(Msg::InstallRosie);
+    r.settle(|u| u.phase == Phase::Done);
+}
+
+#[test]
+fn rosie_check_fails_but_the_system_result_stands() {
+    let mut r = Rig::new(false);
+    r.fake.set_rosie(|| Err(SystemError::Offline));
+    r.check_available();
+    let RosieRes::Failed(m) = results(&r).1 else { panic!() };
+    assert_eq!(m, "No network. Connect to Wi-Fi and try again.");
+    assert_eq!(results(&r).0, SysRes::Available);
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE), Some("1.4.0"));
+    assert_eq!(r.app.prefs.str(PREF_ROSIE_AVAILABLE), None, "a failure leaves the stored value alone");
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
+    // system up to date, Rosie failing: the page is up to date and shows the Rosie failure
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    r.fake.set_rosie(|| Err(SystemError::Signature("x".into())));
+    r.open();
+    r.send(Msg::Check);
+    r.settle(|u| u.phase == Phase::UpToDate);
+    assert!(matches!(results(&r), (SysRes::UpToDate, RosieRes::Failed(_))));
+    r.shot("update-rosie-check-failed");
+}
+
+#[test]
+fn system_check_fails_but_the_rosie_result_stands() {
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Err(SystemError::Offline));
+    r.fake.set_rosie(|| Ok(RosieCheck::UpToDate));
+    r.open();
+    r.send(Msg::Check);
+    r.settle(|u| matches!(u.phase, Phase::Failed { .. }));
+    let Phase::Failed { msg, retry } = r.phase() else { unreachable!() };
+    assert_eq!((msg.as_str(), retry), ("No network. Connect to Wi-Fi and try again.", Retry::Check));
+    assert_eq!(results(&r).1, RosieRes::UpToDate);
+    r.shot("update-system-check-failed");
+    // the retry works
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    r.send(Msg::Retry);
+    r.settle(|u| u.phase == Phase::UpToDate);
+}
+
+#[test]
+fn incompatible_rosie_has_no_button() {
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    r.fake.set_rosie(|| Ok(RosieCheck::Incompatible(signed("0.9.0").manifest)));
+    r.open();
+    r.send(Msg::Check);
+    r.settle(|u| u.phase == Phase::UpToDate);
+    assert_eq!(results(&r).1, RosieRes::Incompatible("0.9.0".into()));
+    assert_eq!(r.app.prefs.str(PREF_ROSIE_AVAILABLE), Some(""), "not offered");
+    r.send(Msg::InstallRosie);
+    assert_eq!(r.phase(), Phase::UpToDate);
+    assert_eq!(r.fake.rosie_downloads.load(Ordering::SeqCst), 0);
+    r.shot("update-rosie-incompatible");
+}
+
+#[test]
+fn a_system_without_the_launcher_only_updates_the_system() {
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    // `launch` stays None; the Rosie check must not even be asked
+    r.open();
+    r.send(Msg::Check);
+    r.settle(|u| u.phase == Phase::UpToDate);
+    assert_eq!(results(&r).1, RosieRes::NoLauncher);
+    assert_eq!(r.fake.rosie_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(r.app.prefs.str(PREF_ROSIE_AVAILABLE), Some(""));
+    r.shot("update-no-launcher");
+}
+
+#[test]
+fn the_launcher_notice_is_shown_once_and_then_cleared() {
+    assert_eq!(
+        notice_text("0.3.0 abandoned: crashed at start; running 0.2.0"),
+        "Rosie 0.3.0 did not start properly (crashed at start) and was set aside; running 0.2.0."
+    );
+    assert_eq!(notice_text("something else"), "Rosie: something else");
+    let mut r = Rig::new(false);
+    *r.fake.launch.lock().unwrap() = launch_ok(Some("0.3.0 abandoned: hung; running 0.2.0"));
+    r.open();
+    r.settle(|u| u.rosie_notice.is_some());
+    assert_eq!(r.app.settings.upd.rosie_notice.as_deref(), Some("Rosie 0.3.0 did not start properly (hung) and was set aside; running 0.2.0."));
+    let t = Instant::now();
+    while r.fake.notices_cleared.load(Ordering::SeqCst) == 0 {
+        assert!(t.elapsed() < Duration::from_secs(5), "never cleared");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.shot("update-rosie-notice");
+    // the launcher forgot it: the next time the page opens there is none
+    *r.fake.launch.lock().unwrap() = launch_ok(None);
+    r.open();
+    r.settle(|u| !u.wants_tick());
+    assert_eq!(r.app.settings.upd.rosie_notice, None);
+    assert_eq!(r.fake.notices_cleared.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn auto_check_stores_the_rosie_version_and_never_downloads() {
+    let mut r = auto_rig(false);
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    r.fake.set_rosie(rosie_available);
+    run_auto(&mut r);
+    assert_eq!(r.app.prefs.str(PREF_ROSIE_AVAILABLE), Some("0.3.0"));
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE), None);
+    assert!(badge(&r.app));
+    assert_eq!(row_value(&r.app).as_deref(), Some("New Rosie"));
+    assert_eq!(r.fake.rosie_downloads.load(Ordering::SeqCst), 0);
+    assert_eq!(r.phase(), Phase::Idle, "an automatic check does not open anything");
+    // the idle page names it
+    r.open();
+    r.shot("update-idle-rosie-known");
+    // once running, the badge goes
+    *r.fake.rosie_running.lock().unwrap() = Some("0.3.0".into());
+    r.open();
+    assert!(!rosie_badge(&r.app));
+    // both known
+    r.app.prefs.set(PREF_AVAILABLE, "1.4.0");
+    *r.fake.rosie_running.lock().unwrap() = None;
+    r.open();
+    assert_eq!(row_value(&r.app).as_deref(), Some("New + Rosie"));
+}
+
+#[test]
+fn auto_check_with_a_failing_rosie_part_keeps_the_system_result() {
+    let mut r = auto_rig(false);
+    r.fake.set_rosie(|| Err(SystemError::Offline));
+    run_auto(&mut r);
+    assert_eq!(r.app.prefs.str(PREF_AVAILABLE), Some("1.4.0"));
+    assert_eq!(r.app.prefs.str(PREF_ROSIE_AVAILABLE), None);
+    assert_eq!(r.phase(), Phase::Idle);
+}
+
+#[test]
+fn rosie_install_error_shows_the_launchers_text_and_retry_works() {
+    let mut r = Rig::new(false);
+    r.fake.set_check(|| Ok(CheckOutcome::UpToDate));
+    r.fake.set_rosie(rosie_available);
+    *r.fake.rosie_install_err.lock().unwrap() = Some("0.3.0 is not newer than the built-in".into());
+    r.check_summary();
+    r.send(Msg::InstallRosie);
+    r.settle(|u| matches!(u.phase, Phase::Failed { .. }));
+    let Phase::Failed { msg, retry } = r.phase() else { unreachable!() };
+    assert!(msg.contains("0.3.0 is not newer than the built-in") && msg.contains("unchanged") && !msg.contains("system"), "{msg}");
+    assert_eq!(retry, Retry::Install);
+    r.shot("update-rosie-install-failed");
+    *r.fake.rosie_install_err.lock().unwrap() = None;
+    r.send(Msg::Retry);
+    r.settle(|u| u.phase == Phase::Done);
+    assert_eq!(r.fake.rosie_installs.load(Ordering::SeqCst), 2);
+    assert_eq!(r.fake.installs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rosie_error_messages() {
+    let at = |t: i64| format!("<{t}>");
+    assert!(friendly_rosie(&SystemError::Install("boom".into()), 0, &at).starts_with("The Rosie install failed: boom."));
+    assert_eq!(friendly_rosie(&SystemError::Unsupported("x".into()), 0, &at), "Rosie updates need a newer system.");
+    assert_eq!(friendly_rosie(&SystemError::Offline, 0, &at), friendly(&SystemError::Offline, 0, &at));
 }

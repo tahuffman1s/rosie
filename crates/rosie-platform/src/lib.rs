@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod eros;
+pub mod keyboard;
 pub mod sim;
 pub mod storage;
 pub mod ntp;
@@ -119,6 +120,12 @@ pub trait Display {
     fn caps(&mut self) -> DisplayCaps {
         DisplayCaps::default()
     }
+    /// Read back what the panel shows in `r` (portrait, row-major, `r.w * r.h` bytes into
+    /// `out`), including what another process drew. `false`: not supported. Rosie uses it to
+    /// draw the mouse cursor over an app.
+    fn read_rect(&mut self, _r: Rect, _out: &mut [u8]) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// What a display can do at the moment.
@@ -149,25 +156,119 @@ pub enum Key {
     Other(u16),
 }
 
+/// Modifier keys held on a full (USB) keyboard when a key event happened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    /// Right Alt on layouts that use it as AltGr (UK, DE, FR); plain Alt on US.
+    pub altgr: bool,
+    pub meta: bool,
+    pub caps_lock: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+    /// Any other button by its evdev code (BTN_SIDE, BTN_EXTRA, gaming-mouse extras).
+    Other(u16),
+}
+
+/// One step of a mouse (relative pointer), coalesced per evdev report (one SYN_REPORT).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerEv {
+    /// Relative motion in device counts (REL_X / REL_Y summed over the report).
+    Move { dx: i32, dy: i32 },
+    Button { button: PointerButton, down: bool },
+    /// Wheel detents: `dy` > 0 is away from the user (REL_WHEEL), `dx` > 0 right (REL_HWHEEL).
+    Wheel { dx: i32, dy: i32 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// One finger (`id` tells fingers apart), in portrait screen coordinates.
     Touch { id: u32, phase: TouchPhase, x: i32, y: i32, time_ms: u64 },
+    /// A device key (bezel, home, power) or a page-turn accessory, already mapped.
     Key { key: Key, down: bool, time_ms: u64 },
+    /// A key of a full keyboard (USB). `code` is the evdev code; `ch` is the character the
+    /// key types under the chosen layout with `mods` (None for keys that type nothing, for
+    /// modifiers and for a dead key that waits for the next key); `repeat` marks autorepeat.
+    /// Consumers without text entry turn it into navigation with [`nav_key`].
+    Typed { code: u16, down: bool, repeat: bool, mods: Mods, ch: Option<char>, time_ms: u64 },
+    /// A mouse.
+    Pointer { ev: PointerEv, time_ms: u64 },
+    /// The set of attached full keyboards and pointers changed (hot-plug).
+    Devices { keyboards: u8, pointers: u8, time_ms: u64 },
+}
+
+impl Event {
+    pub fn time_ms(&self) -> u64 {
+        match *self {
+            Event::Touch { time_ms, .. }
+            | Event::Key { time_ms, .. }
+            | Event::Typed { time_ms, .. }
+            | Event::Pointer { time_ms, .. }
+            | Event::Devices { time_ms, .. } => time_ms,
+        }
+    }
+}
+
+/// What a full-keyboard key means for navigation when nothing takes text: page keys,
+/// arrows and space turn pages, Enter activates, Esc goes back, Home goes home.
+/// `None` for every other key (and for modifier combinations other than Shift).
+pub fn nav_key(code: u16, mods: Mods) -> Option<Key> {
+    if mods.ctrl || mods.alt || mods.altgr || mods.meta {
+        return None;
+    }
+    Some(match code {
+        104 | 105 | 103 => Key::PageBack,          // PAGEUP, LEFT, UP
+        109 | 106 | 108 | 57 => Key::PageForward,  // PAGEDOWN, RIGHT, DOWN, SPACE
+        28 | 96 => Key::Enter,                     // ENTER, KPENTER
+        1 => Key::Back,                            // ESC
+        102 => Key::Home,                          // HOME
+        127 | 139 => Key::Menu,                    // COMPOSE, MENU
+        _ => return None,
+    })
 }
 
 pub trait Input {
     /// Events that have arrived, waiting up to `timeout` for the first one (`None`:
     /// wait as long as it takes). An empty list means the timeout passed.
     fn poll(&mut self, timeout: Option<Duration>) -> io::Result<Vec<Event>>;
+    /// While an app process runs: a channel that feeds it touches and keys as if they came
+    /// from an input device of its own (the mouse as touch, keyboard fallback for apps that
+    /// predate [`Event::Typed`]). Create it before the app starts; dropping it removes it.
+    /// `None`: not supported here.
+    fn app_input(&mut self) -> io::Result<Option<Box<dyn AppInput>>> {
+        Ok(None)
+    }
+    /// Take USB keyboards for this process alone (`true`), or give them back. While taken,
+    /// other processes (an app) get nothing from them.
+    fn grab_keyboards(&mut self, _on: bool) {}
+}
+
+/// See [`Input::app_input`]. Positions are portrait screen pixels, as in [`Event::Touch`].
+pub trait AppInput {
+    /// One finger (the mouse) down, moved or up.
+    fn touch(&mut self, phase: TouchPhase, x: i32, y: i32) -> io::Result<()>;
+    /// A key press and release with this evdev code (as the built-in keys send it).
+    fn key(&mut self, code: u16) -> io::Result<()>;
 }
 
 /// An accelerometer. One call is one one-shot conversion (sysfs reads make the chip
 /// measure), so it is cheap but not free: callers poll slowly, never in a loop.
-pub trait Accel {
+pub trait Accel: Send {
     /// Acceleration in m/s^2 along the sensor's own axes (at rest, gravity: about 9.8 in
     /// total), with the mount matrix applied when the kernel gives one.
     fn read(&mut self) -> io::Result<[f32; 3]>;
+    /// The kernel gave a real (not identity) mount matrix: `read` is in the screen frame
+    /// (x right, y up, z out of the screen), so no axis mapping needs learning.
+    fn screen_frame(&self) -> bool {
+        false
+    }
 }
 
 /// USB host mode: the USB-C port powers an accessory (keyboard, mouse, page-turn pedal)

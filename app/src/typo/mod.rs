@@ -170,6 +170,14 @@ impl State {
         }
     }
 
+    /// After an app ran (the Fonts app adds and removes files in the fonts folder): list the
+    /// folder again. True if the family in use went away (the reader then uses the default).
+    pub fn rescan_changed_family(&mut self) -> bool {
+        let before = self.family.clone();
+        self.rescan();
+        self.family != before
+    }
+
     pub fn current(&self) -> &Family {
         self.families.iter().find(|f| f.id == self.family).unwrap_or(&self.families[0])
     }
@@ -312,6 +320,14 @@ pub fn update(app: &mut App, _p: &mut Platform, msg: Msg) -> io::Result<Change> 
 /// A reading setting changed: an open book is laid out again, the place stays.
 fn changed(app: &mut App) {
     crate::screens::reader::relayout(app);
+}
+
+/// An app may have added or removed fonts in the fonts folder: list them again, and if the
+/// family in use was removed, lay an open book out again in the default family.
+pub fn fonts_folder_changed(app: &mut App) {
+    if app.typo.rescan_changed_family() {
+        changed(app);
+    }
 }
 
 /// True while this feature needs `tick` about once a second (background work).

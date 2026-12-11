@@ -102,7 +102,7 @@ pub fn view(app: &mut App) -> E {
     };
 
     let mut body = column(vec![top.el()]).flex(1, content);
-    if app.search.kb_open {
+    if app.search.kb_open && crate::hwkeys::osk(app) {
         body = body.push(keyboard(app.search.kb, Msg::Key).el());
     } else {
         body = body.push(gap(S as u32));

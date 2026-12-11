@@ -19,6 +19,8 @@ mod timeset;
 mod typo;
 mod usb;
 mod usbhost;
+mod hwkeys;
+mod pointer;
 #[allow(dead_code)]
 mod mock;
 mod screens;

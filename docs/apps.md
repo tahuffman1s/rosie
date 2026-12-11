@@ -173,7 +173,10 @@ ROSIE_PLATFORM=sim ROSIE_SIM_SCRIPT=script.txt ROSIE_SIM_OUT=out.png cargo run -
 Without `ROSIE_PLATFORM` the SDK uses `sim` off ARM and `eros` on ARM. The run plays the
 script, saves the last frame as a grey PNG and exits (also when the script ends). Script,
 one line per step, `#` comments: `tap X Y`, `long X Y`, `swipe X0 Y0 X1 Y1`,
-`key home|power|back|menu|enter|pageforward|pageback`, `wait MS`. Tests can instead use
+`key home|power|back|menu|enter|pageforward|pageback`, `wait MS`, and for a USB keyboard and
+mouse `typed CODE CH [shift] [ctrl] [alt] [altgr] [meta] [caps] [up] [repeat]` (evdev CODE; CH the
+typed character, `-` for none, `space`), `devices KEYBOARDS POINTERS`, `pointer move DX DY`,
+`pointer button left|right|middle down|up`, `pointer wheel DY`. Tests can instead use
 `run_with` with `rosie_platform::sim::headless_in(dir)` and set `script` on the handle
 (see `crates/rosie-app/tests/hello.rs`).
 
@@ -183,6 +186,37 @@ script is used up), and after every step `tick` is called once for each `tick_ev
 in the elapsed script time (the first at start + `tick_every`). So `wait 5000` with a 1 s
 `tick_every` gives 5 ticks, deterministically and instantly. A hand-built script (a
 `VecDeque<Vec<Event>>` set on the handle) that contains an empty batch still ends the run.
+
+### Keyboard
+
+An app that takes text overrides `RosieApp::typed(&mut self, key: TypedKey, cx)` (`TypedKey`:
+`code`, `down`, `repeat`, `mods: Mods`, `ch: Option<char>`, `time_ms`). Its default sends key-downs
+through `rosie_platform::nav_key` to `key`, so apps that only implement `key` already turn pages,
+press Enter and go Back from a keyboard. `cx.has_keyboard()` / `cx.keyboards()` / `cx.pointers()`
+tell whether to hide the on-screen keyboard, and `devices_changed(keyboards, pointers, cx)` is
+called on hot-plug (return a message to redraw). `TypedKey::key_press()` turns a key into the on-screen
+keyboard's `KeyPress` (`Literal(char)` for typed text, Backspace, Enter, Left, Right), so a field written
+for `KeyboardState::apply` takes a hardware keyboard with one line.
+
+### Mouse and keyboard in apps
+
+Rosie brings the mouse to every app, whatever SDK it was built with (`app/src/apps/host.rs`).
+While an app runs, Rosie keeps reading its own input. It writes the mouse as touch into a
+FIFO, `/dev/input/event90`, which the app opens with its other input devices at start:
+- a click is a tap and a drag is a swipe;
+- the right button is a long press;
+- the wheel sends the page keys;
+- the middle and side buttons send Back.
+
+Rosie draws the cursor over the app and puts back what was under it. An app gets no
+`Event::Pointer` of its own.
+
+USB keyboards:
+- An app built with this SDK reads the keyboard itself (`typed`). Its binary carries
+  `rosie_app::SDK_INPUT_MARK`, which is how Rosie tells.
+- For an older build, Rosie takes the keyboards for the duration of the run and sends what
+  that build understands: arrows, Page Up/Down and Space as page keys, Enter, Esc as Back,
+  Home, Menu.
 
 ### Open in reader
 

@@ -190,6 +190,19 @@ impl Planner {
         self.temperature = temperature;
     }
 
+    /// The screen has another size (the UI was turned by a quarter turn): the tiles start
+    /// clean and the next plan is a GC16 full screen.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (tiles_x, tiles_y) = (width.div_ceil(TILE), height.div_ceil(TILE));
+        self.width = width;
+        self.height = height;
+        self.tiles_x = tiles_x;
+        self.tiles_y = tiles_y;
+        self.tiles = vec![Tile::default(); (tiles_x * tiles_y) as usize];
+        self.deadline = None;
+        self.forced = true;
+    }
+
     /// Next plan is a GC16 full screen.
     pub fn force_full(&mut self) {
         self.forced = true;

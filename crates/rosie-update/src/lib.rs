@@ -40,8 +40,10 @@
 mod error;
 mod fetch;
 mod install;
+pub mod launch;
 mod keys;
 mod package;
+pub mod rosiepkg;
 mod state;
 pub mod system;
 

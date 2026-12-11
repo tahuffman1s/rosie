@@ -270,6 +270,10 @@ pub struct App {
     pub usb: crate::usb::State,
     /// USB accessories (`crate::usbhost`).
     pub usbhost: crate::usbhost::State,
+    /// The mouse cursor (`crate::pointer`).
+    pub(crate) pointer: crate::pointer::State,
+    /// Attached USB keyboards and mice (`crate::hwkeys`).
+    pub hwkeys: crate::hwkeys::State,
 
     /// Status bar clock, from `Platform::clock` (set on every redraw).
     time: String,
@@ -294,6 +298,8 @@ impl App {
         rosie_reader::set_page_cache_dir(Some(paths.data.join("cache/pages")));
         let lib = open_library(&paths, crate::sd::initial_sources(p));
         let prefs = if sim { crate::prefs::Prefs::load(&paths.data.join("sim")) } else { crate::prefs::Prefs::load(&paths.data) };
+        // The UI starts in its saved rotation (a quarter turn swaps the sides).
+        let (w, h) = crate::rotate::start_rotation(&prefs).ui_size(w, h);
         let mut text = Text::new();
         text.set_scale(crate::typo::saved_ui_scale(&prefs));
         App {
@@ -348,6 +354,8 @@ impl App {
             sd: crate::sd::State::new(p),
             usb: crate::usb::State::new(p),
             usbhost: crate::usbhost::State::new(p),
+            pointer: crate::pointer::State::new(w, h),
+            hwkeys: Default::default(),
             prefs,
             time: clock_text(p),
             now: p.clock.unix(),
@@ -558,6 +566,18 @@ impl App {
 
     pub fn full_every(&self) -> u32 {
         FULL_CYCLE[self.full_cycle]
+    }
+
+    /// The UI has another size (`crate::rotate`): canvas, the panel picture, planner, pointer
+    /// and the open gestures start over, and the next redraw is one full GC16 of the panel.
+    pub(crate) fn resize(&mut self, w: u32, h: u32) {
+        self.canvas = Canvas::new(w, h);
+        self.shown = vec![255; (w * h) as usize];
+        self.planner.resize(w, h);
+        self.rec = Recognizer::new();
+        self.pointer = crate::pointer::State::new(w, h);
+        self.tree = None;
+        self.pressed = None;
     }
 
     /// The next redraw is a GC16 full refresh (after an app used the panel).
@@ -904,12 +924,61 @@ impl App {
         let plan = self.planner.plan_at(&self.shown, &c.pixels, change, self.now_ms());
         crate::eink::log("redraw", self.planner.decisions());
         if !plan.is_empty() {
-            crate::rotate::present(p, self.quick.rotated, &c, &plan)?;
+            crate::rotate::present(p, self.quick.rotation, &c, &plan)?;
         }
         self.shown.copy_from_slice(&c.pixels);
         self.canvas = c;
         self.tree = Some(tree);
         self.pressed = None;
+        self.reoverlay(p)
+    }
+
+    /// Draws the mouse cursor over what the panel shows (never into `canvas`, so screenshots
+    /// and the next diff stay clean): erases the sprite at `from`, draws it at `to`. A fast
+    /// update through the planner (`Change::Drag`), which schedules the quality clean-up of
+    /// the area; hiding (`to` None) is a plain `Content` update, i.e. a quality one.
+    pub(crate) fn overlay_cursor(&mut self, p: &mut Platform, from: Option<(i32, i32)>, to: Option<(i32, i32)>) -> io::Result<()> {
+        if self.overnight.headless {
+            return Ok(());
+        }
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        let mut c = Canvas::new(w, h);
+        c.pixels.copy_from_slice(&self.shown);
+        let mut rects = Vec::new();
+        if let Some((x, y)) = from {
+            let r = rosie_ui::pointer::sprite_rect(x, y, w, h);
+            rosie_ui::pointer::restore(&mut c.pixels, &self.canvas.pixels, w, r);
+            rects.push(r);
+        }
+        if let Some((x, y)) = to {
+            rosie_ui::pointer::draw(&mut c.pixels, w, h, x, y);
+            rects.push(rosie_ui::pointer::sprite_rect(x, y, w, h));
+        }
+        let change = if to.is_some() { Change::Drag } else { Change::Content };
+        let caps = p.display.caps();
+        self.planner.set_panel(caps.fast, caps.temperature);
+        let plan = self.planner.plan_rects_at(&rects, &c.pixels, change, self.now_ms());
+        crate::eink::log("cursor", self.planner.decisions());
+        if !plan.is_empty() {
+            crate::rotate::present(p, self.quick.rotation, &c, &plan)?;
+        }
+        self.shown = c.pixels;
+        Ok(())
+    }
+
+    /// After anything that redrew the panel without the cursor: put it back.
+    fn reoverlay(&mut self, p: &mut Platform) -> io::Result<()> {
+        match self.pointer.drawn() {
+            Some(at) => self.overlay_cursor(p, None, Some(at)),
+            None => Ok(()),
+        }
+    }
+
+    /// A touch of the mouse, through the same path as a finger.
+    pub(crate) fn feed_touch(&mut self, p: &mut Platform, ev: Event) -> io::Result<()> {
+        for g in self.rec.feed(&ev) {
+            self.gesture(p, g)?;
+        }
         Ok(())
     }
 
@@ -944,7 +1013,7 @@ impl App {
     pub(crate) fn present_canvas(&mut self, p: &mut Platform, plan: &[Refresh]) -> io::Result<()> {
         let mut c = Canvas::new(self.canvas.width, self.canvas.height);
         c.pixels.copy_from_slice(&self.shown);
-        crate::rotate::present(p, self.quick.rotated, &c, plan)
+        crate::rotate::present(p, self.quick.rotation, &c, plan)
     }
 
     /// Invert `r` on the panel at once (A2).
@@ -955,11 +1024,11 @@ impl App {
         let plan = self.planner.plan_rects_at(&[r], &c.pixels, Change::Pressed, self.now_ms());
         crate::eink::log("press", self.planner.decisions());
         if !plan.is_empty() {
-            crate::rotate::present(p, self.quick.rotated, &c, &plan)?;
+            crate::rotate::present(p, self.quick.rotation, &c, &plan)?;
         }
         self.shown = c.pixels;
         self.pressed = Some(r);
-        Ok(())
+        self.reoverlay(p)
     }
 
     /// Undo pressed feedback.
@@ -970,10 +1039,10 @@ impl App {
         let plan = self.planner.plan_rects_at(&[r], &self.canvas.pixels, Change::Pressed, self.now_ms());
         crate::eink::log("unpress", self.planner.decisions());
         if !plan.is_empty() {
-            crate::rotate::present(p, self.quick.rotated, &self.canvas, &plan)?;
+            crate::rotate::present(p, self.quick.rotation, &self.canvas, &plan)?;
         }
         self.shown.copy_from_slice(&self.canvas.pixels);
-        Ok(())
+        self.reoverlay(p)
     }
 
     pub(crate) fn dispatch(&mut self, p: &mut Platform, msg: Msg) -> io::Result<()> {
@@ -1070,12 +1139,17 @@ impl App {
         self.last_ms + self.last_at.elapsed().as_millis() as u64 + self.skew_ms
     }
 
+    /// A finger is on the screen (for `orient`'s gate).
+    pub(crate) fn finger_down(&self) -> bool {
+        self.rec.is_down()
+    }
+
     /// Handle one batch of input (or a timeout). `false` when nothing happened and
     /// nothing is pending: the sim script is exhausted.
     pub fn step(&mut self, p: &mut Platform, timeout: Option<Duration>) -> io::Result<bool> {
         let kctx = crate::keymap::context(&self.screen);
         let now = self.now_ms();
-        let deadline = [self.rec.next_deadline_ms(now), self.keys.next_deadline_ms(now, kctx), self.planner.next_deadline_ms(now)]
+        let deadline = [self.rec.next_deadline_ms(now), self.keys.next_deadline_ms(now, kctx), self.planner.next_deadline_ms(now), self.pointer.next_deadline_ms(now)]
             .into_iter()
             .flatten()
             .min()
@@ -1104,6 +1178,7 @@ impl App {
                 crate::keymap::run(self, p, a)?;
             }
             // Fast-mode areas whose activity stopped get their quality update.
+            any |= crate::pointer::tick(self, p)?;
             any |= crate::eink::tick(self, p)?;
             return Ok(any);
         }
@@ -1113,7 +1188,7 @@ impl App {
         let mut raws = crate::orient::raw_codes(self);
         let mut shown = false;
         for ev in events {
-            let ev = crate::rotate::event(self.quick.rotated, self.canvas.width, self.canvas.height, ev);
+            let ev = crate::rotate::event(self.quick.rotation, self.canvas.width, self.canvas.height, ev);
             match ev {
                 Event::Touch { time_ms, .. } => {
                     self.last_ms = time_ms;
@@ -1137,9 +1212,21 @@ impl App {
                     if crate::orient::swallows(self, key) {
                         continue;
                     }
+                    let key = crate::rotate::page_key(self.quick.rotation, key);
                     let kctx = crate::keymap::context(&self.screen);
                     for a in self.keys.feed(key, down, time_ms, kctx) {
                         crate::keymap::run(self, p, a)?;
+                    }
+                }
+                Event::Typed { time_ms, .. } | Event::Pointer { time_ms, .. } | Event::Devices { time_ms, .. } => {
+                    self.last_ms = time_ms;
+                    self.last_at = Instant::now();
+                    self.skew_ms = 0;
+                    self.idle_from = self.now_ms();
+                    match ev {
+                        Event::Typed { .. } => crate::hwkeys::typed(self, p, ev)?,
+                        Event::Pointer { .. } => crate::pointer::event(self, p, ev)?,
+                        _ => crate::hwkeys::devices(self, p, ev)?,
                     }
                 }
             }
@@ -1180,7 +1267,7 @@ impl App {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            // Auto-rotate reads the accelerometer every 1.5 s while it is on (and awake).
+            // Auto-rotate looks at its sensor thread twice a second while it is on (and awake).
             let timeout = match (timeout, crate::orient::poll_timeout(self)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),

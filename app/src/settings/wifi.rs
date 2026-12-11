@@ -714,7 +714,7 @@ pub fn password_view(app: &mut App, ssid: &str) -> E {
         .as_ref()
         .map(|e| format!("Failed: {e}"))
         .unwrap_or_default();
-    let col = column(vec![
+    let mut col = column(vec![
         header(format!("Join {ssid}")).back(AppMsg::Back).el(),
         gap(S as u32),
         note(format!("Enter the password for {ssid}."), BODY.color(INK_2)),
@@ -722,11 +722,10 @@ pub fn password_view(app: &mut App, ssid: &str) -> E {
         note(err, BODY),
     ])
     .flex(1, spacer_el())
-    .push(
-        keyboard(m.kb, |k| w(Msg::Key(k)))
-            .enter_label("Connect")
-            .el(),
-    );
+    ;
+    if crate::hwkeys::osk(app) {
+        col = col.push(keyboard(m.kb, |k| w(Msg::Key(k))).enter_label("Connect").el());
+    }
     crate::screens::frame(app, col.el(), None, false)
 }
 

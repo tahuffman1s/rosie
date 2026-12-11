@@ -1,0 +1,192 @@
+# Rosie release: on a tag vX.Y.Z, build the armv7 binary, package it, sign the manifest and
+# publish the GitHub release (rosie-package.json, .minisig, rosie-X.Y.Z-armv7.gz) that the
+# device's "Update Rosie" fetches from releases/latest/download/.
+# workflow_dispatch builds and packages (artifact) but never signs or publishes.
+#
+# The build is the one of the eros repository's `rosie` job (.github/workflows/build.yml):
+# same runner, toolchain, Bootlin compiler (same sha256) and `cargo build --release --locked`.
+# It deliberately does NOT remap paths (--remap-path-prefix), so that the binary is byte-identical
+# to the one eros CI builds from the same commit.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TARGET: armv7-unknown-linux-musleabihf
+  TC_NAME: armv7-eabihf--musl--stable-2026.08-1
+  TC_SHA256: 9147bafae4aa272321a3c6440d04d83b7e23411b2d344f875541d84c4444ba9b
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - name: Workspace version, and tag == version
+        id: ver
+        run: |
+          set -eu
+          version=$(cargo metadata --no-deps --format-version 1 --locked |
+            python3 -I -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="rosie"))')
+          echo "workspace version: $version"
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::version $version is not X.Y.Z"; exit 1 ;;
+          esac
+          case "$version" in *[!0-9.]*) echo "::error::version $version is not X.Y.Z"; exit 1 ;; esac
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            [ "${GITHUB_REF_NAME}" = "v$version" ] || {
+              echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version $version"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/toolchain
+          key: bootlin-${{ env.TC_NAME }}
+
+      # The same toolchain, download and sha256 check as the eros repository's tools/ci/bootlin-toolchain.sh.
+      - name: Bootlin armv7 musl toolchain
+        run: |
+          set -eu
+          if [ ! -x "$HOME/toolchain/$TC_NAME/bin/arm-linux-gcc" ]; then
+            mkdir -p "$HOME/toolchain"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/tc.tar.xz \
+              "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/$TC_NAME.tar.xz"
+            echo "$TC_SHA256  /tmp/tc.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/tc.tar.xz -C "$HOME/toolchain"
+            "$HOME/toolchain/$TC_NAME/relocate-sdk.sh" || true
+          fi
+          bin=$HOME/toolchain/$TC_NAME/bin
+          # Environment variables win over .cargo/config.toml (which points at ../eros/third_party).
+          {
+            echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=$bin/arm-linux-gcc"
+            echo "CC_armv7_unknown_linux_musleabihf=$bin/arm-linux-gcc"
+            echo "CXX_armv7_unknown_linux_musleabihf=$bin/arm-linux-g++"
+            echo "AR_armv7_unknown_linux_musleabihf=$bin/arm-linux-ar"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-release-${{ hashFiles('Cargo.lock') }}
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      # No RUSTFLAGS and no remap here: .cargo/config.toml's rustflags (crt-static, cortex-a7) apply
+      # unchanged, as in the eros build.
+      - name: Build Rosie
+        run: |
+          set -eu
+          cargo build --release --locked --target "$TARGET" -p rosie
+          bin=target/$TARGET/release/rosie
+          file "$bin"
+          file "$bin" | grep -q "statically linked" || { echo "::error::rosie is not statically linked"; exit 1; }
+          rustc -V | tee "$RUNNER_TEMP/toolchain"
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          rev=$(git rev-parse HEAD)
+          out=$RUNNER_TEMP/release
+          mkdir -p "$out"
+          # Release notes: the message of the tagged commit.
+          { echo "Rosie $VERSION"; echo; git log -1 --format=%b; } > "$RUNNER_TEMP/notes.md"
+          cargo run --release --locked -q -p rosie-update --example rosie-package -- \
+            --bin "target/$TARGET/release/rosie" --version "$VERSION" --rev "$rev" \
+            --gz-url "https://github.com/$REPO/releases/download/v$VERSION/rosie-$VERSION-armv7.gz" \
+            --notes "$RUNNER_TEMP/notes.md" --toolchain "$(cat "$RUNNER_TEMP/toolchain")" --out "$out"
+          cp "$RUNNER_TEMP/notes.md" "$out/notes.md"
+          ls -l "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rosie-package
+          path: ${{ runner.temp }}/release/
+
+  publish:
+    # Tags only; workflow_dispatch stops after the build.
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rosie-package
+          path: ${{ runner.temp }}/release
+
+      # Build the signing and checking tools BEFORE the secret exists: no build script or proc macro
+      # of any dependency ever runs while the key is in the environment or on disk.
+      - name: Build the signing tools (no secret yet)
+        run: |
+          set -eu
+          cargo build --release --locked -q -p rosie-update --example sign --example rosie-package
+          cp target/release/examples/sign target/release/examples/rosie-package "$RUNNER_TEMP/"
+
+      - name: Sign the manifest
+        env:
+          ROSIE_SIGNING_KEY: ${{ secrets.ROSIE_SIGNING_KEY }}
+        run: |
+          set -eu
+          out=$RUNNER_TEMP/release
+          key=$RUNNER_TEMP/rosie.key
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$ROSIE_SIGNING_KEY" > "$key")
+          # sign.rs writes <file>.minisig with trusted comment "file:<name>"; prebuilt, nothing compiles here.
+          "$RUNNER_TEMP/sign" sign "$key" "$out/rosie-package.json"
+          rm -f "$key"
+
+      - name: Verify against keys/rosie-release.pub
+        run: |
+          set -eu
+          out=$RUNNER_TEMP/release
+          # the compiled-in key is the key file
+          pub=$(sed -n 2p keys/rosie-release.pub)
+          grep -q "\"$pub\"" crates/rosie-update/src/lib.rs
+          # signature (trusted comment file:rosie-package.json) and the manifest rules, with the
+          # same code the device runs
+          "$RUNNER_TEMP/rosie-package" verify keys/rosie-release.pub "$out" ||
+            { echo "::error::package does not verify against keys/rosie-release.pub"; exit 1; }
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -eu
+          out=$RUNNER_TEMP/release
+          gh release create "$TAG" --title "Rosie $TAG" --notes-file "$out/notes.md" \
+            "$out/rosie-package.json" "$out/rosie-package.json.minisig" "$out/rosie-$VERSION-armv7.gz"

@@ -24,10 +24,8 @@ pub enum Msg {
     ToggleSshWifi,
     /// Next screen-test pattern.
     TestNext,
-    /// Orientation page: record the calibration from a fresh reading.
-    Calibrate,
-    /// Orientation page: forget the calibration.
-    ResetCalibration,
+    /// Orientation page: forget the learned axis mapping.
+    ForgetMapping,
 }
 
 pub struct Model {
@@ -124,12 +122,8 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             }
             Ok(Change::Content)
         }
-        Msg::Calibrate => {
-            crate::orient::calibrate_now(app, p);
-            Ok(Change::Content)
-        }
-        Msg::ResetCalibration => {
-            crate::orient::reset_calibration(app);
+        Msg::ForgetMapping => {
+            crate::orient::forget_mapping(app);
             Ok(Change::Content)
         }
         Msg::TestNext => {
@@ -294,38 +288,45 @@ pub fn logs_view(app: &mut App) -> E {
 
 pub fn orientation_view(app: &mut App) -> E {
     use crate::orient as o;
-    let calib = o::calib(app);
     let mut col = column(vec![header("Orientation").back(AppMsg::Back).el(), gap(S as u32)]);
     if !app.orient.has_accel {
         col = col.push(note("No accelerometer found (needs an eros kernel with the SC7A20 driver)", BODY));
         return crate::screens::frame(app, col.el(), None, false);
     }
-    match (app.orient.last, &app.orient.err) {
-        (Some(v), _) => {
-            col = col.push(kv("x", &format!("{:+.2} m/s\u{b2}", v[0])));
-            col = col.push(kv("y", &format!("{:+.2} m/s\u{b2}", v[1])));
-            col = col.push(kv("z", &format!("{:+.2} m/s\u{b2}", v[2])));
-            let state = match calib {
-                Some(c) => o::classify(v, c).name(),
-                None => "needs calibration",
-            };
-            col = col.push(kv("State", state));
+    let v = app.orient.view.clone();
+    let tenths = |c: i32| format!("{:+.1} m/s\u{b2}", c as f32 / 10.0);
+    match (&v.raw, &v.err) {
+        (Some(r), _) => {
+            for (n, c) in ["x", "y", "z"].iter().zip(r) {
+                col = col.push(kv(&format!("Sensor {n}"), &tenths(*c)));
+            }
         }
         (None, Some(e)) => col = col.push(note(format!("Could not read the sensor: {e}"), BODY)),
         (None, None) => col = col.push(note("No reading yet.", BODY)),
     }
-    col = col.push(kv("Auto-rotate", if o::auto_on(app) { "on" } else { "off" }));
-    let cal = match calib {
-        Some(c) => format!("axis {} ({}), sign {:+}", c.axis, ["x", "y", "z"][c.axis], c.sign as i32),
-        None => "not calibrated".to_string(),
-    };
-    col = col.push(kv("Calibration", &cal));
-    col = col.push(note("Hold the device upright (portrait, as you read it) and tap", BODY));
-    col = col.push(padding((M, MARGIN, M, MARGIN), primary("Calibrate", d(Msg::Calibrate)).el()).el());
+    if let Some(s) = &v.screen {
+        for (n, c) in ["x", "y", "z"].iter().zip(s) {
+            col = col.push(kv(&format!("Screen {n}"), &tenths(*c)));
+        }
+    }
+    let (map, source) = o::resolve(app);
+    col = col.push(kv("Reading says", v.verdict.map_or("-", |d| d.name())));
+    col = col.push(kv("Settled on", v.stable.map_or("-", o::rotation_name)));
+    col = col.push(kv("Axis mapping", source.name()));
+    col = col.push(kv("Auto-rotate", if crate::rotate::auto(app) { "on" } else { "off" }));
+    if map.is_none() {
+        let n = if v.learned > 0 { format!(" ({} of {})", v.learned, o::LEARN_SAMPLES) } else { String::new() };
+        col = col.push(note(format!("learning: read a few pages in portrait{n}"), BODY));
+        if !crate::rotate::auto(app) {
+            col = col.push(note("Turn auto-rotate on to learn it.", BODY));
+        }
+    }
     if let Some(n) = &app.orient.note {
         col = col.push(note(n.clone(), BODY));
     }
-    col = col.push(padding((0, MARGIN, M, MARGIN), secondary("Reset calibration", d(Msg::ResetCalibration)).el()).el());
+    if source == o::Source::Learned {
+        col = col.push(padding((M, MARGIN, M, MARGIN), secondary("Forget learned mapping", d(Msg::ForgetMapping)).el()).el());
+    }
     crate::screens::frame(app, col.el(), None, false)
 }
 
@@ -333,10 +334,13 @@ pub fn key_test_view(app: &mut App) -> E {
     let mut col = column(vec![
         header("Key test").back(AppMsg::Back).el(),
         gap(S as u32),
-        note("Press each button once. Expected: page back 109, page forward 104, home 114, power 116.", BODY),
+        note("Press each button once. Expected: page back 109, page forward 104, home 114, power 116. A USB keyboard shows its key, character and modifiers.", BODY),
     ]);
-    if app.orient.keys.is_empty() {
+    if app.orient.keys.is_empty() && app.orient.typed.is_empty() {
         col = col.push(note("No key pressed yet.", BODY.color(INK_2)));
+    }
+    for t in app.orient.typed.iter().take(6) {
+        col = col.push(padding((0, MARGIN, 0, MARGIN), sized(None, Some(44), label(t.clone(), BODY).lines(1).el()).el()).el());
     }
     for k in &app.orient.keys {
         col = col.push(padding((0, MARGIN, 0, MARGIN), sized(None, Some(44), label(k.text(), BODY).lines(1).el()).el()).el());

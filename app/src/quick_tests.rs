@@ -52,8 +52,9 @@ impl Rig {
     }
     /// Press rect of the first control (scanning the upright screen) that sends `want`.
     fn find(&self, want: &AppMsg) -> Rect {
-        for y in (0..1200).step_by(3) {
-            for x in (0..825).step_by(3) {
+        let (w, h) = self.app.size();
+        for y in (0..h as i32).step_by(3) {
+            for x in (0..w as i32).step_by(3) {
                 if let Some((m, r)) = self.app.hit(x, y) {
                     if &m == want {
                         return r;
@@ -65,7 +66,10 @@ impl Rig {
     }
     fn tap_msg(&mut self, want: &AppMsg) {
         let r = self.find(want);
-        self.tap(r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+        let (w, h) = self.app.size();
+        // The rect is the UI's; the finger is on the panel.
+        let (x, y) = crate::rotate::to_panel(crate::rotate::current(&self.app), w, h, r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+        self.tap(x, y);
     }
     /// A spot of the upright screen that sends `want`.
     fn spot(&self, want: &AppMsg) -> (i32, i32) {
@@ -156,28 +160,41 @@ fn airplane_mode_keeps_wifi_off_and_persists() {
 
 #[test]
 fn rotation_maps_taps_and_the_frame() {
+    use crate::rotate::{self, Rotation};
     let mut r = Rig::new();
     r.key(Key::Menu);
     r.tap_msg(&r.q(Msg::Rotate));
-    assert!(r.app.quick.rotated);
+    // The Rotate tile turns a quarter clockwise and fixes the mode there.
+    assert_eq!(rotate::current(&r.app), Rotation::R90);
+    assert_eq!(rotate::mode(&r.app), rotate::Mode::Fixed(Rotation::R90));
+    assert_eq!(r.app.size(), (1200, 825));
+    assert_eq!(r.app.prefs.get_or("display.rotation", 0u32), 90);
+    // Two more: upside down (the old 180 degree turn), saved.
+    r.tap_msg(&r.q(Msg::Rotate));
+    r.tap_msg(&r.q(Msg::Rotate));
+    assert_eq!(rotate::current(&r.app), Rotation::R270);
+    r.tap_msg(&r.q(Msg::Rotate));
+    assert_eq!(rotate::current(&r.app), Rotation::R0);
+    r.tap_msg(&r.q(Msg::Rotate));
+    r.tap_msg(&r.q(Msg::Rotate));
+    assert_eq!(rotate::current(&r.app), Rotation::R180);
     assert_eq!(r.app.prefs.get_or("display.rotation", 0u32), 180);
     // Close the panel, then the Library tab: upright (309, 1150) is touched at the far corner.
     r.key(Key::Menu);
     assert!(!r.app.quick.open);
     // The panel shows the upright screen turned around.
     let shown: Vec<u8> = r.st.borrow().screen.clone();
-    r.app.quick.rotated = false;
-    r.app.force_full();
+    rotate::apply(&mut r.app, &mut r.p, Rotation::R0);
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
     let upright: Vec<u8> = r.st.borrow().screen.iter().rev().copied().collect();
     let bad: Vec<usize> = (0..shown.len()).filter(|&i| shown[i] != upright[i]).collect();
     assert!(bad.is_empty(), "{} pixels differ, first at y={} x={}", bad.len(), bad[0] / 825, bad[0] % 825);
-    r.app.quick.rotated = true;
+    rotate::apply(&mut r.app, &mut r.p, Rotation::R180);
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
     r.tap(825 - 1 - 309, 1200 - 1 - 1150);
     assert_eq!(r.app.screen, Screen::Root(Tab::Library));
-    // The saved value survives a new App.
-    assert!(App::new(&r.p, true).quick.rotated);
+    // The saved value survives a new App (the mode is fixed upside down).
+    assert_eq!(rotate::current(&App::new(&r.p, true)), Rotation::R180);
 }
 
 #[test]

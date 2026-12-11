@@ -24,8 +24,10 @@ pub struct State {
     pub open: bool,
     /// Airplane mode (`airplane` in the prefs): Wi-Fi stays off.
     pub airplane: bool,
-    /// The whole UI is turned by 180 degrees (`display.rotation` = 180).
-    pub rotated: bool,
+    /// The rotation the UI is drawn in (`crate::rotate`).
+    pub rotation: crate::rotate::Rotation,
+    /// A hosted store app owns the panel (`crate::rotate::enter_app`).
+    pub in_app: bool,
     /// A line under the tiles (why a switch was refused).
     pub note: Option<String>,
 }
@@ -35,7 +37,8 @@ impl State {
         State {
             open: false,
             airplane: prefs.bool("airplane", false),
-            rotated: prefs.get_or("display.rotation", 0u32) == 180,
+            rotation: crate::rotate::start_rotation(prefs),
+            in_app: false,
             note: None,
         }
     }
@@ -57,9 +60,10 @@ pub enum Msg {
     Airplane,
     /// Full GC16 refresh of the whole screen.
     Refresh,
-    /// Turn the UI by 180 degrees (this also turns auto-rotate off: the lock).
+    /// Turn the UI a quarter turn clockwise and keep it there (this also turns auto-rotate
+    /// off: the lock).
     Rotate,
-    /// Auto-rotate on or off (`display.auto_rotate`).
+    /// Auto-rotate on, or off and locked in the current rotation (`display.orientation`).
     AutoRotate,
     /// Reader text size, in points.
     Font(i32),
@@ -121,18 +125,19 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             Ok(Change::Content)
         }
         Msg::Rotate => {
-            app.prefs.set(crate::orient::AUTO_PREF, false);
-            let on = !app.quick.rotated;
-            set_rotated(app, on);
-            Ok(Change::Screen)
+            // A quarter turn clockwise, fixed there (this is also the rotation lock).
+            let next = crate::rotate::current(app).next();
+            app.prefs.set(crate::rotate::MODE_PREF, crate::rotate::Mode::Fixed(next).pref_value());
+            Ok(crate::rotate::apply(app, p, next).unwrap_or(Change::Content))
         }
         Msg::AutoRotate => {
             app.quick.note = None;
-            let on = !crate::orient::auto_on(app);
-            app.prefs.set(crate::orient::AUTO_PREF, on);
-            if on && crate::orient::calib(app).is_none() {
-                app.quick.note = Some("Auto-rotate needs calibration: Settings, Developer, Orientation".into());
-            }
+            // Auto on, or off and locked where the UI is now.
+            let m = match crate::rotate::mode(app) {
+                crate::rotate::Mode::Auto => crate::rotate::Mode::Fixed(crate::rotate::current(app)),
+                crate::rotate::Mode::Fixed(_) => crate::rotate::Mode::Auto,
+            };
+            app.prefs.set(crate::rotate::MODE_PREF, m.pref_value());
             Ok(Change::Content)
         }
         // TODO: send `AppMsg::Typo(crate::typo::Msg::Size(d))` once the typo module has it.
@@ -143,13 +148,6 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             Ok(Change::Content)
         }
     }
-}
-
-/// Turn the UI to `rotated` (the Rotate tile and auto-rotate): saved, then a full redraw.
-pub fn set_rotated(app: &mut App, rotated: bool) {
-    app.quick.rotated = rotated;
-    app.prefs.set("display.rotation", if rotated { 180 } else { 0 });
-    app.force_full();
 }
 
 /// Applies the saved airplane mode (Wi-Fi off); called once before the first redraw.
@@ -187,7 +185,7 @@ pub fn sim_shots(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path)
         println!("{}", path.display());
         Ok(())
     };
-    let was = (app.quick.airplane, app.quick.rotated);
+    let was = (app.quick.airplane, crate::rotate::current(app));
     let reading = app.current().map(|b| b.id);
     app.show(crate::app::Screen::Root(crate::app::Tab::Home));
     app.quick.open = true;
@@ -206,11 +204,10 @@ pub fn sim_shots(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path)
     app.quick.note = None;
     shot(app, p, "airplane-bar")?;
     app.quick.airplane = false;
-    app.quick.rotated = true;
+    crate::rotate::apply(app, p, crate::rotate::Rotation::R180);
     shot(app, p, "rotated-home")?;
-    app.quick.rotated = false;
+    crate::rotate::apply(app, p, was.1);
     app.quick.airplane = was.0;
-    app.quick.rotated = was.1;
     app.redraw(p, Change::Screen)?;
     Ok(())
 }
@@ -232,7 +229,7 @@ pub fn overlay(app: &mut App, root: E) -> E {
         .flex(1, tile(Icon::Wifi, "Wi-Fi", wifi_on, Msg::Wifi))
         .flex(1, tile(Icon::Airplane, "Airplane", q.airplane, Msg::Airplane))
         .flex(1, tile(Icon::Refresh, "Refresh", false, Msg::Refresh))
-        .flex(1, tile(Icon::Rotate, "Rotate", q.rotated, Msg::Rotate));
+        .flex(1, tile(Icon::Rotate, "Rotate", q.rotation != crate::rotate::Rotation::R0, Msg::Rotate));
     let r2 = row(vec![])
         .gap(M)
         .flex(1, tile(Icon::TextSmaller, "Text \u{2212}", false, Msg::Font(-1)))
@@ -241,7 +238,7 @@ pub fn overlay(app: &mut App, root: E) -> E {
         .flex(1, tile(Icon::Clock, "Date & time", false, Msg::DateTime));
     let r3 = row(vec![])
         .gap(M)
-        .flex(1, tile(Icon::Rotate, "Auto-rotate", crate::orient::auto_on(app), Msg::AutoRotate))
+        .flex(1, tile(Icon::Rotate, "Auto-rotate", crate::rotate::auto(app), Msg::AutoRotate))
         .flex(1, spacer_el())
         .flex(1, spacer_el())
         .flex(1, spacer_el());

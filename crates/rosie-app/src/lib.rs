@@ -5,6 +5,8 @@
 //! environment ([`AppEnv`]); the app describes itself in `app.toml` ([`Manifest`]).
 
 pub use rosie_platform;
+/// Modifier state of a [`TypedKey`].
+pub use rosie_platform::Mods;
 pub use rosie_ui;
 /// The icon set: `Icon`, `Icon::named`, `Style`, `names`, `by_name` (docs/apps.md, Icons).
 pub use rosie_ui::icons::{self, by_name, names, Icon, Style};
@@ -19,5 +21,5 @@ pub mod store;
 
 pub use env::AppEnv;
 pub use manifest::{Manifest, ManifestError, Permission};
-pub use runtime::{parse_script, run, run_with, Ctx, Flow, RosieApp};
+pub use runtime::{parse_script, run, run_with, Ctx, Flow, RosieApp, TypedKey, SDK_INPUT_MARK};
 pub use ui::app_frame;

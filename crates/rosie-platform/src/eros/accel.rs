@@ -1,17 +1,28 @@
 //! The accelerometer through IIO sysfs (mainline `st_accel`, SC7A20 on the PB970).
 //!
 //! `/sys/bus/iio/devices/iio:deviceN/name` is `sc7a20` (any name ending in `accel` is
-//! accepted too). Every `in_accel_*_raw` read makes the chip do a one-shot conversion, so a
-//! reading costs three small reads: poll slowly, never in a loop. The value is
-//! `raw * scale` (m/s^2), `scale` from `in_accel_<axis>_scale` or else `in_accel_scale`;
-//! a mount matrix (`in_accel_mount_matrix` or `mount_matrix`, "a, b, c; d, e, f; g, h, i")
-//! is applied when present.
+//! accepted too). Every `in_accel_*_raw` read makes the chip do a one-shot conversion that
+//! sleeps `2 * 1000 / odr` ms (the driver starts at 1 Hz: 2 s per axis, 6 s a reading), so
+//! `open` writes 100 Hz to `sampling_frequency` (20 ms per axis; the driver stores the rate
+//! even while the chip is powered down). Rosie runs as root on eros, so the write works; when
+//! it fails that is logged once and reads are just slow. The value is `raw * scale` (m/s^2),
+//! `scale` from `in_accel_<axis>_scale` or else `in_accel_scale`; scales and the mount matrix
+//! are read once at `open`. A mount matrix ("a, b, c; d, e, f; g, h, i") that is not the
+//! identity is applied and means the readings are in the screen frame ([`Accel::screen_frame`]).
 use crate::Accel;
 use std::io;
 use std::path::{Path, PathBuf};
 
+type Matrix = [[f32; 3]; 3];
+
+const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+/// The rate asked for at `open`, Hz.
+pub const ODR_HZ: u32 = 100;
+
 pub struct ErosAccel {
     dir: PathBuf,
+    scale: [f32; 3],
+    matrix: Option<Matrix>,
 }
 
 impl ErosAccel {
@@ -32,7 +43,32 @@ impl ErosAccel {
             })
             .collect();
         found.sort();
-        found.into_iter().next().map(|dir| ErosAccel { dir })
+        let dir = found.into_iter().next()?;
+        let common = num(&dir.join("in_accel_scale")).ok();
+        let scale = ["x", "y", "z"].map(|a| num(&dir.join(format!("in_accel_{a}_scale"))).ok().or(common).unwrap_or(1.0));
+        let matrix = ["mount_matrix", "in_mount_matrix", "in_accel_mount_matrix"]
+            .iter()
+            .find_map(|n| std::fs::read_to_string(dir.join(n)).ok())
+            .and_then(|s| parse_matrix(&s))
+            .filter(|m| *m != IDENTITY);
+        let a = ErosAccel { dir, scale, matrix };
+        if let Err(e) = a.set_rate(ODR_HZ) {
+            eprintln!("rosie: accelerometer: could not set {ODR_HZ} Hz ({e}); readings will be slow");
+        }
+        Some(a)
+    }
+
+    /// Write the sampling frequency (an existing file only; sysfs files are never created).
+    fn set_rate(&self, hz: u32) -> io::Result<()> {
+        use std::io::Write;
+        let mut last = io::Error::from(io::ErrorKind::NotFound);
+        for n in ["sampling_frequency", "in_accel_sampling_frequency"] {
+            match std::fs::OpenOptions::new().write(true).open(self.dir.join(n)).and_then(|mut f| write!(f, "{hz}")) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 }
 
@@ -44,7 +80,7 @@ fn num(path: &Path) -> io::Result<f32> {
 }
 
 /// "a, b, c; d, e, f; g, h, i" as rows; `None` when it is not 3 x 3 numbers.
-pub fn parse_matrix(s: &str) -> Option<[[f32; 3]; 3]> {
+pub fn parse_matrix(s: &str) -> Option<Matrix> {
     let mut m = [[0f32; 3]; 3];
     let rows: Vec<&str> = s.trim().split(';').collect();
     if rows.len() != 3 {
@@ -62,21 +98,18 @@ pub fn parse_matrix(s: &str) -> Option<[[f32; 3]; 3]> {
 
 impl Accel for ErosAccel {
     fn read(&mut self) -> io::Result<[f32; 3]> {
-        let common = num(&self.dir.join("in_accel_scale")).ok();
         let mut v = [0f32; 3];
         for (i, a) in ["x", "y", "z"].iter().enumerate() {
-            let raw = num(&self.dir.join(format!("in_accel_{a}_raw")))?;
-            let scale = num(&self.dir.join(format!("in_accel_{a}_scale"))).ok().or(common).unwrap_or(1.0);
-            v[i] = raw * scale;
+            v[i] = num(&self.dir.join(format!("in_accel_{a}_raw")))? * self.scale[i];
         }
-        let matrix = ["in_accel_mount_matrix", "mount_matrix"]
-            .iter()
-            .find_map(|n| std::fs::read_to_string(self.dir.join(n)).ok())
-            .and_then(|s| parse_matrix(&s));
-        Ok(match matrix {
+        Ok(match self.matrix {
             Some(m) => [0, 1, 2].map(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]),
             None => v,
         })
+    }
+
+    fn screen_frame(&self) -> bool {
+        self.matrix.is_some()
     }
 }
 
@@ -150,5 +183,55 @@ mod tests {
         let root = fake("sc7a20", &[("in_accel_x_raw", "1")]);
         assert!(ErosAccel::open(root.path()).unwrap().read().is_err());
         assert_eq!(parse_matrix("1, 0; 0"), None);
+    }
+
+    #[test]
+    fn identity_or_missing_matrix_is_not_the_screen_frame() {
+        let root = fake("sc7a20", &RAW);
+        assert!(!ErosAccel::open(root.path()).unwrap().screen_frame());
+        let mut files = RAW.to_vec();
+        files.push(("mount_matrix", "1, 0, 0; 0, 1, 0; 0, 0, 1"));
+        let root = fake("sc7a20", &files);
+        let mut a = ErosAccel::open(root.path()).unwrap();
+        assert!(!a.screen_frame());
+        assert_eq!(a.read().unwrap(), [100.0, -200.0, 50.0]);
+    }
+
+    #[test]
+    fn mount_matrix_file_names() {
+        for n in ["mount_matrix", "in_mount_matrix", "in_accel_mount_matrix"] {
+            let mut files = RAW.to_vec();
+            files.push((n, "0, 1, 0; -1, 0, 0; 0, 0, 1"));
+            let root = fake("sc7a20", &files);
+            let mut a = ErosAccel::open(root.path()).unwrap();
+            assert!(a.screen_frame(), "{n}");
+            assert_eq!(a.read().unwrap(), [-200.0, -100.0, 50.0], "{n}");
+        }
+    }
+
+    #[test]
+    fn open_asks_for_100_hz_and_survives_a_missing_file() {
+        let mut files = RAW.to_vec();
+        files.push(("sampling_frequency", "1"));
+        let root = fake("sc7a20", &files);
+        assert!(ErosAccel::open(root.path()).is_some());
+        let f = std::fs::read_to_string(root.path().join("iio:device0/sampling_frequency")).unwrap();
+        assert_eq!(f.trim(), "100");
+        // No such file: still opens, and nothing is created.
+        let root = fake("sc7a20", &RAW);
+        let a = ErosAccel::open(root.path()).unwrap();
+        assert!(a.set_rate(100).is_err());
+        assert!(!root.path().join("iio:device0/sampling_frequency").exists());
+    }
+
+    #[test]
+    fn scale_and_matrix_are_cached_at_open() {
+        let mut files = RAW.to_vec();
+        files.push(("in_accel_scale", "0.5"));
+        let root = fake("sc7a20", &files);
+        let mut a = ErosAccel::open(root.path()).unwrap();
+        std::fs::write(root.path().join("iio:device0/in_accel_scale"), "9\n").unwrap();
+        std::fs::write(root.path().join("iio:device0/mount_matrix"), "0, 1, 0; 1, 0, 0; 0, 0, 1\n").unwrap();
+        assert_eq!(a.read().unwrap(), [50.0, -100.0, 25.0]);
     }
 }

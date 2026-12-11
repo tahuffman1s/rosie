@@ -52,6 +52,11 @@ impl Recognizer {
         }
     }
 
+    /// A finger is down (a gesture is being tracked).
+    pub fn is_down(&self) -> bool {
+        self.track.is_some()
+    }
+
     pub fn feed(&mut self, ev: &Event) -> Vec<Gesture> {
         let mut out = Vec::new();
         let Event::Touch { id, phase, x, y, time_ms } = *ev else {

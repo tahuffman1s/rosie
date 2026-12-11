@@ -3,10 +3,17 @@
 //! the new system after it boots. All network and process work runs on a background thread
 //! (one job at a time) that sends [`Ev`] messages; `tick` applies them on the UI thread.
 //!
+//! The same page also updates Rosie itself, independently of the system: one "Check for
+//! updates" asks both (the system release, and the signed Rosie package through the launcher
+//! `rosie-launch`); a failure of one never hides the result of the other. A Rosie package is
+//! installed by the launcher and takes effect when Rosie restarts.
+//!
 //! Prefs (`<data>/settings.txt`): `update.auto` (default on), `update.last_check` (unix time
-//! of the last successful check), `update.available` (newest version seen, drives the badge).
-//! Downloads go to `<books>/eros/update` (eros: `/mnt/ext1/eros/update`); a cancelled or
-//! interrupted download keeps its `.part` file and resumes.
+//! of the last successful check), `update.available` (newest system version seen, drives the
+//! badge), `update.rosie_available` (newest Rosie version seen, "" if none).
+//! Downloads go to `<books>/eros/update` (eros: `/mnt/ext1/eros/update`), a Rosie package to
+//! `update/rosie` below it; a cancelled or interrupted download keeps its `.part` file and
+//! resumes.
 use super::parts::*;
 use super::{Msg as SMsg, Page, E};
 use crate::app::{App, Msg as AppMsg, Screen};
@@ -17,6 +24,8 @@ use rosie_ui::theme::*;
 use rosie_ui::widget::*;
 use rosie_ui::Rect;
 use rosie_ui::canvas::Canvas;
+use rosie_update::launch::{self, LaunchStatus};
+use rosie_update::rosiepkg::{self, CheckOutcome as RosieCheck, Signed};
 use rosie_update::system::{self as sys, BootPlan, CheckOutcome, Downloaded, FetchedManifest, InstallEvent, SystemError, SystemRelease, UpdateManifest};
 use std::cell::RefCell;
 use std::io;
@@ -37,6 +46,8 @@ pub const PREF_AVAILABLE: &str = "update.available";
 /// What the last check found about the kernel of the available release, decided the same way
 /// for automatic and manual checks (`eros-update boot-status`): "" none, "kernel", "migration".
 pub const PREF_AVAILABLE_BOOT: &str = "update.available_boot";
+/// The newest Rosie version a check found (compatible with this system); "" when none.
+pub const PREF_ROSIE_AVAILABLE: &str = "update.rosie_available";
 /// The environment variable that points the check at another API (tests, mirrors).
 pub const API_ENV: &str = "ROSIE_EROS_API_BASE";
 /// Wait this long after starting before telling the boot loader the new system works.
@@ -63,6 +74,25 @@ pub trait Backend: Send + Sync {
     /// Marks the running system good when it is a trial boot; whether it did.
     fn confirm_good(&self) -> sys::Result<bool>;
     fn reboot(&self) -> sys::Result<()>;
+
+    // ---- Rosie itself (through the launcher)
+    /// The version of the running Rosie when it is an installed package; `None`: the built-in one.
+    fn rosie_running(&self) -> Option<String>;
+    /// `rosie-launch status`; `Err(Unsupported)`: this system has no launcher.
+    fn launch_status(&self) -> sys::Result<LaunchStatus>;
+    /// Is a newer Rosie published than `running`, and does it work with `interface`?
+    fn rosie_check(&self, running: &str, interface: u32) -> sys::Result<RosieCheck>;
+    fn rosie_download(&self, s: &Signed, staging: &Path, progress: &mut dyn FnMut(u64, u64)) -> sys::Result<rosiepkg::Downloaded>;
+    fn rosie_install(&self, d: &rosiepkg::Downloaded, events: &mut dyn FnMut(InstallEvent)) -> sys::Result<()>;
+    fn clear_notice(&self) -> sys::Result<()>;
+    /// Leave Rosie so that the launcher starts the installed version. The real one tells the
+    /// launcher and exits the process (it does not return); a fake just records the call.
+    fn restart_rosie(&self);
+}
+
+/// The Rosie version this process is: the installed package, else the built-in one.
+fn running_rosie_text() -> String {
+    launch::running_version().map(|v| v.to_string()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
 /// The real thing: GitHub releases, `eros-update`, `eros-bootctl`.
@@ -79,7 +109,7 @@ impl Backend for Real {
         sys::check(&self.api_base, cur.as_ref())
     }
     fn fetch_manifest(&self, r: &SystemRelease, staging: &Path) -> sys::Result<FetchedManifest> {
-        sys::fetch_manifest(r, staging, env!("CARGO_PKG_VERSION"), rosie_update::RELEASE_PUBLIC_KEY)
+        sys::fetch_manifest(r, staging, &running_rosie_text(), rosie_update::RELEASE_PUBLIC_KEY)
     }
     fn boot_plan(&self, f: &FetchedManifest) -> sys::Result<Option<BootPlan>> {
         sys::boot_status(Path::new(sys::EROS_UPDATE_BIN), &f.manifest_path, &f.sig_path)
@@ -95,6 +125,29 @@ impl Backend for Real {
     }
     fn reboot(&self) -> sys::Result<()> {
         sys::reboot(Path::new(sys::BOOTCTL_BIN))
+    }
+    fn rosie_running(&self) -> Option<String> {
+        launch::running_version().map(|v| v.to_string())
+    }
+    fn launch_status(&self) -> sys::Result<LaunchStatus> {
+        launch::status(Path::new(launch::LAUNCH_BIN))
+    }
+    fn rosie_check(&self, running: &str, interface: u32) -> sys::Result<RosieCheck> {
+        let v = sys::parse_version(running).ok_or_else(|| SystemError::Manifest(format!("bad Rosie version {running}")))?;
+        rosiepkg::check(&rosiepkg::default_base(), &v, interface)
+    }
+    fn rosie_download(&self, s: &Signed, staging: &Path, progress: &mut dyn FnMut(u64, u64)) -> sys::Result<rosiepkg::Downloaded> {
+        rosiepkg::download(&s.manifest, &s.manifest_bytes, &s.sig_bytes, staging, progress)
+    }
+    fn rosie_install(&self, d: &rosiepkg::Downloaded, events: &mut dyn FnMut(InstallEvent)) -> sys::Result<()> {
+        launch::install(Path::new(launch::LAUNCH_BIN), &d.manifest, &d.sig, &d.binary, events)
+    }
+    fn clear_notice(&self) -> sys::Result<()> {
+        launch::clear_notice(Path::new(launch::LAUNCH_BIN))
+    }
+    fn restart_rosie(&self) {
+        crate::idle::announce_restart();
+        std::process::exit(0);
     }
 }
 
@@ -126,6 +179,25 @@ impl Backend for NoNetwork {
     fn reboot(&self) -> sys::Result<()> {
         Err(SystemError::Boot("cannot restart the simulator".into()))
     }
+    fn rosie_running(&self) -> Option<String> {
+        None
+    }
+    fn launch_status(&self) -> sys::Result<LaunchStatus> {
+        Ok(LaunchStatus { interface: launch::INTERFACE_MAX, ..Default::default() })
+    }
+    fn rosie_check(&self, _: &str, _: u32) -> sys::Result<RosieCheck> {
+        Err(SystemError::Offline)
+    }
+    fn rosie_download(&self, _: &Signed, _: &Path, _: &mut dyn FnMut(u64, u64)) -> sys::Result<rosiepkg::Downloaded> {
+        Err(SystemError::Offline)
+    }
+    fn rosie_install(&self, _: &rosiepkg::Downloaded, _: &mut dyn FnMut(InstallEvent)) -> sys::Result<()> {
+        Err(SystemError::Install("no launcher in the simulator".into()))
+    }
+    fn clear_notice(&self) -> sys::Result<()> {
+        Ok(())
+    }
+    fn restart_rosie(&self) {}
 }
 
 // ---------------------------------------------------------------- model
@@ -151,6 +223,38 @@ pub enum Phase {
     Verifying,
     Installing(u8),
     Done,
+    /// A check found a newer Rosie (and maybe a system release): both are listed with their buttons.
+    Summary,
+}
+
+/// What the page is updating now (texts of the progress and done pages).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    System,
+    Rosie,
+}
+
+/// What the last check said about the system.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SysRes {
+    Unchecked,
+    UpToDate,
+    /// Newer release; `Model::release` has it.
+    Available,
+    Failed(String),
+}
+
+/// What the last check said about Rosie.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RosieRes {
+    Unchecked,
+    /// The system has no launcher: Rosie updates are not available.
+    NoLauncher,
+    UpToDate,
+    Available(Box<Signed>),
+    /// A newer Rosie exists but needs a newer system.
+    Incompatible(String),
+    Failed(String),
 }
 
 impl Phase {
@@ -159,11 +263,27 @@ impl Phase {
     }
 }
 
-/// What the worker tells the UI.
-pub enum Ev {
+/// The system half of a check.
+pub enum SysOut {
     UpToDate,
     /// `plan`: what the device said about the boot package (None: not asked or old updater).
     Found { release: Box<SystemRelease>, fetched: Option<Box<FetchedManifest>>, plan: Option<BootPlan> },
+    Err(SystemError),
+}
+
+/// The Rosie half of a check.
+pub enum RosieOut {
+    NoLauncher,
+    UpToDate,
+    Available(Box<Signed>),
+    Incompatible(String),
+    Err(SystemError),
+}
+
+/// What the worker tells the UI.
+pub enum Ev {
+    /// Both halves of a check.
+    Checked { sys: SysOut, rosie: RosieOut },
     Dl(u64, u64),
     Verifying,
     Inst(u8),
@@ -176,7 +296,7 @@ pub enum Ev {
 
 impl Ev {
     fn last(&self) -> bool {
-        matches!(self, Ev::UpToDate | Ev::Found { .. } | Ev::Done | Ev::Cancelled | Ev::Err(_))
+        matches!(self, Ev::Checked { .. } | Ev::Done | Ev::Cancelled | Ev::Err(_))
     }
 }
 
@@ -189,6 +309,8 @@ struct Job {
 pub struct Model {
     pub backend: Arc<dyn Backend>,
     pub staging: PathBuf,
+    /// Where a Rosie package is downloaded (`<staging>/rosie`); emptied after a successful install.
+    pub rosie_staging: PathBuf,
     /// Screen width, for laying out the notes before drawing.
     width: u32,
     pub current: Option<String>,
@@ -202,6 +324,14 @@ pub struct Model {
     md: Option<Rc<RefCell<MarkdownView>>>,
     /// A line under the buttons (a paused download).
     pub notice: Option<String>,
+    /// The installed Rosie package's version; `None`: the built-in Rosie.
+    pub rosie_running: Option<String>,
+    pub sys_res: SysRes,
+    pub rosie_res: RosieRes,
+    pub target: Target,
+    /// The launcher's last fallback event, shown once (then cleared in the launcher).
+    pub rosie_notice: Option<String>,
+    status_rx: Option<Receiver<Option<String>>>,
     pub resuming: bool,
     pub battery: Option<BatteryState>,
     job: Option<Job>,
@@ -225,8 +355,10 @@ impl Model {
 
     pub fn with_backend(backend: Arc<dyn Backend>, staging: PathBuf, width: u32) -> Model {
         let current = backend.running_version();
+        let rosie_running = backend.rosie_running();
         Model {
             backend,
+            rosie_staging: staging.join("rosie"),
             staging,
             width,
             current,
@@ -237,6 +369,12 @@ impl Model {
             stage_text: None,
             md: None,
             notice: None,
+            rosie_running,
+            sys_res: SysRes::Unchecked,
+            rosie_res: RosieRes::Unchecked,
+            target: Target::System,
+            rosie_notice: None,
+            status_rx: None,
             resuming: false,
             battery: None,
             job: None,
@@ -250,8 +388,36 @@ impl Model {
         self.current.clone().unwrap_or_else(|| "unknown".into())
     }
 
+    /// The version being updated to (by the current target).
     fn new_version(&self) -> String {
+        match (&self.target, &self.rosie_res) {
+            (Target::Rosie, RosieRes::Available(s)) => s.manifest.version.clone(),
+            _ => self.release.as_ref().map(|r| r.version.to_string()).unwrap_or_default(),
+        }
+    }
+
+    /// The version of the fetched system release.
+    fn new_version_of_release(&self) -> String {
         self.release.as_ref().map(|r| r.version.to_string()).unwrap_or_default()
+    }
+
+    fn product(&self) -> &'static str {
+        match self.target {
+            Target::System => "eros",
+            Target::Rosie => "Rosie",
+        }
+    }
+
+    fn page_title(&self) -> &'static str {
+        match self.target {
+            Target::System => "System update",
+            Target::Rosie => "Rosie update",
+        }
+    }
+
+    /// The Rosie version that is running now.
+    pub fn rosie_version(&self) -> String {
+        self.rosie_running.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
     }
 
     /// Whether the boot package (kernel) is installed too: the device's answer when there
@@ -287,14 +453,32 @@ impl Model {
     /// Opening the page: forget a stale result, re-read the running version.
     pub fn on_open(&mut self) {
         self.current = self.backend.running_version();
-        if self.job.is_none() && matches!(self.phase, Phase::UpToDate | Phase::Failed { .. }) {
+        self.rosie_running = self.backend.rosie_running();
+        if self.job.is_none() && matches!(self.phase, Phase::UpToDate | Phase::Failed { .. } | Phase::Summary) {
             self.phase = Phase::Idle;
+            self.sys_res = SysRes::Unchecked;
+            self.rosie_res = RosieRes::Unchecked;
         }
         self.notice = None;
+        self.rosie_notice = None;
+        self.start_status();
+    }
+
+    /// Ask the launcher for a fallback notice, off the UI thread.
+    fn start_status(&mut self) {
+        if self.status_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let be = self.backend.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(be.launch_status().ok().and_then(|s| s.notice));
+        });
+        self.status_rx = Some(rx);
     }
 
     pub fn wants_tick(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.status_rx.is_some()
     }
 }
 
@@ -319,8 +503,8 @@ fn boot_pref(fetched: Option<&FetchedManifest>, plan: Option<&BootPlan>) -> &'st
     }
 }
 
-/// Is a newer version known (prefs) than the one running? Drives the badge in Settings.
-pub fn badge(app: &App) -> bool {
+/// Is a newer system known (prefs) than the one running?
+pub fn system_badge(app: &App) -> bool {
     let Some(avail) = app.prefs.str(PREF_AVAILABLE).and_then(sys::parse_version) else { return false };
     match app.settings.upd.current.as_deref().and_then(sys::parse_version) {
         Some(cur) => avail > cur,
@@ -328,9 +512,43 @@ pub fn badge(app: &App) -> bool {
     }
 }
 
-/// The Settings row's value.
+/// Is a newer Rosie known (prefs) than the one running?
+pub fn rosie_badge(app: &App) -> bool {
+    let known = app.prefs.str(PREF_ROSIE_AVAILABLE).and_then(sys::parse_version);
+    let running = sys::parse_version(&app.settings.upd.rosie_version());
+    match (known, running) {
+        (Some(k), Some(r)) => k > r,
+        _ => false,
+    }
+}
+
+/// Is a newer system or Rosie known? Drives the badge in Settings.
+pub fn badge(app: &App) -> bool {
+    system_badge(app) || rosie_badge(app)
+}
+
+/// The Settings row's value: names what is available.
 pub fn row_value(app: &App) -> Option<String> {
-    badge(app).then(|| "New".to_string())
+    if !badge(app) {
+        return None;
+    }
+    match (system_badge(app), rosie_badge(app)) {
+        (true, true) => Some("New + Rosie".to_string()),
+        (true, false) => Some("New".to_string()),
+        (false, true) => Some("New Rosie".to_string()),
+        _ => None,
+    }
+}
+
+/// The launcher's fallback notice (`0.3.0 abandoned: crashed at start; running 0.2.0`) as a sentence.
+pub fn notice_text(n: &str) -> String {
+    let n = n.trim();
+    if let Some((ver, rest)) = n.split_once(" abandoned: ") {
+        if let Some((why, running)) = rest.rsplit_once("; running ") {
+            return format!("Rosie {ver} did not start properly ({why}) and was set aside; running {running}.");
+        }
+    }
+    format!("Rosie: {n}")
 }
 
 // ---------------------------------------------------------------- messages
@@ -348,6 +566,12 @@ pub enum Msg {
     ToggleAuto,
     Restart,
     Later,
+    /// From the results list: open the system release (notes, then install).
+    ShowSystem,
+    /// "Update Rosie": download, verify and install the package through the launcher.
+    InstallRosie,
+    /// "Restart Rosie now": leave so that the launcher starts the installed version.
+    RestartRosie,
 }
 
 fn m(x: Msg) -> AppMsg {
@@ -370,27 +594,50 @@ fn start_check(app: &mut App, auto: bool) {
     let be = u.backend.clone();
     let staging = u.staging.clone();
     let cur = u.current.clone();
+    let running = u.rosie_version();
     u.last_attempt = Some(Instant::now());
     if !auto {
         u.phase = Phase::Checking;
         u.notice = None;
+        u.sys_res = SysRes::Unchecked;
+        u.rosie_res = RosieRes::Unchecked;
     }
     spawn(u, auto, move |tx, _| {
-        let ev = match be.check(cur.as_deref()) {
-            Ok(CheckOutcome::UpToDate) => Ev::UpToDate,
-            // automatic and manual checks ask the same questions: the signed manifest, then the
-            // device (boot-status), so what is offered never depends on how the check started
-            Ok(CheckOutcome::Available(r)) => match be.fetch_manifest(&r, &staging) {
-                Ok(f) => match be.boot_plan(&f) {
-                    Ok(plan) => Ev::Found { release: Box::new(r), fetched: Some(Box::new(f)), plan },
-                    Err(e) => Ev::Err(e),
-                },
-                Err(e) => Ev::Err(e),
-            },
-            Err(e) => Ev::Err(e),
-        };
-        let _ = tx.send(ev);
+        let sys = check_system(&*be, cur.as_deref(), &staging);
+        let rosie = check_rosie(&*be, &running);
+        let _ = tx.send(Ev::Checked { sys, rosie });
     });
+}
+
+/// The system half. Automatic and manual checks ask the same questions: the signed manifest,
+/// then the device (boot-status), so what is offered never depends on how the check started.
+fn check_system(be: &dyn Backend, cur: Option<&str>, staging: &Path) -> SysOut {
+    match be.check(cur) {
+        Ok(CheckOutcome::UpToDate) => SysOut::UpToDate,
+        Ok(CheckOutcome::Available(r)) => match be.fetch_manifest(&r, staging) {
+            Ok(f) => match be.boot_plan(&f) {
+                Ok(plan) => SysOut::Found { release: Box::new(r), fetched: Some(Box::new(f)), plan },
+                Err(e) => SysOut::Err(e),
+            },
+            Err(e) => SysOut::Err(e),
+        },
+        Err(e) => SysOut::Err(e),
+    }
+}
+
+/// The Rosie half: the launcher's interface level, then the signed package manifest.
+fn check_rosie(be: &dyn Backend, running: &str) -> RosieOut {
+    let st = match be.launch_status() {
+        Ok(st) => st,
+        Err(SystemError::Unsupported(_)) => return RosieOut::NoLauncher,
+        Err(e) => return RosieOut::Err(e),
+    };
+    match be.rosie_check(running, st.interface) {
+        Ok(RosieCheck::UpToDate) => RosieOut::UpToDate,
+        Ok(RosieCheck::Available(s)) => RosieOut::Available(Box::new(s)),
+        Ok(RosieCheck::Incompatible(m)) => RosieOut::Incompatible(m.version),
+        Err(e) => RosieOut::Err(e),
+    }
 }
 
 fn has_partial(dir: &Path) -> bool {
@@ -403,6 +650,7 @@ fn start_pipeline(app: &mut App) {
     if u.job.is_some() {
         return;
     }
+    u.target = Target::System;
     u.resuming = has_partial(&u.staging);
     u.notice = None;
     u.last_draw = None;
@@ -435,6 +683,53 @@ fn start_pipeline(app: &mut App) {
         });
         let _ = tx.send(match r {
             Ok(()) => Ev::Done,
+            Err(e) => Ev::Err(e),
+        });
+    });
+}
+
+/// Download, verify and install the Rosie package the last check found. On success the
+/// staging directory is emptied; the new Rosie runs after a restart.
+fn start_rosie_pipeline(app: &mut App) {
+    let u = &mut app.settings.upd;
+    let RosieRes::Available(signed) = &u.rosie_res else { return };
+    let signed = (**signed).clone();
+    if u.job.is_some() {
+        return;
+    }
+    u.target = Target::Rosie;
+    u.resuming = has_partial(&u.rosie_staging);
+    u.notice = None;
+    u.last_draw = None;
+    u.stage_text = None;
+    u.phase = Phase::Downloading { done: 0, total: signed.manifest.gz_size };
+    let (be, staging) = (u.backend.clone(), u.rosie_staging.clone());
+    spawn(u, false, move |tx, _| {
+        let mut last = Instant::now() - Duration::from_secs(1);
+        let tx2 = tx.clone();
+        let mut prog = move |d: u64, t: u64| {
+            if d >= t || last.elapsed() >= Duration::from_millis(150) {
+                last = Instant::now();
+                let _ = tx2.send(Ev::Dl(d, t));
+            }
+        };
+        let dl = match be.rosie_download(&signed, &staging, &mut prog) {
+            Ok(d) => d,
+            Err(e) => return drop(tx.send(Ev::Err(e))),
+        };
+        let _ = tx.send(Ev::Verifying);
+        let tx3 = tx.clone();
+        let r = be.rosie_install(&dl, &mut |e| {
+            let _ = tx3.send(match e {
+                InstallEvent::Progress(n) => Ev::Inst(n),
+                InstallEvent::Stage(s) => Ev::Stage(s),
+            });
+        });
+        let _ = tx.send(match r {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                Ev::Done
+            }
             Err(e) => Ev::Err(e),
         });
     });
@@ -489,7 +784,13 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             match retry {
                 Retry::Check => start_check(app, false),
                 Retry::Install => {
-                    if u.fetched.is_some() {
+                    if u.target == Target::Rosie {
+                        if matches!(u.rosie_res, RosieRes::Available(_)) {
+                            start_rosie_pipeline(app);
+                        } else {
+                            start_check(app, false);
+                        }
+                    } else if u.fetched.is_some() {
                         start_pipeline(app);
                     } else {
                         start_check(app, false);
@@ -545,6 +846,26 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             Ok(Change::Content)
         }
         Msg::Later => Ok(app.update(AppMsg::Back)),
+        Msg::ShowSystem => {
+            if u.phase == Phase::Summary && u.release.is_some() && u.sys_res == SysRes::Available {
+                u.target = Target::System;
+                u.phase = Phase::Available;
+                app.page = 0;
+            }
+            Ok(Change::Content)
+        }
+        Msg::InstallRosie => {
+            if u.phase == Phase::Summary && matches!(u.rosie_res, RosieRes::Available(_)) {
+                start_rosie_pipeline(app);
+            }
+            Ok(Change::Content)
+        }
+        Msg::RestartRosie => {
+            if u.phase == Phase::Done && u.target == Target::Rosie {
+                u.backend.restart_rosie();
+            }
+            Ok(Change::Content)
+        }
     }
 }
 
@@ -607,6 +928,29 @@ pub fn tick(app: &mut App, p: &mut Platform) -> Option<Change> {
             change = Some(change.map_or(c, |o: Change| if o == Change::Screen { o } else { c }));
         }
     }
+    let mut notice = None;
+    if let Some(rx) = &app.settings.upd.status_rx {
+        match rx.try_recv() {
+            Ok(n) => notice = Some(n),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => notice = Some(None),
+        }
+    }
+    if let Some(n) = notice {
+        let u = &mut app.settings.upd;
+        u.status_rx = None;
+        if let Some(n) = n {
+            // shown with the next draw; the launcher forgets it so it is not shown again
+            u.rosie_notice = Some(notice_text(&n));
+            let be = u.backend.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = be.clear_notice() {
+                    eprintln!("rosie: update: could not clear the launcher notice: {e}");
+                }
+            });
+            change = Some(Change::Content);
+        }
+    }
     let on_wifi = app.settings.wifi.status.as_ref().is_some_and(|s| s.state == WifiState::Connected);
     if auto_due(app, now, on_wifi) {
         start_check(app, true);
@@ -630,23 +974,62 @@ pub fn apply(app: &mut App, ev: Ev, now: i64, fmt: &dyn Fn(i64) -> String) -> Op
         app.settings.upd.job = None;
     }
     match ev {
-        Ev::UpToDate => {
-            app.prefs.set(PREF_LAST, now);
-            app.prefs.remove(PREF_AVAILABLE);
-            app.prefs.remove(PREF_AVAILABLE_BOOT);
-            if !auto {
-                app.settings.upd.phase = Phase::UpToDate;
+        Ev::Checked { sys, rosie } => {
+            let ok = !matches!(sys, SysOut::Err(_)) || matches!(rosie, RosieOut::UpToDate | RosieOut::Available(_) | RosieOut::Incompatible(_));
+            if ok {
+                app.prefs.set(PREF_LAST, now);
             }
-            on_screen.then_some(Change::Content)
-        }
-        Ev::Found { release, fetched, plan } => {
-            app.prefs.set(PREF_LAST, now);
-            app.prefs.set(PREF_AVAILABLE, release.version.to_string());
-            app.prefs.set(PREF_AVAILABLE_BOOT, boot_pref(fetched.as_deref(), plan.as_ref()).to_string());
+            match &sys {
+                SysOut::UpToDate => {
+                    app.prefs.remove(PREF_AVAILABLE);
+                    app.prefs.remove(PREF_AVAILABLE_BOOT);
+                }
+                SysOut::Found { release, fetched, plan } => {
+                    app.prefs.set(PREF_AVAILABLE, release.version.to_string());
+                    app.prefs.set(PREF_AVAILABLE_BOOT, boot_pref(fetched.as_deref(), plan.as_ref()).to_string());
+                }
+                SysOut::Err(_) => {}
+            }
+            match &rosie {
+                RosieOut::Available(s) => app.prefs.set(PREF_ROSIE_AVAILABLE, s.manifest.version.clone()),
+                RosieOut::UpToDate | RosieOut::Incompatible(_) | RosieOut::NoLauncher => app.prefs.set(PREF_ROSIE_AVAILABLE, String::new()),
+                RosieOut::Err(_) => {}
+            }
             if !auto {
-                app.settings.upd.set_release(*release, fetched.map(|f| *f), plan);
-                app.settings.upd.phase = Phase::Available;
-                app.page = 0;
+                let u = &mut app.settings.upd;
+                let mut sys_failed = None;
+                let mut found = false;
+                u.sys_res = match sys {
+                    SysOut::UpToDate => SysRes::UpToDate,
+                    SysOut::Found { release, fetched, plan } => {
+                        u.set_release(*release, fetched.map(|f| *f), plan);
+                        found = true;
+                        SysRes::Available
+                    }
+                    SysOut::Err(e) => {
+                        let msg = friendly(&e, now, fmt);
+                        sys_failed = Some(msg.clone());
+                        SysRes::Failed(msg)
+                    }
+                };
+                u.rosie_res = match rosie {
+                    RosieOut::NoLauncher => RosieRes::NoLauncher,
+                    RosieOut::UpToDate => RosieRes::UpToDate,
+                    RosieOut::Available(s) => RosieRes::Available(s),
+                    RosieOut::Incompatible(v) => RosieRes::Incompatible(v),
+                    RosieOut::Err(e) => RosieRes::Failed(friendly_rosie(&e, now, fmt)),
+                };
+                u.target = Target::System;
+                if matches!(u.rosie_res, RosieRes::Available(_)) {
+                    u.phase = Phase::Summary;
+                } else if found {
+                    u.phase = Phase::Available;
+                    app.page = 0;
+                } else if let Some(msg) = sys_failed {
+                    u.phase = Phase::Failed { msg, retry: Retry::Check };
+                } else {
+                    u.phase = Phase::UpToDate;
+                }
             }
             on_screen.then_some(Change::Content)
         }
@@ -678,7 +1061,8 @@ pub fn apply(app: &mut App, ev: Ev, now: i64, fmt: &dyn Fn(i64) -> String) -> Op
         }
         Ev::Stage(name) => {
             let u = &mut app.settings.upd;
-            match stage_text(&name) {
+            let text = if u.target == Target::Rosie { rosie_stage_text(&name) } else { stage_text(&name) };
+            match text {
                 // Shown once the progress bar is up; the stage can come before it.
                 Some(t) if u.stage_text != Some(t) => {
                     u.stage_text = Some(t);
@@ -699,15 +1083,17 @@ pub fn apply(app: &mut App, ev: Ev, now: i64, fmt: &dyn Fn(i64) -> String) -> Op
         }
         Ev::Err(e) => {
             let u = &mut app.settings.upd;
-            let retry = match u.phase {
-                Phase::Checking => Retry::Check,
-                _ => Retry::Install,
-            };
+            let checking = u.phase == Phase::Checking;
+            let retry = if checking { Retry::Check } else { Retry::Install };
             if auto {
                 // Silent: try again later.
                 return None;
             }
-            u.phase = Phase::Failed { msg: friendly(&e, now, fmt), retry };
+            let msg = if u.target == Target::Rosie && !checking { friendly_rosie(&e, now, fmt) } else { friendly(&e, now, fmt) };
+            if checking {
+                u.sys_res = SysRes::Failed(msg.clone());
+            }
+            u.phase = Phase::Failed { msg, retry };
             Some(Change::Content)
         }
     }
@@ -724,6 +1110,19 @@ pub fn stage_text(stage: &str) -> Option<&'static str> {
         "boot-verify" => "Checking the kernel",
         "boot-selector" => "Installing the start-up chooser (one time)",
         "boot-activate" | "activate" => "Finishing",
+        _ => return None,
+    })
+}
+
+/// What the Rosie install is doing, from a stage name of `rosie-launch install`.
+pub fn rosie_stage_text(stage: &str) -> Option<&'static str> {
+    Some(match stage {
+        "verify-signature" => "Checking the signature",
+        "check" => "Checking the package",
+        "copy" => "Copying Rosie",
+        "verify-copy" => "Checking the copy",
+        "commit" => "Installing",
+        "prune" => "Cleaning up",
         _ => return None,
     })
 }
@@ -767,6 +1166,15 @@ pub fn friendly(e: &SystemError, now: i64, fmt: &dyn Fn(i64) -> String) -> Strin
     }
 }
 
+/// As [`friendly`] for the Rosie half: an install error is the launcher's own text.
+pub fn friendly_rosie(e: &SystemError, now: i64, fmt: &dyn Fn(i64) -> String) -> String {
+    match e {
+        SystemError::Install(s) => format!("The Rosie install failed: {s}. The Rosie that is running is unchanged."),
+        SystemError::Unsupported(_) => "Rosie updates need a newer system.".into(),
+        e => friendly(e, now, fmt),
+    }
+}
+
 /// "9 Dec 2026" from an ISO 8601 timestamp.
 pub fn release_date(iso: &str) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -804,16 +1212,18 @@ pub fn view(app: &mut App) -> E {
     app.pages = 1;
     app.page = if phase == Phase::Available { app.page } else { 0 };
     match phase {
-        Phase::Idle | Phase::Checking | Phase::UpToDate | Phase::Failed { .. } => check_view(app, &phase),
+        Phase::Idle | Phase::Checking | Phase::UpToDate | Phase::Failed { .. } | Phase::Summary => check_view(app, &phase),
         Phase::Available => available_view(app),
         Phase::BootConfirm => boot_view(app),
         Phase::Downloading { done, total } => downloading_view(app, done, total),
         Phase::Verifying => progress_view(app, "Verifying", "Checking the download\u{2026}", None),
         Phase::Installing(n) => {
-            let keep = "Keep the device on and charged; do not remove the card.";
-            let text = match app.settings.upd.stage_text {
-                Some(t) => format!("{t}. {keep}"),
-                None => format!("Writing the new system. {keep}"),
+            let rosie = app.settings.upd.target == Target::Rosie;
+            let keep = if rosie { "Keep the device on and charged." } else { "Keep the device on and charged; do not remove the card." };
+            let text = match (app.settings.upd.stage_text, rosie) {
+                (Some(t), _) => format!("{t}. {keep}"),
+                (None, true) => format!("Installing Rosie. {keep}"),
+                (None, false) => format!("Writing the new system. {keep}"),
             };
             progress_view(app, "Installing", &text, Some(n))
         }
@@ -821,22 +1231,67 @@ pub fn view(app: &mut App) -> E {
     }
 }
 
+/// The "System: eros X" and "Rosie: X (built-in)" lines.
+fn version_rows(u: &Model) -> Vec<E> {
+    let how = if u.rosie_running.is_some() { "update" } else { "built-in" };
+    vec![kv("System", &format!("eros {}", u.version_text())), kv("Rosie", &format!("{} ({how})", u.rosie_version()))]
+}
+
 fn check_view(app: &mut App, phase: &Phase) -> E {
     let u = &app.settings.upd;
-    let mut parts = vec![gap(S as u32), kv("Installed", &format!("eros {}", u.version_text()))];
-    let known = badge(app).then(|| app.prefs.str(PREF_AVAILABLE).unwrap_or("").to_string());
+    let mut parts = vec![gap(S as u32)];
+    parts.extend(version_rows(u));
+    if let Some(n) = &u.rosie_notice {
+        parts.push(pad(label(n.clone(), BODY.color(INK_2)).lines(4).el()));
+    }
+    let kernel = |app: &App| match app.prefs.str(PREF_AVAILABLE_BOOT).unwrap_or("") {
+        "" => "",
+        _ => " It includes the kernel.",
+    };
+    let mut lines: Vec<String> = vec![];
     match phase {
-        Phase::Checking => parts.push(pad(label("Checking\u{2026}", BODY.color(INK_2)).el())),
-        Phase::UpToDate => parts.push(pad(label("eros is up to date.", BODY).el())),
-        Phase::Failed { msg, .. } => parts.push(pad(label(msg.clone(), BODY).lines(4).el())),
-        _ => {
-            if let Some(v) = known {
-                let k = match app.prefs.str(PREF_AVAILABLE_BOOT).unwrap_or("") {
-                    "" => "",
-                    _ => " It includes the kernel.",
-                };
-                parts.push(pad(label(format!("eros {v} is available.{k}"), BODY).lines(2).el()));
+        Phase::Checking => lines.push("Checking\u{2026}".into()),
+        // a failed install or restart: its message alone
+        Phase::Failed { msg, retry } if *retry != Retry::Check => lines.push(msg.clone()),
+        Phase::Idle => {
+            if system_badge(app) {
+                lines.push(format!("eros {} is available.{}", app.prefs.str(PREF_AVAILABLE).unwrap_or(""), kernel(app)));
             }
+            if rosie_badge(app) {
+                lines.push(format!("Rosie {} is available.", app.prefs.str(PREF_ROSIE_AVAILABLE).unwrap_or("")));
+            }
+        }
+        _ => {
+            match &u.sys_res {
+                SysRes::Unchecked => {}
+                SysRes::UpToDate => lines.push("eros is up to date.".into()),
+                SysRes::Available => lines.push(format!("eros {} is available.{}", u.new_version_of_release(), kernel(app))),
+                SysRes::Failed(m) => lines.push(m.clone()),
+            }
+            match &u.rosie_res {
+                RosieRes::Unchecked => {}
+                RosieRes::NoLauncher => lines.push("Rosie updates need a newer system.".into()),
+                RosieRes::UpToDate => lines.push("Rosie is up to date.".into()),
+                RosieRes::Available(s) => lines.push(format!("Rosie {} is available.", s.manifest.version)),
+                RosieRes::Incompatible(_) => lines.push("A newer Rosie needs a newer system.".into()),
+                RosieRes::Failed(m) => lines.push(m.clone()),
+            }
+        }
+    }
+    for l in lines {
+        parts.push(pad(label(l, if *phase == Phase::Checking { BODY.color(INK_2) } else { BODY }).lines(4).el()));
+    }
+    let rosie_ready = matches!(u.rosie_res, RosieRes::Available(_));
+    let sys_ready = u.sys_res == SysRes::Available;
+    if *phase == Phase::Summary {
+        if rosie_ready {
+            parts.push(btn_row(vec![primary("Update Rosie", m(Msg::InstallRosie)).el()]));
+        }
+        if sys_ready {
+            parts.push(btn_row(vec![primary("Update system", m(Msg::ShowSystem)).el()]));
+        }
+        if rosie_ready && sys_ready {
+            parts.push(pad(label("Rosie can be updated on its own; it restarts in a moment, the system needs a restart of the device.", CAPTION).lines(3).el()));
         }
     }
     if *phase != Phase::Checking {
@@ -844,13 +1299,14 @@ fn check_view(app: &mut App, phase: &Phase) -> E {
             Phase::Failed { .. } => ("Try again", Msg::Retry),
             _ => ("Check for updates", Msg::Check),
         };
-        parts.push(btn_row(vec![primary(txt, m(msg)).el()]));
+        let b = if *phase == Phase::Summary { secondary(txt, m(msg)).el() } else { primary(txt, m(msg)).el() };
+        parts.push(btn_row(vec![b]));
     }
     let auto = app.prefs.bool(PREF_AUTO, true);
     parts.push(gap(L as u32));
     parts.push(list_row("Check for updates automatically").trailing(Trailing::Toggle(auto)).on_tap(m(Msg::ToggleAuto)).no_divider().el());
     parts.push(note("Once a day, when connected to Wi-Fi. Updates are never downloaded without your say-so.", CAPTION));
-    screen(app, "System update", parts)
+    screen(app, "Updates", parts)
 }
 
 /// The release notes, drawn by the shared Markdown view: fills the room it is given, pages
@@ -931,6 +1387,11 @@ fn available_view(app: &mut App) -> E {
         }
         parts.push(pad(label(s, BODY.color(INK_2)).lines(2).el()));
     }
+    match &u.rosie_res {
+        RosieRes::Incompatible(_) => parts.push(pad(label("A newer Rosie needs a newer system.", CAPTION).lines(2).el())),
+        RosieRes::Failed(m) => parts.push(pad(label(m.clone(), CAPTION).lines(3).el())),
+        _ => {}
+    }
     parts.push(divider().inset(MARGIN).el());
     let mut col = column(vec![header("System update").back(AppMsg::Back).el()]);
     for p in parts {
@@ -999,35 +1460,52 @@ fn downloading_view(app: &mut App, done: u64, total: u64) -> E {
     let f = if total == 0 { 0.0 } else { done as f32 / total as f32 };
     let cancelling = u.job.as_ref().is_some_and(|j| j.cancel.load(Ordering::Relaxed));
     let head = if u.resuming { "Resuming the download" } else { "Downloading" };
-    let parts = vec![
-        padding((S, MARGIN, 0, MARGIN), label(format!("{head} eros {}", u.new_version()), HEADLINE).lines(2).el()).el(),
+    let rosie = u.target == Target::Rosie;
+    let mut parts = vec![
+        padding((S, MARGIN, 0, MARGIN), label(format!("{head} {} {}", u.product(), u.new_version()), HEADLINE).lines(2).el()).el(),
         gap(L as u32),
         pad(label(format!("{} of {}", size(done), size(total)), BODY).el()),
         pad(progress(f).label(format!("{} %", pct(done, total))).el()),
         gap(S as u32),
         pad(label("Keep the device on Wi-Fi and charged. You can leave this page; the download goes on.", CAPTION).lines(2).el()),
-        btn_row(vec![if cancelling {
+    ];
+    // a Rosie download is small and cannot be cancelled; it resumes if interrupted
+    if !rosie {
+        parts.push(btn_row(vec![if cancelling {
             secondary("Cancelling\u{2026}", AppMsg::Swallow).el()
         } else {
             secondary("Cancel", m(Msg::CancelDownload)).el()
-        }]),
-    ];
-    screen(app, "System update", parts)
+        }]));
+    }
+    let title = app.settings.upd.page_title();
+    screen(app, title, parts)
 }
 
 fn progress_view(app: &mut App, head: &str, text: &str, pct: Option<u8>) -> E {
     let ver = app.settings.upd.new_version();
-    let mut parts = vec![padding((S, MARGIN, 0, MARGIN), label(format!("{head} eros {ver}"), HEADLINE).lines(2).el()).el(), gap(L as u32)];
+    let product = app.settings.upd.product();
+    let mut parts = vec![padding((S, MARGIN, 0, MARGIN), label(format!("{head} {product} {ver}"), HEADLINE).lines(2).el()).el(), gap(L as u32)];
     if let Some(n) = pct {
         parts.push(pad(progress(n as f32 / 100.0).label(format!("{n} %")).el()));
         parts.push(gap(S as u32));
     }
     parts.push(pad(label(text, BODY).lines(4).el()));
-    screen(app, "System update", parts)
+    let title = app.settings.upd.page_title();
+    screen(app, title, parts)
 }
 
 fn done_view(app: &mut App) -> E {
     let ver = app.settings.upd.new_version();
+    if app.settings.upd.target == Target::Rosie {
+        let parts = vec![
+            padding((S, MARGIN, 0, MARGIN), label("Rosie update installed", HEADLINE).lines(2).el()).el(),
+            gap(S as u32),
+            pad(label(format!("Restart Rosie now to start Rosie {ver}. This takes a few seconds."), BODY).lines(3).el()),
+            pad(label("If it does not start properly, Rosie returns to the previous version by itself.", BODY.color(INK_2)).lines(3).el()),
+            btn_row(vec![secondary("Later", m(Msg::Later)).el(), primary("Restart Rosie now", m(Msg::RestartRosie)).el()]),
+        ];
+        return screen(app, "Rosie update", parts);
+    }
     let parts = vec![
         padding((S, MARGIN, 0, MARGIN), label("Update installed", HEADLINE).el()).el(),
         gap(S as u32),
