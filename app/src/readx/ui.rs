@@ -646,7 +646,7 @@ fn view_view(app: &mut App) -> E {
     let opts: [(&str, Option<u32>); 5] = [("Auto", None), ("4", Some(4)), ("8", Some(8)), ("16", Some(16)), ("Never", Some(0))];
     let sel = opts.iter().position(|(_, o)| *o == refresh).unwrap_or(0);
     rows.push(seg_row("Full refresh", &opts.map(|o| o.0), sel, move |i| msg(Msg::Refresh(opts[i.min(4)].1))));
-    rows.push(note("Pages between full refreshes. Auto follows the setting in Settings, Display."));
+    rows.push(note("Pages between full refreshes. Auto follows the setting in Settings, Screen."));
     if fixed {
         rows.push(seg_row("Fit", &["Page", "Width", "Height"], v.fit as usize, move |i| msg(Msg::View(ViewMsg::Fit([Fit::Page, Fit::Width, Fit::Height][i.min(2)])))));
         rows.push(stepper("Zoom", format!("{} %", (v.zoom * 100.0).round() as u32), vm(ViewMsg::Zoom(-1)), vm(ViewMsg::Zoom(1)), v.zoom > view::ZOOMS[0], v.zoom < view::ZOOMS[view::ZOOMS.len() - 1]));

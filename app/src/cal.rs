@@ -844,7 +844,7 @@ pub fn settings_rows(app: &App) -> Vec<E> {
             Phase::Idle => "Off".to_string(),
             Phase::Waiting => "Waiting".to_string(),
             Phase::Connected => "Connected".to_string(),
-        }), AppMsg::Cal(Msg::Open(Page::Main)), true),
+        }), AppMsg::Cal(Msg::Open(Page::Main)), false),
     ]
 }
 

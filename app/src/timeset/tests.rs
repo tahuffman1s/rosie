@@ -229,8 +229,7 @@ fn every_place_follows_the_choice_status_bar_settings_row_apps_and_manual() {
     assert_eq!(r.p.clock.time_text(), "9:41 AM");
     assert!(!r.p.clock.hour24());
     let sub = |r: &Rig| {
-        let rows = settings_rows(&r.app);
-        assert_eq!(rows.len(), 2);
+        assert!(row_value(&r.app).ends_with("9:41 AM"), "{}", row_value(&r.app));
         r.app.timeset.h24
     };
     assert!(!sub(&r));

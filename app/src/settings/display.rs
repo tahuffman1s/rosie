@@ -1,4 +1,4 @@
-//! Settings > Display > Orientation: Auto or one fixed rotation (`crate::rotate`).
+//! Settings > Screen > Orientation: Auto or one fixed rotation (`crate::rotate`).
 use super::parts::*;
 use super::{Msg as SMsg, E};
 use crate::app::{App, Msg as AppMsg};

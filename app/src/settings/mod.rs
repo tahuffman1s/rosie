@@ -64,6 +64,33 @@ pub enum Page {
     Keyboard,
     /// Auto, portrait or landscape (`display`).
     Rotation,
+    /// One category of the Settings tab, with its rows.
+    Group(Group),
+}
+
+/// The categories of the Settings tab that open a page of rows. (Light, Date & time and
+/// Storage open their own pages straight from the tab.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Connections,
+    Reading,
+    Screen,
+    Power,
+    Device,
+}
+
+impl Group {
+    pub const ALL: [Group; 5] = [Group::Connections, Group::Reading, Group::Screen, Group::Power, Group::Device];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Connections => "Wi-Fi & connections",
+            Group::Reading => "Reading",
+            Group::Screen => "Screen",
+            Group::Power => "Sleep & power",
+            Group::Device => "Device & updates",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,69 +204,112 @@ pub fn refresh(app: &mut App, p: &mut Platform) {
 
 // ---------------------------------------------------------------- views
 
-/// The Settings tab: sections of rows that open the pages.
+/// A row of the Settings tab: icon, name, what is inside, the current state and a chevron.
+fn category(ic: Icon, title: &str, inside: &str, value: Option<String>, on_tap: AppMsg) -> E {
+    let mut items: Vec<E> = vec![];
+    if let Some(v) = value {
+        items.push(label(v, BODY.color(INK_2)).lines(1).el());
+    }
+    items.push(icon(Icon::ChevronRight).size(32).grey(INK_2).el());
+    list_row(title)
+        .leading(icon(ic).size(44).el())
+        .subtitle(inside)
+        .trailing(Trailing::El(row(items).gap(S).el()))
+        .on_tap(on_tap)
+        .el()
+}
+
+/// The Settings tab: one screen of categories. Each opens a page with its settings; the
+/// search field above finds any setting by name.
 pub fn root_view(app: &mut App) -> E {
     let m = &app.settings;
-    let light = if app.light_on {
-        format!("On \u{b7} {} %", app.brightness)
-    } else {
-        "Off".to_string()
-    };
-    let pol = crate::eink::policy(&app.prefs);
-    let refresh = match app.full_every() {
-        0 => "never".to_string(),
-        n => format!("{n} pages"),
-    };
+    let light = if app.light_on { format!("{} %", app.brightness) } else { "Off".to_string() };
     let open = |p: Page| set(Msg::Open(p));
-    // Feature rows: drop the module's own section title where it is merged into a group here.
-    let tail = |v: Vec<E>| -> Vec<E> { v.into_iter().skip(1).collect() };
-    let mut reading = vec![section("Reading")];
-    reading.extend(crate::typo::settings_rows(app));
-    reading.extend(tail(crate::readx::settings_rows(app)));
-    let mut conn = vec![section("Connections"), nav_row("Wi-Fi", Some(m.wifi.summary()), open(Page::Wifi), false)];
-    conn.extend(crate::quick::settings_rows(app));
-    conn.extend(tail(crate::cal::settings_rows(app)));
-    let groups: Vec<(&str, Vec<E>)> = vec![
-        ("Clock", crate::timeset::settings_rows(app)),
-        ("Reading", reading),
-        ("Light", vec![section("Light"), nav_row("Frontlight", Some(light), open(Page::Frontlight), true)]),
-        ("Connections", conn),
-        ("Display", vec![
-            section("Display"),
-            nav_row("Orientation", Some(display::label(app)), open(Page::Rotation), false),
-            list_row("Full refresh every").trailing(Trailing::Text(refresh)).on_tap(AppMsg::CycleFull).el(),
-            list_row("Screen speed").trailing(Trailing::Text(crate::eink::bias_label(pol.bias).into())).on_tap(AppMsg::Eink(crate::eink::Msg::CycleBias)).el(),
-            list_row("Fast mode").trailing(Trailing::Text(crate::eink::on_off(pol.fast).into())).on_tap(AppMsg::Eink(crate::eink::Msg::ToggleFast)).el(),
-            list_row("Black/white mode").trailing(Trailing::Text(crate::eink::on_off(pol.du).into())).on_tap(AppMsg::Eink(crate::eink::Msg::ToggleDu)).el(),
-            list_row("Auto clear ghosting").trailing(Trailing::Text(crate::eink::on_off(pol.flash_promote).into())).on_tap(AppMsg::Eink(crate::eink::Msg::ToggleGhost)).el(),
-            nav_row("Boot logo", Some(custom(m.img.has(Kind::Logo))), open(Page::Images(Kind::Logo)), false),
-            nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), false),
-            list_row("Sleep after").trailing(Trailing::Text(crate::idle::label(app))).on_tap(AppMsg::CycleSleep).el(),
-            crate::overnight::off_row(app, set(Msg::PowerOffAfter)),
-        ]),
-        ("Apps", crate::apps::settings_rows(app)),
-        ("Device", vec![
-            section("Device"),
-            nav_row("Storage", storage::row_value(app), open(Page::Storage), false),
-            crate::usb::settings_row(app),
-            crate::overnight::settings_row(app, set(Msg::Overnight)),
-            crate::usbhost::settings_row(app),
-            nav_row("Keyboard", Some(crate::hwkeys::layout().label().to_string()), open(Page::Keyboard), false),
-            nav_row("Status light", Some(app.sd.light.label().to_string()), open(Page::StatusLight), false),
-            nav_row("Device info", None, open(Page::DeviceInfo), false),
-            nav_row("System update", update::row_value(app), open(Page::Update), false),
-            nav_row("Developer", None, open(Page::Developer), true),
-        ]),
+    let group = |g: Group| set(Msg::Open(Page::Group(g)));
+    let ic = |name: &str, or: Icon| Icon::named(name).unwrap_or(or);
+    let rows = vec![
+        category(Icon::Wifi, Group::Connections.title(), "Wi-Fi, airplane mode, Calibre, USB", Some(m.wifi.summary()), group(Group::Connections)),
+        category(Icon::Sun, "Light", "Brightness and warmth", Some(light), open(Page::Frontlight)),
+        category(Icon::Book, Group::Reading.title(), "Font, tap zones, dictionary, statistics", None, group(Group::Reading)),
+        category(Icon::Contrast, Group::Screen.title(), "Rotation, refresh and speed", Some(display::label(app)), group(Group::Screen)),
+        category(Icon::Moon, Group::Power.title(), "Auto sleep, power off, sleep image", Some(crate::idle::label(app)), group(Group::Power)),
+        category(Icon::Clock, "Date & time", "Clock, time zone, 12 or 24 hours", Some(crate::timeset::row_value(app)), AppMsg::Timeset(crate::timeset::Msg::Open(crate::timeset::Page::Main))),
+        category(ic("circle-stack", Icon::Download), "Storage", "Free space and the SD card", storage::row_value(app), open(Page::Storage)),
+        category(ic("device-tablet", Icon::Settings), Group::Device.title(), "System update, device info, keyboard", update::row_value(app), group(Group::Device)),
     ];
-    // One paged list: as many rows as fit, sections continue on the next page.
-    let mut list = crate::screens::paged_list(app);
-    for (title, g) in groups {
-        let mut it = g.into_iter();
-        let Some(head) = it.next() else { continue };
-        list = list.section(head, Some(section_cont(title))).items(it);
-    }
+    let list = crate::screens::paged_list(app).items(rows);
     let body = column(vec![header("Settings").el(), search::root_field()]).flex(1, list.el());
     crate::screens::frame(app, body.el(), Some(crate::app::Tab::Settings), false)
+}
+
+/// A row that steps through its choices when tapped, with a line saying what it does.
+fn choice(title: &str, what: &str, value: String, on_tap: AppMsg) -> E {
+    list_row(title).subtitle(what).trailing(Trailing::Text(value)).on_tap(on_tap).el()
+}
+
+/// The rows of one category.
+fn group_rows(app: &App, g: Group) -> Vec<E> {
+    let m = &app.settings;
+    let open = |p: Page| set(Msg::Open(p));
+    // Feature rows: drop the module's own section title.
+    let tail = |v: Vec<E>| -> Vec<E> { v.into_iter().skip(1).collect() };
+    match g {
+        Group::Connections => {
+            let mut v = vec![nav_row("Wi-Fi", Some(m.wifi.summary()), open(Page::Wifi), false)];
+            v.extend(crate::quick::settings_rows(app));
+            v.extend(tail(crate::cal::settings_rows(app)));
+            v.push(crate::usb::settings_row(app));
+            v.push(crate::usbhost::settings_row(app));
+            v
+        }
+        Group::Reading => {
+            let mut v = crate::typo::settings_rows(app);
+            v.extend(tail(crate::readx::settings_rows(app)));
+            v
+        }
+        Group::Screen => {
+            let pol = crate::eink::policy(&app.prefs);
+            let refresh = match app.full_every() {
+                0 => "never".to_string(),
+                n => format!("{n} pages"),
+            };
+            let on_off = |b: bool| crate::eink::on_off(b).to_string();
+            vec![
+                nav_row("Orientation", Some(display::label(app)), open(Page::Rotation), false),
+                choice("Full refresh every", "A flash that clears leftover shadows while reading", refresh, AppMsg::CycleFull),
+                choice("Screen speed", "Faster page turns or cleaner pages", crate::eink::bias_label(pol.bias).into(), AppMsg::Eink(crate::eink::Msg::CycleBias)),
+                choice("Fast mode", "Quick, rougher updates for typing and menus", on_off(pol.fast), AppMsg::Eink(crate::eink::Msg::ToggleFast)),
+                choice("Black/white mode", "Sharper, faster updates where there are no greys", on_off(pol.du), AppMsg::Eink(crate::eink::Msg::ToggleDu)),
+                choice("Auto clear ghosting", "Flashes by itself when shadows have built up", on_off(pol.flash_promote), AppMsg::Eink(crate::eink::Msg::ToggleGhost)),
+            ]
+        }
+        Group::Power => vec![
+            choice("Sleep after", "Sleeps when left untouched this long", crate::idle::label(app), AppMsg::CycleSleep),
+            crate::overnight::off_row(app, set(Msg::PowerOffAfter)),
+            nav_row("Sleep image", Some(custom(m.img.has(Kind::Sleep))), open(Page::Images(Kind::Sleep)), false),
+            nav_row("Boot logo", Some(custom(m.img.has(Kind::Logo))), open(Page::Images(Kind::Logo)), false),
+            crate::overnight::settings_row(app, set(Msg::Overnight)),
+            nav_row("Status light", Some(app.sd.light.label().to_string()), open(Page::StatusLight), true),
+        ],
+        Group::Device => vec![
+            nav_row("System update", update::row_value(app), open(Page::Update), false),
+            nav_row("Device info", None, open(Page::DeviceInfo), false),
+            nav_row("Keyboard", Some(crate::hwkeys::layout().label().to_string()), open(Page::Keyboard), false),
+            nav_row("Developer", None, open(Page::Developer), true),
+        ]
+        .into_iter()
+        // Rows that apps add (none today).
+        .chain(tail(crate::apps::settings_rows(app)))
+        .collect(),
+    }
+}
+
+/// The page of one category: its rows under a header with Back.
+fn group_view(app: &mut App, g: Group) -> E {
+    let rows = group_rows(app, g);
+    let list = crate::screens::paged_list(app).items(rows);
+    let body = column(vec![header(g.title()).back(AppMsg::Back).el()]).flex(1, list.el());
+    crate::screens::frame(app, body.el(), None, false)
 }
 
 fn custom(has: bool) -> String {
@@ -292,6 +362,7 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::Search => search::view(app),
         Page::Keyboard => keyboard::view(app),
         Page::Rotation => display::view(app),
+        Page::Group(g) => group_view(app, g),
     }
 }
 

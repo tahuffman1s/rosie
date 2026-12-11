@@ -12,7 +12,7 @@ before an answer. After USB storage the screen says "Connected to computer". Cop
 the drives on the computer or tap **Disconnect**. Rosie returns to the Library and scans it, so
 new books appear. A charger (no computer) never asks.
 
-Settings, Device, **USB connection** (tap to change):
+Settings, Wi-Fi & connections, **USB connection** (tap to change):
 
 | Choice | What happens on plugging in a computer |
 |---|---|

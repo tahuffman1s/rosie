@@ -645,7 +645,8 @@ fn page_opens_from_settings_root() {
     let mut r = Rig::new(false);
     r.app.prefs.set(PREF_AVAILABLE, "1.4.0");
     r.app.redraw(&mut r.p, Change::Screen).unwrap();
-    // Find the System update row on whichever Settings page has it.
+    // The System update row is on the Device & updates page.
+    r.app.dispatch(&mut r.p, AppMsg::Set(SMsg::Open(Page::Group(crate::settings::Group::Device)))).unwrap();
     let want = AppMsg::Set(SMsg::Open(Page::Update));
     let mut found = false;
     for pg in 0..4 {
@@ -662,8 +663,9 @@ fn page_opens_from_settings_root() {
 #[test]
 fn screenshots() {
     let mut r = Rig::new(true);
-    // Settings root with the badge, on the page that has the row.
+    // The Device & updates page with the badge on the row.
     r.app.prefs.set(PREF_AVAILABLE, "1.4.0");
+    r.app.dispatch(&mut r.p, AppMsg::Set(SMsg::Open(Page::Group(crate::settings::Group::Device)))).unwrap();
     let want = AppMsg::Set(SMsg::Open(Page::Update));
     for pg in 0..4 {
         r.app.page = pg;
@@ -674,6 +676,7 @@ fn screenshots() {
     }
     r.shot("update-settings-badge");
     r.app.prefs.remove(PREF_AVAILABLE);
+    r.app.dispatch(&mut r.p, AppMsg::Back).unwrap();
     r.app.page = 0;
     r.open();
     r.shot("update-check");

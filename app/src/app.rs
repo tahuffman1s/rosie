@@ -129,7 +129,7 @@ pub enum Msg {
     Brightness(u8),
     Warmth(u8),
     CycleFull,
-    /// Step the auto-sleep delay (Settings > Display).
+    /// Step the auto-sleep delay (Settings > Sleep & power).
     CycleSleep,
     OpenSearch,
     /// A key of the on-screen keyboard (Search).

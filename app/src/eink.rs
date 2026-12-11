@@ -1,5 +1,5 @@
 //! The app side of the panel refresh policy (`rosie_ui::refresh`): the user's choices
-//! (Settings > Display), the hint a message gives the planner, the deferred clean-up of
+//! (Settings > Screen), the hint a message gives the planner, the deferred clean-up of
 //! fast-mode areas, and the decision log.
 //!
 //! The policy itself is pure and lives in `rosie_ui::refresh::Planner`; screens only say
@@ -59,7 +59,7 @@ pub fn on_off(b: bool) -> &'static str {
     }
 }
 
-/// Settings > Display rows' message handler.
+/// Settings > Screen rows' message handler.
 pub fn update(app: &mut App, _p: &mut Platform, msg: Msg) -> io::Result<Change> {
     let pol = policy(&app.prefs);
     match msg {

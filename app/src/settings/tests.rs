@@ -85,21 +85,43 @@ impl Rig {
         }
         panic!("no control sends {want:?} on {:?}", self.app.screen);
     }
-    /// The Settings tab is paged: turn to the page that has `want` (if any does).
+    /// On the Settings tab: go to where `want` is, the tab itself or the page of one of its
+    /// categories (and the page of that list). Stays on the tab if nothing has it.
     fn page_to(&mut self, want: &AppMsg) {
+        // On a category's page without it: start from the tab again.
+        if matches!(self.app.screen, Screen::Setting(Page::Group(_))) && !self.turn_to(want) {
+            self.app.dispatch(&mut self.p, AppMsg::Back).unwrap();
+            self.app.redraw(&mut self.p, Change::Screen).unwrap();
+        }
         if self.app.screen != Screen::Root(Tab::Settings) {
             return;
         }
+        if self.turn_to(want) {
+            return;
+        }
+        for g in super::Group::ALL {
+            self.app.dispatch(&mut self.p, AppMsg::Set(Msg::Open(Page::Group(g)))).unwrap();
+            self.app.redraw(&mut self.p, Change::Screen).unwrap();
+            if self.turn_to(want) {
+                return;
+            }
+            self.app.dispatch(&mut self.p, AppMsg::Back).unwrap();
+            self.app.redraw(&mut self.p, Change::Screen).unwrap();
+        }
+    }
+    /// Turn the pages of the list on screen until one has `want`; back to the first if none.
+    fn turn_to(&mut self, want: &AppMsg) -> bool {
         let has = |app: &App| (0..1200).step_by(3).any(|y| (0..825).step_by(3).any(|x| app.hit(x, y).is_some_and(|(m, _)| &m == want)));
         for pg in 0..self.app.pages.max(1) {
             if has(&self.app) {
-                return;
+                return true;
             }
             self.app.page = pg + 1;
             self.app.redraw(&mut self.p, Change::Content).unwrap();
         }
         self.app.page = 0;
         self.app.redraw(&mut self.p, Change::Content).unwrap();
+        false
     }
     fn tap_msg(&mut self, want: &AppMsg) {
         self.page_to(want);
@@ -136,7 +158,8 @@ fn every_page_opens_from_the_tab_and_back_returns() {
     ] {
         r.open(pg);
         r.key(Key::Back);
-        assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
+        // Back to where its row is: the tab, or the page of its category.
+        assert!(matches!(r.app.screen, Screen::Root(Tab::Settings) | Screen::Setting(Page::Group(_))), "{:?}", r.app.screen);
     }
     r.open(Page::Developer);
     for pg in [Page::Logs, Page::ScreenTest, Page::Version] {
@@ -560,7 +583,7 @@ fn wifi_probe_window_ends_but_opening_the_page_or_quick_settings_looks_again() {
 fn settings_root_fills_its_pages() {
     let mut r = Rig::new();
     let pages = crate::screens::check_fill(&mut r.app, &mut r.p);
-    assert!(pages >= 2, "the Settings list needs several pages, got {pages}");
+    assert_eq!(pages, 1, "the categories fit one page");
 }
 
 #[test]
@@ -628,7 +651,7 @@ fn search_finds_settings_by_name_section_and_keyword() {
     assert_eq!(first("dictionary"), "Dictionary");
     assert_eq!(first("developer"), "Developer");
     assert_eq!(first("WIFI"), "Wi-Fi");
-    assert!(search("display").iter().any(|&i| TABLE[i].name == "Boot logo"));
+    assert!(search("device").iter().any(|&i| TABLE[i].name == "Keyboard"));
     assert!(search("").is_empty());
     assert!(search("qqqq").is_empty());
 }
@@ -639,28 +662,53 @@ fn every_row_of_the_settings_root_is_searchable() {
     let mut r = Rig::new();
     let targets: Vec<AppMsg> = TABLE.iter().map(|it| (it.target)()).collect();
     let mut seen: Vec<AppMsg> = vec![];
-    for pg in 0..4 {
-        r.app.page = pg;
-        r.app.redraw(&mut r.p, Change::Content).unwrap();
-        for y in (0..1200).step_by(3) {
-            for x in (0..825).step_by(3) {
-                if let Some((m, _)) = r.app.hit(x, y) {
-                    if !seen.contains(&m) {
-                        seen.push(m);
+    // The tab, then the page of every category.
+    let mut screens = vec![None];
+    screens.extend(super::Group::ALL.map(Some));
+    for g in screens {
+        if let Some(g) = g {
+            r.app.dispatch(&mut r.p, AppMsg::Set(Msg::Open(Page::Group(g)))).unwrap();
+        }
+        for pg in 0..4 {
+            r.app.page = pg;
+            r.app.redraw(&mut r.p, Change::Screen).unwrap();
+            for y in (0..1200).step_by(3) {
+                for x in (0..825).step_by(3) {
+                    if let Some((m, _)) = r.app.hit(x, y) {
+                        if !seen.contains(&m) {
+                            seen.push(m);
+                        }
                     }
                 }
             }
         }
+        r.app.page = 0;
+        if g.is_some() {
+            r.app.dispatch(&mut r.p, AppMsg::Back).unwrap();
+        }
     }
-    r.app.page = 0;
+    assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
     for m in &seen {
-        let known = matches!(m, AppMsg::Tab(_) | AppMsg::Quick(crate::quick::Msg::Toggle) | AppMsg::PagePrev | AppMsg::PageNext | AppMsg::Swallow | AppMsg::Dismiss)
-            || *m == AppMsg::Set(Msg::Open(Page::Search))
+        let known = matches!(m, AppMsg::Tab(_) | AppMsg::Quick(crate::quick::Msg::Toggle) | AppMsg::PagePrev | AppMsg::PageNext | AppMsg::Swallow | AppMsg::Dismiss | AppMsg::Back)
+            || matches!(m, AppMsg::Set(Msg::Open(Page::Search | Page::Group(_))))
             || targets.contains(m);
-        assert!(known, "a Settings root row is missing from the search table: {m:?}");
+        assert!(known, "a Settings row is missing from the search table: {m:?}");
     }
     for it in TABLE.iter().filter(|i| i.root) {
-        assert!(seen.contains(&(it.target)()), "{} is in the table as a root row but not on the root", it.name);
+        assert!(seen.contains(&(it.target)()), "{} is in the table as a Settings row but on no Settings page", it.name);
+    }
+}
+
+#[test]
+fn the_settings_tab_is_one_page_of_categories() {
+    let mut r = Rig::new();
+    r.app.redraw(&mut r.p, Change::Screen).unwrap();
+    assert_eq!(r.app.pages.max(1), 1, "the categories fit one page");
+    for g in super::Group::ALL {
+        r.open(Page::Group(g));
+        assert_eq!(r.app.pages.max(1), 1, "{g:?} fits one page");
+        r.key(Key::Back);
+        assert_eq!(r.app.screen, Screen::Root(Tab::Settings));
     }
 }
 

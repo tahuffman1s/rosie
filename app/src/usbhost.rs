@@ -117,7 +117,7 @@ pub fn settings_row(app: &App) -> E {
         crate::eink::on_off(enabled(app))
     };
     list_row("USB accessories")
-        .subtitle("Power a keyboard, mouse or page-turn pedal plugged into the USB-C port (with a USB-C adapter). Uses battery while one is plugged in.")
+        .subtitle("Powers a keyboard, mouse or pedal on the USB-C port")
         .trailing(Trailing::Text(value.into()))
         .on_tap(AppMsg::Set(SMsg::UsbHost(Msg::Toggle)))
         .el()

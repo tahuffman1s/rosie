@@ -70,9 +70,12 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
     app.screen = Screen::Root(Tab::Settings);
     super::refresh(app, p);
     shot(app, p, state, out, "root")?;
-    app.page = 1;
-    shot(app, p, state, out, "root-2")?;
-    app.page = 0;
+    for g in super::Group::ALL {
+        let name: String = g.title().chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ').collect::<String>().split_whitespace().collect::<Vec<_>>().join("-").to_lowercase();
+        go(app, p, Page::Group(g))?;
+        shot(app, p, state, out, &format!("group-{name}"))?;
+        app.show(Screen::Root(Tab::Settings));
+    }
 
     go(app, p, Page::Search)?;
     shot(app, p, state, out, "search")?;

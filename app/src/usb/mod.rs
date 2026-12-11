@@ -95,7 +95,7 @@ pub fn mode_label(app: &App) -> String {
 
 /// The Settings row "USB connection" (tap: next choice).
 pub fn settings_row(app: &App) -> E {
-    list_row("USB connection").trailing(Trailing::Text(mode_label(app))).on_tap(m(Msg::CycleMode)).el()
+    list_row("USB connection").subtitle("What happens when plugged into a computer").trailing(Trailing::Text(mode_label(app))).on_tap(m(Msg::CycleMode)).el()
 }
 
 /// For `App::run`: how long to wait for input at most, so a plug-in is noticed.

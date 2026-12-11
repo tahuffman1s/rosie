@@ -101,21 +101,43 @@ impl Rig {
         }
         panic!("no control sends {want:?}");
     }
-    /// The Settings tab is paged: turn to the page that has `want` (if any does).
+    /// On the Settings tab: go to where `want` is, the tab itself or the page of one of its
+    /// categories. Stays on the tab if nothing has it.
     fn page_to(&mut self, want: &Msg) {
+        use crate::settings::{Group, Msg as SMsg, Page as SPage};
+        if matches!(self.app.screen, Screen::Setting(SPage::Group(_))) && !self.turn_to(want) {
+            self.app.dispatch(&mut self.p, Msg::Back).unwrap();
+            self.app.redraw(&mut self.p, Change::Screen).unwrap();
+        }
         if self.app.screen != Screen::Root(Tab::Settings) {
             return;
         }
+        if self.turn_to(want) {
+            return;
+        }
+        for g in Group::ALL {
+            self.app.dispatch(&mut self.p, Msg::Set(SMsg::Open(SPage::Group(g)))).unwrap();
+            self.app.redraw(&mut self.p, Change::Screen).unwrap();
+            if self.turn_to(want) {
+                return;
+            }
+            self.app.dispatch(&mut self.p, Msg::Back).unwrap();
+            self.app.redraw(&mut self.p, Change::Screen).unwrap();
+        }
+    }
+    /// Turn the pages of the list on screen until one has `want`; back to the first if none.
+    fn turn_to(&mut self, want: &Msg) -> bool {
         let has = |app: &App| (0..1200).step_by(3).any(|y| (0..825).step_by(3).any(|x| app.hit(x, y).is_some_and(|(m, _)| &m == want)));
         for pg in 0..self.app.pages.max(1) {
             if has(&self.app) {
-                return;
+                return true;
             }
             self.app.page = pg + 1;
             self.app.redraw(&mut self.p, Change::Content).unwrap();
         }
         self.app.page = 0;
         self.app.redraw(&mut self.p, Change::Content).unwrap();
+        false
     }
     fn tap_msg(&mut self, want: &Msg) {
         self.page_to(want);
@@ -240,7 +262,7 @@ fn settings_slider_and_toggle() {
     r.tap_msg(&Msg::ToggleLight);
     assert!(r.app.light_on);
 
-    // Refresh interval (on the tab) cycles 8 -> 16 -> never -> 4 -> 8.
+    // Refresh interval (Settings, Screen) cycles 8 -> 16 -> never -> 4 -> 8.
     r.key(Key::Back);
     assert_eq!(r.app.full_every(), 8);
     r.tap_msg(&Msg::CycleFull);

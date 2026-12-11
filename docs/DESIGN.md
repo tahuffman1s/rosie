@@ -79,7 +79,7 @@ tile has accumulated since its last flash:
 - page turns: GL16; GC16 full when the mean accumulated ghosting passes a budget, or when
   the user's "Full refresh every N pages" is reached (always an upper bound).
 - images: GC16 partial; clock and status ticks: the smallest quiet update.
-- Settings > Display: Screen speed (Speed / Balanced / Quality biases all thresholds), and
+- Settings > Screen: Screen speed (Speed / Balanced / Quality biases all thresholds), and
   switches for Fast mode, Black/white mode and Auto clear ghosting.
 - `ROSIE_REFRESH_LOG=1`: one stderr line per refresh with mode, area and reason.
 - The simulator shows Fast areas thresholded (`SimState::fast_pixels`), so tests check that

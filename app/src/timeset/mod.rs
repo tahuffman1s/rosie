@@ -648,19 +648,11 @@ pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<Option<Change>> {
     Ok((changed && !quiet).then_some(Change::Content))
 }
 
-/// Rows this feature adds to the Settings tab (a section title and nav rows).
-pub fn settings_rows(app: &App) -> Vec<E> {
+/// The state shown on the Settings tab's "Date & time" row: "Automatic · 9:41".
+pub fn row_value(app: &App) -> String {
     let s = &app.timeset;
     let t = local_time(app);
-    vec![
-        section("Clock"),
-        nav_row(
-            "Date & time",
-            Some(format!("{} \u{b7} {}", if s.auto { "Automatic" } else { "Manual" }, format_clock(t.hour, t.minute, s.h24))),
-            m(Msg::Open(Page::Main)),
-            true,
-        ),
-    ]
+    format!("{} \u{b7} {}", if s.auto { "Automatic" } else { "Manual" }, format_clock(t.hour, t.minute, s.h24))
 }
 
 /// PNGs of this feature's screens for `rosie --sim`.
