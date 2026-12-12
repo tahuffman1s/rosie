@@ -13,7 +13,7 @@
 //! Any key or touch in between, USB drive mode, or a running download/install ends the
 //! maintenance at once and Rosie carries on as awake (the caller redraws).
 //!
-//! Power off after a long sleep (`power.off_after_h`, 2 hours unless changed, 0: never):
+//! Power off after a long sleep (`power.off_after_h`, 1 hour unless changed, 0: never):
 //! the same alarm also wakes the device that long after it went to sleep, and it then
 //! switches itself off with the sleep image still on the screen. A key press in between
 //! starts the count again at the next sleep. On the charger it sleeps on and looks again
@@ -32,7 +32,7 @@ pub const DEFAULT_HOUR: u32 = 3;
 /// Settings key: hours asleep before the device switches itself off (0: never).
 pub const PREF_OFF: &str = "power.off_after_h";
 pub const OFF_CHOICES: [u32; 5] = [1, 2, 4, 8, 0];
-pub const DEFAULT_OFF_H: u32 = 2;
+pub const DEFAULT_OFF_H: u32 = 1;
 pub const HOURS: [u32; 5] = [1, 2, 3, 4, 5];
 
 /// Minutes after the hour (a constant spread of devices would need a device id).
@@ -551,22 +551,24 @@ mod tests {
 
     #[test]
     fn off_cycle_and_label() {
-        let (p, _st) = sim::headless();
+        // its own folder: the choice is saved, and a shared one would carry it over
+        let dir = tempfile::tempdir().unwrap();
+        let (p, _st) = sim::headless_in(dir.path());
         let mut app = App::new(&p, true);
-        assert_eq!(off_label(&app), "2 hours");
+        assert_eq!(off_label(&app), "1 hour");
         let mut seen = vec![];
         for _ in 0..5 {
             off_cycle(&mut app);
             seen.push(off_label(&app));
         }
-        assert_eq!(seen, ["4 hours", "8 hours", "never", "1 hour", "2 hours"]);
+        assert_eq!(seen, ["2 hours", "4 hours", "8 hours", "never", "1 hour"]);
     }
 
     #[test]
     fn a_key_before_the_power_off_time_just_wakes() {
         let (_r, mut p, st, mut app) = rig();
         crate::settings::sleep_now(&mut app, &mut p).unwrap();
-        assert_eq!(log(&st), [format!("alarm {}", T0 + 2 * 3600), "suspend".into()]);
+        assert_eq!(log(&st), [format!("alarm {}", T0 + 3600), "suspend".into()]);
     }
 
     #[test]
