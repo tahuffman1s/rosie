@@ -12,6 +12,9 @@ pub const BOOKS: &str = "ROSIE_BOOKS";
 pub const REQUEST: &str = "ROSIE_REQUEST";
 pub const VERSION: &str = "ROSIE_VERSION";
 pub const PLATFORM: &str = "ROSIE_PLATFORM";
+/// The file an app asks for Rosie's keyboard through (see [`crate::keyboard`]). Unset: the
+/// app draws the keyboard itself.
+pub const KEYBOARD: &str = "ROSIE_KEYBOARD";
 pub const SIM_ROOT: &str = "ROSIE_SIM_ROOT";
 pub const SIM_OUT: &str = "ROSIE_SIM_OUT";
 pub const SIM_SCRIPT: &str = "ROSIE_SIM_SCRIPT";
@@ -32,6 +35,8 @@ pub struct AppEnv {
     pub sim_root: Option<PathBuf>,
     pub sim_out: Option<PathBuf>,
     pub sim_script: Option<PathBuf>,
+    /// Where to ask for Rosie's keyboard (`ROSIE_KEYBOARD`); `None`: there is none to ask.
+    pub keyboard: Option<PathBuf>,
 }
 
 impl AppEnv {
@@ -54,6 +59,7 @@ impl AppEnv {
             sim_root: get(SIM_ROOT).map(PathBuf::from),
             sim_out: get(SIM_OUT).map(PathBuf::from),
             sim_script: get(SIM_SCRIPT).map(PathBuf::from),
+            keyboard: get(KEYBOARD).map(PathBuf::from),
         }
     }
 
@@ -80,7 +86,7 @@ impl AppEnv {
             (VERSION, self.rosie_version.clone()),
             (PLATFORM, self.platform.clone()),
         ];
-        for (k, o) in [(SIM_ROOT, &self.sim_root), (SIM_OUT, &self.sim_out), (SIM_SCRIPT, &self.sim_script)] {
+        for (k, o) in [(SIM_ROOT, &self.sim_root), (SIM_OUT, &self.sim_out), (SIM_SCRIPT, &self.sim_script), (KEYBOARD, &self.keyboard)] {
             if let Some(o) = o {
                 v.push((k, p(o)));
             }

@@ -207,6 +207,34 @@ called on hot-plug (return a message to redraw). `TypedKey::key_press()` turns a
 keyboard's `KeyPress` (`Literal(char)` for typed text, Backspace, Enter, Left, Right), so a field written
 for `KeyboardState::apply` takes a hardware keyboard with one line.
 
+### The on-screen keyboard
+
+The on-screen keyboard is Rosie's own, in every app: Rosie draws it over the app, shows the
+pressed key, keeps Shift, caps lock and the symbol pages, and sends the app what was typed. An
+app never draws a keyboard of its own, so there is one keyboard to keep, and it looks and
+behaves the same everywhere.
+
+With the SDK there is nothing to do. Put `keyboard(state, Msg::Key)` in the view as before
+(`.enter_label("Find")`, `.cursor_keys(true)`); under Rosie the widget only keeps the room
+(`KEYBOARD_H` rows), and its `on_key` gets Rosie's keys: `Char` (already in the right case),
+`Space`, `Backspace`, `Enter`, `Left`, `Right`, `Hide`. `KeyboardState::apply` handles them as
+ever. Lay the keyboard out over the whole width: Rosie draws it from edge to edge in the rows
+the widget takes. Where Rosie offers no keyboard (the simulator, tests, a Rosie before 0.2.6)
+the widget draws itself and works as it always did.
+
+For a program that is not made with the SDK (`crates/rosie-app/src/keyboard.rs` is the
+reference; the NetSurf app in rosie-apps does this from C):
+
+- Rosie sets `ROSIE_KEYBOARD` to a FIFO. Write a line to ask: `show <top> <0|1> <enter text>`
+  (first row of the keyboard, cursor keys or not, the text of the enter key or nothing for
+  the return arrow), and `hide` to take the rows back.
+- Send `show` after drawing the screen that has the keyboard's room on it. From then until
+  `hide`, show nothing on the panel in the rows `top .. top + 400` (the whole width) and
+  ignore touches that begin there. After `hide`, draw those rows again yourself.
+- The keys come on Rosie's input node (the `event9x` FIFO the mouse comes on) as records of
+  type `EV_MSC` (4), code `0x40`, the value being the character typed; 8 is Backspace, 13
+  Enter, 2 Left, 6 Right, and 27 the keyboard's own "put away" key (answer it with `hide`).
+
 ### Mouse and keyboard in apps
 
 Rosie brings the mouse to every app, whatever SDK it was built with (`app/src/apps/host.rs`).

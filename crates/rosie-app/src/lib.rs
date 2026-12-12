@@ -12,6 +12,7 @@ pub use rosie_ui;
 pub use rosie_ui::icons::{self, by_name, names, Icon, Style};
 
 pub mod env;
+pub mod keyboard;
 pub mod manifest;
 mod runtime;
 pub mod ui;

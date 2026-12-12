@@ -96,6 +96,54 @@ const GAP: i32 = 6;
 const KEY_H: u32 = 72;
 const ROWS: u32 = 5;
 const KB_H: u32 = ROWS * KEY_H + (ROWS - 1) * GAP as u32 + 2 * PAD as u32;
+/// Height of the keyboard: the same everywhere.
+pub const KEYBOARD_H: u32 = KB_H;
+
+// ---- A keyboard drawn by someone else
+//
+// An app that Rosie runs does not draw the keyboard: Rosie does, over the app, so that every
+// app (also ones not made of these widgets) has the same one. In such a process the
+// `Keyboard` widget only keeps the room: it measures as always, draws nothing and takes no
+// touch. The app loop reads where it was laid out ([`take_placed`]) to tell Rosie, and hands
+// it the keys Rosie sends back ([`deliver`]).
+
+/// Where a keyboard was laid out in a process that does not draw it, and what it asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub rect: Rect,
+    pub enter_label: Option<String>,
+    pub cursor_keys: bool,
+}
+
+thread_local! {
+    static EXTERNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PLACED: std::cell::RefCell<Option<Placed>> = const { std::cell::RefCell::new(None) };
+    static DELIVER: std::cell::Cell<Option<KeyPress>> = const { std::cell::Cell::new(None) };
+}
+
+/// From now on keyboards in this thread are drawn by someone else (`true`), or by the
+/// widget itself (the default).
+pub fn set_external(on: bool) {
+    EXTERNAL.with(|e| e.set(on));
+}
+
+pub fn is_external() -> bool {
+    EXTERNAL.with(|e| e.get())
+}
+
+/// The keyboard laid out since the last call, if any (only with [`set_external`]).
+pub fn take_placed() -> Option<Placed> {
+    PLACED.with(|p| p.borrow_mut().take())
+}
+
+/// The message of `tree`'s keyboard for `key`, pressed on the keyboard drawn elsewhere.
+/// `at` is where the keyboard was laid out. `None` when no keyboard is there any more.
+pub fn deliver<M>(tree: &El<M>, at: Rect, key: KeyPress) -> Option<M> {
+    DELIVER.with(|d| d.set(Some(key)));
+    let m = tree.tap(at.x + at.w as i32 / 2, at.y + at.h as i32 / 2).map(|(m, _)| m);
+    DELIVER.with(|d| d.set(None));
+    m
+}
 const KEY_TEXT: TextStyle = TextStyle::new(Family::Sans, 14.0, 500, 1.2);
 const WIDE_TEXT: TextStyle = TextStyle::new(Family::Sans, 12.0, 500, 1.2);
 
@@ -268,6 +316,11 @@ impl<M> Widget<M> for Keyboard<M> {
     }
     fn layout(&mut self, _: &mut Ctx, r: Rect) {
         self.r = r;
+        if is_external() {
+            self.keys.clear();
+            PLACED.with(|p| *p.borrow_mut() = Some(Placed { rect: r, enter_label: self.enter_label.clone(), cursor_keys: self.cursor_keys }));
+            return;
+        }
         self.build(r);
     }
     fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
@@ -324,6 +377,12 @@ impl<M> Widget<M> for Keyboard<M> {
     }
     rect_fn!();
     fn tap(&self, x: i32, y: i32) -> Option<(M, Rect)> {
+        if is_external() {
+            // Touches here are for the keyboard drawn over this place; its keys come back
+            // through `deliver`.
+            let key = DELIVER.with(|d| d.get())?;
+            return self.r.contains(x, y).then(|| ((self.on_key)(key), ZERO));
+        }
         // Gaps belong to the nearest key: grow each key by half the gap.
         let h = GAP / 2;
         let hit = |k: &&Key| {
@@ -661,6 +720,26 @@ mod tests {
         assert!(!tapped(false).contains(&KeyPress::Left));
         let on = tapped(true);
         assert!(on.contains(&KeyPress::Left) && on.contains(&KeyPress::Right) && on.contains(&KeyPress::Space), "{on:?}");
+    }
+
+    #[test]
+    fn a_keyboard_drawn_elsewhere_keeps_its_room_and_takes_delivered_keys() {
+        set_external(true);
+        let mut t = Text::new();
+        let mut el: El<KeyPress> = column(vec![]).spacer().push(keyboard(KeyboardState::default(), |k| k).enter_label("Go").cursor_keys(true).el()).el();
+        let mut c = Canvas::new(825, 1200);
+        render(&mut el, &mut t, &mut c);
+        let at = Rect::new(0, 1200 - KB_H as i32, 825, KB_H);
+        assert_eq!(take_placed(), Some(Placed { rect: at, enter_label: Some("Go".into()), cursor_keys: true }));
+        assert_eq!(take_placed(), None, "told once per layout");
+        assert!(c.pixels.iter().all(|&v| v == PAPER), "nothing is drawn");
+        assert!(el.tap(40, 1000).is_none(), "touches there are not this widget's");
+        assert_eq!(deliver(&el, at, KeyPress::Char('x')), Some(KeyPress::Char('x')));
+        assert!(el.tap(40, 1000).is_none(), "a delivered key does not linger");
+        set_external(false);
+        render(&mut el, &mut t, &mut c);
+        assert_eq!(take_placed(), None);
+        assert!(el.tap(40, 1000).is_some() && c.pixels.iter().any(|&v| v != PAPER), "drawn and tapped here again");
     }
 
     #[test]

@@ -255,8 +255,61 @@ pub trait Input {
     fn grab_all(&mut self, _on: bool) {}
 }
 
+/// A key of Rosie's on-screen keyboard as Rosie sends it to an app. Rosie draws the keyboard
+/// over the app and keeps its Shift and symbol pages, so an app gets finished characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftKey {
+    /// A character as it is to be typed (a space too).
+    Char(char),
+    Backspace,
+    Enter,
+    Left,
+    Right,
+    /// The keyboard's "put away" key: the app closes its text field's keyboard.
+    Hide,
+}
+
+/// The `code` of the [`Event::Typed`] that carries a [`SoftKey`] (no evdev key has it); the
+/// key is in `ch` ([`SoftKey::from_char`]).
+pub const SOFT_KEY_CODE: u16 = 0xff00;
+
+impl SoftKey {
+    /// One character on the wire: the character itself, or a control character for the rest.
+    pub fn to_char(self) -> char {
+        match self {
+            SoftKey::Char(c) => c,
+            SoftKey::Backspace => '\u{8}',
+            SoftKey::Enter => '\r',
+            SoftKey::Left => '\u{2}',
+            SoftKey::Right => '\u{6}',
+            SoftKey::Hide => '\u{1b}',
+        }
+    }
+
+    pub fn from_char(c: char) -> Option<SoftKey> {
+        Some(match c {
+            '\u{8}' => SoftKey::Backspace,
+            '\r' => SoftKey::Enter,
+            '\u{2}' => SoftKey::Left,
+            '\u{6}' => SoftKey::Right,
+            '\u{1b}' => SoftKey::Hide,
+            c if c.is_control() => return None,
+            c => SoftKey::Char(c),
+        })
+    }
+
+    /// The event an app's input makes of it.
+    pub fn event(self, time_ms: u64) -> Event {
+        Event::Typed { code: SOFT_KEY_CODE, down: true, repeat: false, mods: Mods::default(), ch: Some(self.to_char()), time_ms }
+    }
+}
+
 /// See [`Input::app_input`]. Positions are portrait screen pixels, as in [`Event::Touch`].
 pub trait AppInput {
+    /// A key of the on-screen keyboard Rosie shows over the app. Default: not supported.
+    fn soft_key(&mut self, _key: SoftKey) -> io::Result<()> {
+        Ok(())
+    }
     /// One finger (the mouse) down, moved or up.
     fn touch(&mut self, phase: TouchPhase, x: i32, y: i32) -> io::Result<()>;
     /// A key press and release with this evdev code (as the built-in keys send it).
@@ -753,4 +806,21 @@ pub fn pause_process(pid: u32, pause: bool) {
     let sig = if pause { libc::SIGSTOP } else { libc::SIGCONT };
     // Safety: kill has no memory effects; a pid that is gone is an error we ignore.
     unsafe { libc::kill(pid as libc::pid_t, sig) };
+}
+
+/// Make a FIFO at `path` (replacing one left over there) and open it for reading without
+/// blocking. The descriptor is opened read-write, so the reader never sees end-of-file when
+/// a writer goes away. Rosie reads an app's keyboard requests through one.
+pub fn read_fifo(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo()) {
+        let _ = std::fs::remove_file(path);
+    }
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // Safety: `c` is a valid C string for the duration of the call.
+    if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)
 }

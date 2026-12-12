@@ -21,12 +21,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::keyboard::{KeyboardState, LayoutConf};
-use crate::{AppInput, Event, Key, PointerButton, PointerEv, TouchPhase};
+use crate::{AppInput, Event, Key, PointerButton, PointerEv, SoftKey, TouchPhase};
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const EV_MSC: u16 = 4;
+/// Not a kernel code: Rosie's bridge sends a key of its on-screen keyboard with it, the
+/// value being the character ([`SoftKey::to_char`]). Other programs skip it as unknown.
+const MSC_SOFT_KEY: u16 = 0x40;
 const REL_X: u16 = 0;
 const REL_Y: u16 = 1;
 const REL_HWHEEL: u16 = 6;
@@ -256,6 +260,11 @@ impl Device {
                 _ => {}
             },
             EV_ABS if !self.dropped => self.abs(raw.code, raw.value),
+            EV_MSC if raw.code == MSC_SOFT_KEY => {
+                if let Some(k) = u32::try_from(raw.value).ok().and_then(char::from_u32).and_then(SoftKey::from_char) {
+                    out.push_back(k.event(time_ms));
+                }
+            }
             _ => {}
         }
     }
@@ -670,6 +679,10 @@ impl AppInput for Bridge {
     fn key(&mut self, code: u16) -> io::Result<()> {
         self.send(&[(EV_KEY, code, 1)])?;
         self.send(&[(EV_KEY, code, 0)])
+    }
+
+    fn soft_key(&mut self, key: SoftKey) -> io::Result<()> {
+        self.send(&[(EV_MSC, MSC_SOFT_KEY, key.to_char() as i32)])
     }
 }
 

@@ -2,15 +2,16 @@
 //! Same design as Rosie's own loop (`app/src/app.rs`).
 
 use crate::env::AppEnv;
+use crate::keyboard::{Link, Request};
 use rosie_platform::{
-    nav_key, retry_busy, sim, BatteryState, Event, Key, Mods, Platform, PointerButton, PointerEv, Rect, TouchPhase,
-    SUSPEND_RETRIES, SUSPEND_RETRY_GAP,
+    nav_key, retry_busy, sim, BatteryState, Event, Key, Mods, Platform, PointerButton, PointerEv, Rect, Refresh, SoftKey,
+    TouchPhase, SOFT_KEY_CODE, SUSPEND_RETRIES, SUSPEND_RETRY_GAP,
 };
 use rosie_ui::canvas::Canvas;
 use rosie_ui::gesture::{Dir, Gesture, Recognizer};
 use rosie_ui::refresh::{Change, Planner};
 use rosie_ui::text::Text;
-use rosie_ui::widget::KeyPress;
+use rosie_ui::widget::{KeyPress, Placed};
 use rosie_ui::widget::{self, El};
 use std::collections::VecDeque;
 use std::io;
@@ -127,6 +128,34 @@ pub struct Ctx {
     /// [`WIFI_EVERY`]).
     wifi: Option<bool>,
     wifi_at: Option<Instant>,
+    /// Rosie draws the keyboard (see [`crate::keyboard`]): how to ask for it.
+    link: Option<Link>,
+    /// The keyboard Rosie was last asked to show: this app draws nothing in its rows.
+    soft: Option<Placed>,
+}
+
+/// The rows of the screen a keyboard laid out at `p` takes: the whole width.
+fn band(p: &Placed, width: u32) -> Rect {
+    Rect::new(0, p.rect.y, width, p.rect.h)
+}
+
+/// `plan` without the rows of `band` (whole width): what is above and below stays.
+fn without_band(plan: Vec<Refresh>, band: Rect) -> Vec<Refresh> {
+    let mut out = Vec::with_capacity(plan.len() + 1);
+    for rf in plan {
+        let r = rf.rect;
+        if r.bottom() <= band.y || r.y >= band.bottom() {
+            out.push(rf);
+            continue;
+        }
+        if r.y < band.y {
+            out.push(Refresh { rect: Rect::new(r.x, r.y, r.w, (band.y - r.y) as u32), ..rf });
+        }
+        if r.bottom() > band.bottom() {
+            out.push(Refresh { rect: Rect::new(r.x, band.bottom(), r.w, (r.bottom() - band.bottom()) as u32), ..rf });
+        }
+    }
+    out
 }
 
 /// How old the Wi-Fi state shown in the status bar may get.
@@ -138,7 +167,17 @@ impl Ctx {
         let mut planner = Planner::new(w, h);
         // The panel's first update must be a full GC16.
         planner.force_full();
+        let link = env.keyboard.as_deref().and_then(|path| match Link::open(path) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("rosie-app: {}: {e}; drawing the keyboard here", path.display());
+                None
+            }
+        });
+        widget::set_external(link.is_some());
         Ctx {
+            link,
+            soft: None,
             platform,
             text: Text::new(),
             env,
@@ -271,17 +310,47 @@ impl Ctx {
         let mut c = Canvas::new(self.canvas.width, self.canvas.height);
         c.pixels.copy_from_slice(&self.canvas.pixels);
         f(&mut c);
-        self.show(c, change)
+        let soft = self.soft.clone();
+        self.show(c, change, soft)
     }
 
-    fn show(&mut self, c: Canvas, change: Change) -> io::Result<()> {
-        let plan = self.planner.plan(&self.shown, &c.pixels, change);
+    /// Show `c`. `soft`: the keyboard laid out in it that Rosie is to draw, if any.
+    fn show(&mut self, c: Canvas, change: Change, soft: Option<Placed>) -> io::Result<()> {
+        let w = c.width;
+        let was = self.soft.as_ref().map(|p| band(p, w));
+        let now = soft.as_ref().map(|p| band(p, w));
+        if let Some(old) = was.filter(|_| was != now) {
+            // The keyboard leaves these rows: Rosie lets go of them first, then they are
+            // drawn from this picture whatever this app believes is there.
+            if let Some(l) = &mut self.link {
+                l.send(&Request::Hide);
+            }
+            let old = old.intersect(&Rect::new(0, 0, c.width, c.height));
+            for y in old.y..old.bottom() {
+                let o = y as usize * w as usize;
+                for (s, n) in self.shown[o..o + w as usize].iter_mut().zip(&c.pixels[o..o + w as usize]) {
+                    *s = !*n;
+                }
+            }
+        }
+        let mut plan = self.planner.plan(&self.shown, &c.pixels, change);
+        if let Some(b) = now {
+            // Rosie's rows: nothing of ours goes there, not even white.
+            plan = without_band(plan, b);
+        }
         if !plan.is_empty() {
             self.platform.display.present(&c.frame(), &plan)?;
         }
         self.shown.copy_from_slice(&c.pixels);
         self.canvas = c;
         self.pressed = None;
+        if soft != self.soft {
+            if let (Some(p), Some(l)) = (&soft, &mut self.link) {
+                // After the picture: Rosie draws over what is on the panel now.
+                l.send(&Request::Show { top: p.rect.y, cursor_keys: p.cursor_keys, enter_label: p.enter_label.clone() });
+            }
+            self.soft = soft;
+        }
         Ok(())
     }
 
@@ -335,8 +404,10 @@ impl<A: RosieApp> Runner<A> {
         self.cx.refresh_wifi();
         let mut tree = self.app.view(&self.cx);
         let mut c = Canvas::new(self.cx.canvas.width, self.cx.canvas.height);
+        let _ = widget::take_placed();
         widget::render(&mut tree, &mut self.cx.text, &mut c);
-        self.cx.show(c, change)?;
+        let soft = widget::take_placed().filter(|_| self.cx.link.is_some());
+        self.cx.show(c, change, soft)?;
         self.tree = Some(tree);
         Ok(())
     }
@@ -371,6 +442,8 @@ impl<A: RosieApp> Runner<A> {
                 Some(m) => self.dispatch(m)?,
                 None => self.cx.unpress()?,
             },
+            // A stroke that began on Rosie's keyboard was not for this app.
+            Gesture::Swipe { y, .. } if self.cx.soft.as_ref().is_some_and(|p| y >= p.rect.y && y < p.rect.bottom()) => self.cx.unpress()?,
             Gesture::Swipe { dir, .. } => {
                 self.cx.unpress()?;
                 if let Some(m) = self.app.swipe(dir, &mut self.cx) {
@@ -395,7 +468,30 @@ impl<A: RosieApp> Runner<A> {
         Ok(())
     }
 
+    /// A key of the keyboard Rosie shows over this app: to the `keyboard` widget that asked
+    /// for it, as if it had been tapped there.
+    fn soft_key(&mut self, ch: Option<char>) -> io::Result<()> {
+        let press = match ch.and_then(SoftKey::from_char) {
+            Some(SoftKey::Char(' ')) => KeyPress::Space,
+            Some(SoftKey::Char(c)) => KeyPress::Char(c),
+            Some(SoftKey::Backspace) => KeyPress::Backspace,
+            Some(SoftKey::Enter) => KeyPress::Enter,
+            Some(SoftKey::Left) => KeyPress::Left,
+            Some(SoftKey::Right) => KeyPress::Right,
+            Some(SoftKey::Hide) => KeyPress::Hide,
+            None => return Ok(()),
+        };
+        let Some(at) = self.cx.soft.as_ref().map(|p| p.rect) else { return Ok(()) };
+        match self.tree.as_ref().and_then(|t| widget::deliver(t, at, press)) {
+            Some(m) => self.dispatch(m),
+            None => Ok(()),
+        }
+    }
+
     fn typed(&mut self, key: TypedKey) -> io::Result<()> {
+        if key.code == SOFT_KEY_CODE {
+            return if key.down { self.soft_key(key.ch) } else { Ok(()) };
+        }
         if let Some(m) = self.app.typed(key, &mut self.cx) {
             return self.dispatch(m);
         }

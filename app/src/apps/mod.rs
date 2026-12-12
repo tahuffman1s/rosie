@@ -459,6 +459,7 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
         sim_root: None,
         sim_out: None,
         sim_script: None,
+        keyboard: None,
     };
     let _ = std::fs::create_dir_all(&data);
     let request = data.join("request.toml");
@@ -517,6 +518,10 @@ fn run_child(app: &mut App, p: &mut Platform, m: &Manifest, env: &AppEnv, data: 
     let log2 = log.try_clone()?;
     // The bridge must exist before the app opens its input devices.
     let mut host = host::Host::start(p, translate_keys);
+    // Rosie's keyboard, for an app whose SDK knows to ask for it.
+    let mut env = env.clone();
+    env.keyboard = host.as_ref().and_then(|h| h.keyboard_path()).map(Path::to_path_buf);
+    let env = &env;
     let mut child = None;
     let mut err = None;
     for attempt in 0..5 {
