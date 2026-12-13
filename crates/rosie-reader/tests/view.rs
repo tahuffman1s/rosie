@@ -64,7 +64,10 @@ fn fixture() -> Vec<u8> {
 }
 
 fn write(name: &str, data: &[u8]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rosie-view-test-{}", std::process::id()));
+    // A folder per call: the tests run at the same time and several use the same name.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rosie-view-test-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, data).unwrap();
