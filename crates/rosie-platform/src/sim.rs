@@ -47,6 +47,8 @@ pub struct SimState {
     pub fast: Vec<bool>,
     /// Tests set this to make the sim report no Fast mode in `Display::caps`.
     pub fast_unavailable: bool,
+    /// [`Display::game_mode`] is on.
+    pub game: bool,
     pub width: u32,
     pub height: u32,
     /// Every refresh asked for, in order.
@@ -187,6 +189,9 @@ impl Display for SimDisplay {
     fn caps(&mut self) -> crate::DisplayCaps {
         crate::DisplayCaps { fast: !self.0.borrow().fast_unavailable, temperature: Some(22) }
     }
+    fn game_mode(&mut self, on: bool) {
+        self.0.borrow_mut().game = on;
+    }
     fn read_rect(&mut self, r: crate::Rect, out: &mut [u8]) -> io::Result<bool> {
         let s = self.0.borrow();
         let r = r.intersect(&crate::Rect::new(0, 0, s.width, s.height));
@@ -227,6 +232,7 @@ fn headless_with(root: &Path, wifi_present: bool) -> (Platform, SimHandle) {
     let state = Rc::new(RefCell::new(SimState {
         screen: vec![255; (WIDTH * HEIGHT) as usize],
         fast: vec![false; (WIDTH * HEIGHT) as usize],
+        game: false,
         width: WIDTH,
         height: HEIGHT,
         wifi_present,

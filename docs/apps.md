@@ -255,6 +255,32 @@ USB keyboards:
   that build understands: arrows, Page Up/Down and Space as page keys, Enter, Esc as Back,
   Home, Menu.
 
+### Games: moving pictures
+
+`rosie_app::game` is the screen mode for games (the module text has the reasoning).
+`GameScreen::open(cx, area, tile_px, Options::default())` switches the display to its game
+mode and cuts `area` into tiles; `changed(rect, now_ms)` says where the game's picture
+changed; `show(cx, &mut canvas, now_ms, |canvas, rect, quality| ..)` asks the game to paint
+parts of its own canvas (`Quality::Quick`: black and white, greys as a fixed dot pattern;
+`Quality::Clean`: the panel's greys) and sends them; `close(cx)` leaves the mode (do that for
+menus too: it costs battery).
+
+- A tile that changes goes out at once in the quick mode; nothing waits for the panel. A
+  tile that keeps changing is sent again only after `tile_gap_ms` (70), so its pixels get far
+  enough to be seen; other tiles do not wait for it.
+- In game mode an update turns pixels that are still being driven around instead of waiting
+  for them (`Display::game_mode`, eros `EROS_UPD_TURN`; on a system without it the same
+  pictures arrive later), the panel stays powered between updates, and `present` answers
+  `WouldBlock` rather than wait when the driver has its 64 updates in flight.
+- A tile that has stood still for `still_ms` (400) is drawn again in clean greys while
+  others move. After `flash_wear` (20) quick updates that clean-up is a flash of the tile
+  alone; a new scene (70 % of the tiles at once) makes every tile flash when it rests. The
+  whole screen never flashes.
+- `game::Tiles` is the policy alone (pure, time passed in) for a program that presents by
+  itself. Rosie switches the mode off when an app ends, also one that died with it on.
+
+Not yet seen on the panel: the numbers above are first guesses to be tuned by eye.
+
 ### Open in reader
 
 An app that finds a book (a file browser, a download app) hands it to Rosie's reader:

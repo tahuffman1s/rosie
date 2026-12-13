@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const TILE: usize = 32;
@@ -25,7 +25,20 @@ pub struct ErosDisplay {
     no_fast: bool,
     /// The last INFO answer and when it was read.
     info: Option<(ioctl::Info, Instant)>,
+    /// [`Display::game_mode`] is on.
+    game: bool,
+    /// The kernel refused `UPD_TURN` (EINVAL): not asked for again.
+    no_turn: bool,
+    /// The driver's settings (sysfs), when the frame buffer has them.
+    sysfs: Option<PathBuf>,
+    /// `keep_warm_ms` as it was before game mode raised it.
+    warm_was: Option<String>,
 }
+
+/// How long the panel stays powered after an update in game mode (ms; the driver's most).
+const GAME_WARM_MS: &str = "10000";
+/// The driver's own `keep_warm_ms`, put back when a game left its value behind.
+const DEFAULT_WARM_MS: &str = "1000";
 
 /// How long an INFO answer is reused.
 const INFO_MAX_AGE: Duration = Duration::from_secs(10);
@@ -39,7 +52,15 @@ impl ErosDisplay {
     pub fn open(fb: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(fb)?;
         let io = Box::new(FdIoctl(file.as_raw_fd()));
-        Self::with_ioctl(file, io)
+        let mut d = Self::with_ioctl(file, io)?;
+        // /dev/fb0 -> /sys/class/graphics/fb0/device, the driver's platform device.
+        d.sysfs = fb.file_name().map(|n| Path::new("/sys/class/graphics").join(n).join("device")).filter(|p| p.join("keep_warm_ms").exists());
+        Ok(d)
+    }
+
+    /// Tests: where the driver's settings are.
+    pub fn set_sysfs(&mut self, dir: Option<PathBuf>) {
+        self.sysfs = dir;
     }
 
     pub fn with_ioctl(file: File, mut io: Box<dyn EinkIoctl>) -> io::Result<Self> {
@@ -76,6 +97,10 @@ impl ErosDisplay {
             first: true,
             no_fast: false,
             info: Some((info, Instant::now())),
+            game: false,
+            no_turn: false,
+            sysfs: None,
+            warm_was: None,
         })
     }
 
@@ -175,18 +200,50 @@ impl ErosDisplay {
 
     fn send(&mut self, mut req: UpdateReq) -> io::Result<()> {
         req.marker = self.next_marker();
+        if self.game && !self.no_turn {
+            req.flags |= ioctl::UPD_TURN;
+        }
         match self.io.update(&req) {
+            // A kernel before the flag: the same update without it, from now on.
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) && req.flags & ioctl::UPD_TURN != 0 => {
+                self.no_turn = true;
+                req.flags &= !ioctl::UPD_TURN;
+                self.send_plain(req)
+            }
+            r => self.busy(r, req),
+        }
+    }
+
+    fn send_plain(&mut self, req: UpdateReq) -> io::Result<()> {
+        let r = self.io.update(&req);
+        self.busy(r, req)
+    }
+
+    /// The driver has its 64 updates in flight. A game shows the picture a moment later
+    /// (`WouldBlock`); everything else waits for the panel and sends it again.
+    fn busy(&mut self, r: io::Result<()>, req: UpdateReq) -> io::Result<()> {
+        match r {
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                if self.game {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "the panel has too many updates in flight"));
+                }
                 self.io.wait(ioctl::WAIT_ALL, 5000)?;
                 self.io.update(&req)
             }
             r => r,
         }
     }
+
+    fn warm_file(&self) -> Option<PathBuf> {
+        self.sysfs.as_ref().map(|d| d.join("keep_warm_ms"))
+    }
 }
 
 impl Drop for ErosDisplay {
     fn drop(&mut self) {
+        if self.game {
+            Display::game_mode(self, false);
+        }
         // SAFETY: unmapping the mapping made in with_ioctl, once.
         unsafe {
             libc::munmap(self.map as *mut libc::c_void, self.map_len);
@@ -287,6 +344,26 @@ impl Display for ErosDisplay {
             temperature: info.map(|i| i.temperature),
         }
     }
+    fn game_mode(&mut self, on: bool) {
+        let Some(file) = self.warm_file() else {
+            self.game = on;
+            return;
+        };
+        let now = std::fs::read_to_string(&file).ok().map(|s| s.trim().to_string());
+        if on && !self.game {
+            // A value a game left behind (it was killed) is not one to go back to.
+            self.warm_was = now.filter(|v| v != GAME_WARM_MS).or(Some(DEFAULT_WARM_MS.into()));
+            let _ = std::fs::write(&file, GAME_WARM_MS);
+        } else if !on {
+            // Also when this process never switched it on: Rosie calls this after an app,
+            // which may have died with the mode on.
+            let back = self.warm_was.take().or((now.as_deref() == Some(GAME_WARM_MS)).then(|| DEFAULT_WARM_MS.to_string()));
+            if let Some(v) = back {
+                let _ = std::fs::write(&file, v);
+            }
+        }
+        self.game = on;
+    }
     fn read_rect(&mut self, r: Rect, out: &mut [u8]) -> io::Result<bool> {
         let (sw, sh) = self.size();
         if r.intersect(&Rect::new(0, 0, sw, sh)) != r || out.len() < (r.w * r.h) as usize {
@@ -322,6 +399,7 @@ mod tests {
         path: std::path::PathBuf,
         calls: Rc<RefCell<Vec<Call>>>,
         busy: Rc<Cell<u32>>,
+        turn: Rc<Cell<bool>>,
     }
     impl Drop for Fix {
         fn drop(&mut self) {
@@ -347,8 +425,9 @@ mod tests {
         rec.reject_fast.set(reject_fast);
         let calls = rec.calls.clone();
         let busy = rec.busy.clone();
+        let turn = rec.reject_turn.clone();
         let d = ErosDisplay::with_ioctl(f, Box::new(rec)).unwrap();
-        Fix { d, path, calls, busy }
+        Fix { d, path, calls, busy, turn }
     }
 
     fn pattern() -> Vec<u8> {
@@ -574,6 +653,60 @@ mod tests {
         let n = g.calls.borrow().iter().filter(|c| **c == Call::Info).count();
         g.d.caps();
         assert_eq!(g.calls.borrow().iter().filter(|c| **c == Call::Info).count(), n);
+    }
+
+    #[test]
+    fn game_mode_turns_pixels_around_and_keeps_the_panel_warm() {
+        let mut f = fix();
+        let p = pattern();
+        f.d.present(&frame(&p), &[]).unwrap();
+        let dir = std::env::temp_dir().join(format!("rosie-fb-sysfs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep_warm_ms"), "1500\n").unwrap();
+        f.d.set_sysfs(Some(dir.clone()));
+        let warm = || std::fs::read_to_string(dir.join("keep_warm_ms")).unwrap();
+        f.d.present(&frame(&p), &[rf(Rect::new(0, 0, 8, 8), Waveform::A2, false)]).unwrap();
+        assert_eq!(updates(&f).last().unwrap().flags, 0, "not in game mode: no flag");
+        f.d.game_mode(true);
+        assert_eq!(warm(), "10000");
+        f.d.present(&frame(&p), &[rf(Rect::new(0, 0, 8, 8), Waveform::A2, false), rf(Rect::new(8, 8, 8, 8), Waveform::Gc16, true)]).unwrap();
+        let u = updates(&f);
+        assert_eq!(u[u.len() - 2].flags, ioctl::UPD_TURN);
+        assert_eq!(u[u.len() - 1].flags, ioctl::UPD_TURN | ioctl::UPD_FULL);
+        // The panel is full: the game hears so at once and nothing waits.
+        f.busy.set(1);
+        f.calls.borrow_mut().clear();
+        let e = f.d.present(&frame(&p), &[rf(Rect::new(0, 0, 8, 8), Waveform::A2, false)]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(f.calls.borrow().len(), 1, "no wait, no second try");
+        f.d.game_mode(false);
+        assert_eq!(warm(), "1500", "as it was");
+        f.d.present(&frame(&p), &[rf(Rect::new(0, 0, 8, 8), Waveform::A2, false)]).unwrap();
+        assert_eq!(updates(&f).last().unwrap().flags, 0);
+        // A game that died left its value: switching off without having switched on
+        // (Rosie, after an app) puts the driver's own back.
+        std::fs::write(dir.join("keep_warm_ms"), "10000\n").unwrap();
+        f.d.game_mode(false);
+        assert_eq!(warm(), "1000");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kernel_without_the_turn_flag_gets_the_update_without_it() {
+        let mut f = fix();
+        let p = pattern();
+        f.d.present(&frame(&p), &[]).unwrap();
+        f.d.game_mode(true);
+        f.turn.set(true);
+        f.calls.borrow_mut().clear();
+        f.d.present(&frame(&p), &[rf(Rect::new(0, 0, 8, 8), Waveform::A2, false)]).unwrap();
+        let u = updates(&f);
+        assert_eq!((u.len(), u[0].flags, u[1].flags), (2, ioctl::UPD_TURN, 0));
+        assert_eq!((u[0].x, u[0].width, u[0].waveform), (u[1].x, u[1].width, u[1].waveform));
+        // Not asked for again.
+        f.d.present(&frame(&p), &[rf(Rect::new(0, 0, 8, 8), Waveform::A2, false)]).unwrap();
+        let u = updates(&f);
+        assert_eq!((u.len(), u[2].flags), (3, 0));
     }
 
     #[test]

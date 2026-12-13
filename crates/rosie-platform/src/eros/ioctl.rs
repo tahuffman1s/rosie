@@ -18,6 +18,8 @@ pub const WF_AUTO: u32 = 0xff;
 
 pub const UPD_FULL: u32 = 0x01;
 pub const UPD_AUTO_FAST: u32 = 0x02;
+/// Turn pixels in flight around rather than wait for them (kernels before it: EINVAL).
+pub const UPD_TURN: u32 = 0x04;
 
 pub const WAIT_ALL: u32 = 0xffff_ffff;
 
@@ -170,6 +172,8 @@ pub struct RecordingIoctl {
     pub busy: Rc<Cell<u32>>,
     /// Updates with waveform 8 fail with EINVAL while set (an old kernel).
     pub reject_fast: Rc<Cell<bool>>,
+    /// Updates with `UPD_TURN` fail with EINVAL while set (a kernel before the flag).
+    pub reject_turn: Rc<Cell<bool>>,
     /// What `info` reports as `frames[8]`.
     pub fast_frames: Rc<Cell<u32>>,
     /// What `info` reports as `temperature`.
@@ -182,6 +186,7 @@ impl RecordingIoctl {
             calls: Rc::new(RefCell::new(Vec::new())),
             busy: Rc::new(Cell::new(0)),
             reject_fast: Rc::new(Cell::new(false)),
+            reject_turn: Rc::new(Cell::new(false)),
             fast_frames: Rc::new(Cell::new(0)),
             temperature: Rc::new(Cell::new(22)),
         }
@@ -205,6 +210,9 @@ impl EinkIoctl for RecordingIoctl {
         if n > 0 {
             self.busy.set(n - 1);
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        if req.flags & UPD_TURN != 0 && self.reject_turn.get() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         if req.waveform == WF_FAST && self.reject_fast.get() {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));

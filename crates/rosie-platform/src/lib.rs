@@ -126,6 +126,19 @@ pub trait Display {
     fn read_rect(&mut self, _r: Rect, _out: &mut [u8]) -> io::Result<bool> {
         Ok(false)
     }
+    /// The screen mode for moving pictures (games); off again with `false`. While it is on:
+    ///
+    /// - an update does not wait for pixels still being driven by an earlier one where
+    ///   turning them around is quicker (eros: `EROS_UPD_TURN`; a system without it shows
+    ///   the same pictures, later);
+    /// - the panel stays powered between updates, so the first update after a pause does
+    ///   not pay for power-up;
+    /// - `present` never waits for the panel: when it cannot take another update right
+    ///   now the error is `WouldBlock`, and the caller shows that picture a moment later.
+    ///
+    /// It costs battery: use it while a game is being played, not in its menus. Apps use
+    /// it through `rosie_app::game`. Default: nothing changes.
+    fn game_mode(&mut self, _on: bool) {}
 }
 
 /// What a display can do at the moment.

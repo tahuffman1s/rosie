@@ -468,6 +468,8 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
     let turned = crate::rotate::enter_app(app, p);
     let outcome = run_child(app, p, &m, &env, &data, &request, translate_keys);
     crate::rotate::leave_app(app, p, turned);
+    // A game that died with the display in its game mode: back to the ordinary one.
+    p.display.game_mode(false);
     app.apps.notice = match outcome {
         Ok(Some(0)) => None,
         Ok(Some(c)) => Some(format!("{} stopped with an error (code {c}). Its log is in {}.", m.name, data.join("log.txt").display())),
