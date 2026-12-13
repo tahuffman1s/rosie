@@ -527,6 +527,9 @@ fn run_child(app: &mut App, p: &mut Platform, m: &Manifest, env: &AppEnv, data: 
     for attempt in 0..5 {
         let mut cmd = Command::new(m.exec_path(&env.dir));
         cmd.current_dir(&env.dir).envs(env.to_vars()).env("ROSIE_REQUEST", request).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log2.try_clone()?);
+        // An app must not outlive Rosie: it would go on drawing and reading touches under
+        // the Rosie that is started next.
+        rosie_platform::end_with_parent(&mut cmd);
         match cmd.spawn() {
             Ok(c) => {
                 child = Some(c);
@@ -583,6 +586,7 @@ pub(crate) fn quick_over(app: &mut App, p: &mut Platform, pause: &mut dyn FnMut(
     let shown = (|| {
         app.dispatch(p, AppMsg::Quick(crate::quick::Msg::Toggle))?;
         while app.quick.open {
+            crate::idle::beat();
             if !app.quick_step(p)? {
                 break;
             }
@@ -610,9 +614,12 @@ fn wait_child(app: &mut App, p: &mut Platform, c: &mut std::process::Child, mut 
         if let Some(st) = c.try_wait()? {
             return Ok(st.code());
         }
+        // Rosie is alive while the app runs: the launcher must keep hearing so.
+        crate::idle::beat();
         let Some(h) = host.as_deref_mut() else {
             // Nothing to translate: just wait.
-            return c.wait().map(|st| st.code());
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
         };
         let mut quick = false;
         match p.input.poll(Some(h.timeout())) {

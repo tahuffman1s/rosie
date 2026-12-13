@@ -117,6 +117,20 @@ fn install_launch_remove() {
     assert!(r.screen_has_ink());
 }
 
+/// The launcher kills a Rosie it has not heard from for 180 s: one that waits for an app
+/// keeps sending its heartbeat.
+#[test]
+fn heartbeat_goes_on_while_an_app_runs() {
+    let mut r = Rig::new();
+    let root = r.app.apps.apps_root.clone();
+    fake::write_app(&root, "dev.test.slow", "Slow", "1.0.0", "", "sleep 0.2", 1);
+    r.app.apps.reload();
+    let before = crate::idle::BEATS.with(|b| b.get());
+    r.send(Msg::Launch("dev.test.slow".into()));
+    assert_eq!(r.app.apps.notice, None);
+    assert!(crate::idle::BEATS.with(|b| b.get()) > before + 1, "no heartbeat while the app ran");
+}
+
 #[test]
 fn launch_environment_and_success() {
     let mut r = Rig::new();

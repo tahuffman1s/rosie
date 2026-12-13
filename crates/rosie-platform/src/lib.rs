@@ -800,6 +800,25 @@ mod tests {
     }
 }
 
+/// Have the process `cmd` starts end (SIGTERM) when this one dies, however it dies. Call
+/// from the thread that spawns and then waits for it (the signal is tied to that thread).
+pub fn end_with_parent(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = unsafe { libc::getpid() };
+    // Safety: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+            // The parent died before the line above took effect.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Stop a process where it is (`true`, SIGSTOP) or let it go on (SIGCONT). Rosie pauses a
 /// hosted app while its own quick settings are shown over the app's picture.
 pub fn pause_process(pid: u32, pause: bool) {

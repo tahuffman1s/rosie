@@ -73,7 +73,8 @@ first drawn screen (a package on trial is then confirmed), `restart` right befor
 exit. A package that sends nothing for 120 s from start (or `good` on trial), or is silent for
 180 s later, is killed and abandoned. Without the environment variable everything is a no-op
 (simulator, built-in Rosie started directly). The app drives it from `app/src/idle.rs`
-(`next_wake` includes the next due message; `tick` sends it).
+(`next_wake` includes the next due message; `tick` sends it). While a hosted app runs,
+`App::run` does not: `apps::wait_child` and the quick settings over the app call `idle::beat`.
 
 ## Cutting a Rosie release
 

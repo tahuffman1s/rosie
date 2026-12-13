@@ -31,6 +31,21 @@ pub fn announce_restart() {
     heartbeat().restart();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread called [`beat`].
+    pub static BEATS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Send the launcher what is due, from a loop that is not `App::run` (a hosted app is
+/// running, the quick settings are over it). Without this the launcher hears nothing for
+/// as long as the app runs, takes Rosie for hung after 180 s and kills it.
+pub fn beat() {
+    #[cfg(test)]
+    BEATS.with(|b| b.set(b.get() + 1));
+    heartbeat().tick(Instant::now());
+}
+
 pub fn minutes(app: &App) -> u32 {
     app.prefs.get_or(PREF, DEFAULT_MIN)
 }
