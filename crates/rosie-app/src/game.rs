@@ -11,15 +11,18 @@
 //!   its game mode ([`rosie_platform::Display::game_mode`]), so a pixel that is still on
 //!   its way from an earlier picture is turned around instead of being waited for.
 //! - **A tile that keeps changing is paced by itself.** It is sent again only after
-//!   [`Options::tile_gap_ms`], so that its pixels get far enough to be seen before they
-//!   are asked for something else; other tiles do not wait for it. The first change of a
+//!   [`Options::tile_gap_ms`], the time the quick mode takes, so that every picture of it
+//!   that is shown is shown whole; other tiles do not wait for it. The first change of a
 //!   tile that stood still (a button was pressed) therefore always goes out at once.
-//! - **Clean-up rolls.** A tile that has stood still for [`Options::still_ms`] is drawn
-//!   again in clean greys, while the tiles around it go on moving. Each quick update
-//!   wears a tile; a worn tile is cleaned with a flash of that tile alone, which is what
-//!   takes the shadows away. The whole screen never flashes.
-//! - **A new scene** (most tiles changing at once) wears every tile out: the shadows of
-//!   the old scene go as soon as the new one stands still.
+//! - **While anything moves, nothing is cleaned and nothing flashes.** Greys stay a
+//!   pattern of black and white dots: a clean-up in the middle of play is a shimmer, and
+//!   a pixel that is on its way to a grey cannot follow the game.
+//! - **When the whole picture has stood still** for [`Options::still_ms`], what was drawn
+//!   quick is drawn once in clean greys, changed pixels only, without a flash.
+//! - **Leaving the greys.** The quickest mode drives a pixel only from black or white. A
+//!   tile that was cleaned is therefore sent in the two-level mode that also drives from
+//!   greys the first time it changes again ([`Step::leave`]), and in the quickest from
+//!   then on.
 //!
 //! The game keeps its own canvas of the whole screen and paints into it when asked, in
 //! one of two ways ([`Quality`]): quick (black and white, greys as a fixed pattern of
@@ -60,18 +63,16 @@ pub struct Options {
     pub quick: Option<Waveform>,
     /// The least time between two quick updates of the same tile (ms).
     pub tile_gap_ms: u64,
-    /// A tile that has not changed for this long is cleaned (ms).
+    /// When no tile has changed for this long, what was drawn quick is cleaned (ms).
     pub still_ms: u64,
-    /// The least time between two clean-ups (ms): tiles that come to rest together are
-    /// cleaned together.
-    pub clean_every_ms: u64,
-    /// Quick updates after which a tile's clean-up is a flash of that tile.
+    /// Quick updates after which a tile's clean-up is a flash of that tile, which takes
+    /// the quick mode's shadows away. 0: never flash.
     pub flash_wear: u16,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { quick: None, tile_gap_ms: 70, still_ms: 400, clean_every_ms: 200, flash_wear: 20 }
+        Options { quick: None, tile_gap_ms: 120, still_ms: 1000, flash_wear: 0 }
     }
 }
 
@@ -103,6 +104,9 @@ pub struct Step {
     /// Then send these in the quick mode: the same tiles in few rectangles, which may
     /// take in tiles that were not painted (nothing changes there, so nothing is driven).
     pub quick: Vec<Cells>,
+    /// Sent before `quick`, in the two-level mode that drives from greys: tiles that
+    /// were clean and change again. Painted quick too (they are in `paint`).
+    pub leave: Vec<Cells>,
     /// Paint clean, send in a grey mode, changed pixels only.
     pub clean: Vec<Cells>,
     /// Paint clean, send in the flashing grey mode, every pixel.
@@ -111,11 +115,11 @@ pub struct Step {
 
 impl Step {
     pub fn is_empty(&self) -> bool {
-        self.paint.is_empty() && self.quick.is_empty() && self.clean.is_empty() && self.flash.is_empty()
+        self.paint.is_empty() && self.quick.is_empty() && self.leave.is_empty() && self.clean.is_empty() && self.flash.is_empty()
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Tile {
     /// Changed, not sent yet.
     pending: bool,
@@ -124,7 +128,14 @@ struct Tile {
     /// Quick updates since its last flash.
     wear: u16,
     sent: Option<u64>,
-    changed_ms: u64,
+    /// Shown in the panel's greys (drawn clean): the quickest mode does not drive it.
+    grey: bool,
+}
+
+impl Default for Tile {
+    fn default() -> Tile {
+        Tile { pending: false, rough: false, wear: 0, sent: None, grey: true }
+    }
 }
 
 /// The most rectangles one step sends in the quick mode.
@@ -136,8 +147,6 @@ const MAX_IN_FLIGHT: usize = 48;
 /// How long an update is counted as in flight (ms): generous.
 const QUICK_FLIGHT_MS: u64 = 250;
 const CLEAN_FLIGHT_MS: u64 = 900;
-/// This share of the tiles changing in one step is a new scene (percent).
-const SCENE_PERCENT: usize = 70;
 
 /// The policy: which tiles go to the panel now, and how. See the module text.
 pub struct Tiles {
@@ -145,14 +154,15 @@ pub struct Tiles {
     rows: usize,
     t: Vec<Tile>,
     opts: Options,
-    last_clean: Option<u64>,
+    /// When the picture last changed anywhere.
+    changed_ms: u64,
     /// When the updates sent stop counting as in flight.
     flight: VecDeque<u64>,
 }
 
 impl Tiles {
     pub fn new(cols: usize, rows: usize, opts: Options) -> Tiles {
-        Tiles { cols, rows, t: vec![Tile::default(); cols * rows], opts, last_clean: None, flight: VecDeque::new() }
+        Tiles { cols, rows, t: vec![Tile::default(); cols * rows], opts, changed_ms: 0, flight: VecDeque::new() }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -162,9 +172,8 @@ impl Tiles {
     /// The picture changed in this tile.
     pub fn mark(&mut self, col: usize, row: usize, now_ms: u64) {
         if col < self.cols && row < self.rows {
-            let t = &mut self.t[row * self.cols + col];
-            t.pending = true;
-            t.changed_ms = now_ms;
+            self.t[row * self.cols + col].pending = true;
+            self.changed_ms = now_ms;
         }
     }
 
@@ -180,7 +189,6 @@ impl Tiles {
     /// pending, rough or worn.
     pub fn reset(&mut self) {
         self.t.fill(Tile::default());
-        self.last_clean = None;
     }
 
     /// Nothing to send, now or later, until the picture changes.
@@ -210,60 +218,55 @@ impl Tiles {
     /// [`not_sent`](Self::not_sent)).
     pub fn step(&mut self, now_ms: u64) -> Step {
         let o = self.opts;
-        let n = self.t.len();
         let mut step = Step::default();
         let flying = self.in_flight(now_ms);
 
         // What moves.
         let due: Vec<bool> = self.t.iter().map(|t| t.pending && t.sent.is_none_or(|s| now_ms.saturating_sub(s) >= o.tile_gap_ms)).collect();
-        let count = due.iter().filter(|d| **d).count();
-        if count > 0 && flying < MAX_IN_FLIGHT {
-            let room = (MAX_IN_FLIGHT - flying).min(MAX_QUICK);
+        if due.contains(&true) && flying + 2 <= MAX_IN_FLIGHT {
+            let room = ((MAX_IN_FLIGHT - flying) / 2).min(MAX_QUICK);
+            let part = |grey: bool| -> Vec<bool> { self.t.iter().zip(&due).map(|(t, d)| *d && t.grey == grey).collect() };
+            let (leave, quick) = (part(true), part(false));
             step.paint = exact(&due, self.cols, self.rows);
-            step.quick = merge(&due, self.cols, self.rows, room);
-            let scene = count * 100 >= n * SCENE_PERCENT;
+            if leave.contains(&true) {
+                step.leave = merge(&leave, self.cols, self.rows, room);
+            }
+            if quick.contains(&true) {
+                step.quick = merge(&quick, self.cols, self.rows, room);
+            }
             for (t, d) in self.t.iter_mut().zip(&due) {
                 if *d {
                     t.pending = false;
                     t.rough = true;
+                    t.grey = false;
                     t.wear = t.wear.saturating_add(1);
                     t.sent = Some(now_ms);
                 }
-                if scene {
-                    // The old scene's shadows: every tile flashes when it comes to rest.
-                    t.wear = t.wear.max(o.flash_wear);
-                }
             }
-            self.flight.extend(std::iter::repeat_n(now_ms + QUICK_FLIGHT_MS, step.quick.len()));
+            self.flight.extend(std::iter::repeat_n(now_ms + QUICK_FLIGHT_MS, step.quick.len() + step.leave.len()));
         }
 
-        // What has come to rest.
-        let flying = self.flight.len();
-        if self.last_clean.is_none_or(|t| now_ms.saturating_sub(t) >= o.clean_every_ms) && flying + 2 * MAX_CLEAN <= MAX_IN_FLIGHT {
-            let still = |t: &Tile| t.rough && !t.pending && now_ms.saturating_sub(t.changed_ms) >= o.still_ms;
-            let flash: Vec<bool> = self.t.iter().map(|t| still(t) && t.wear >= o.flash_wear).collect();
-            let clean: Vec<bool> = self.t.iter().map(|t| still(t) && t.wear < o.flash_wear).collect();
-            // A rectangle of one kind must not take in tiles of the other kind or tiles
-            // that move: only exact cover here.
-            step.flash = cover(&flash, self.cols, self.rows, MAX_CLEAN);
-            step.clean = cover(&clean, self.cols, self.rows, MAX_CLEAN);
-            for c in step.flash.iter().chain(&step.clean) {
-                for row in c.row..c.row + c.rows {
-                    for col in c.col..c.col + c.cols {
-                        let t = &mut self.t[row * self.cols + col];
-                        t.rough = false;
-                        if t.wear >= o.flash_wear {
-                            t.wear = 0;
-                        }
-                    }
+        // The whole picture has come to rest.
+        let still = now_ms.saturating_sub(self.changed_ms) >= o.still_ms && !self.t.iter().any(|t| t.pending);
+        if still && self.t.iter().any(|t| t.rough) && self.flight.len() + MAX_CLEAN <= MAX_IN_FLIGHT {
+            let rough: Vec<bool> = self.t.iter().map(|t| t.rough).collect();
+            let worn = o.flash_wear > 0 && self.t.iter().any(|t| t.rough && t.wear >= o.flash_wear);
+            // Nothing moves: the rectangles may take in tiles that are clean already.
+            let cells = merge(&rough, self.cols, self.rows, MAX_CLEAN);
+            for t in self.t.iter_mut().filter(|t| t.rough) {
+                t.rough = false;
+                t.grey = true;
+                if worn {
+                    t.wear = 0;
                 }
             }
-            let sent = step.flash.len() + step.clean.len();
-            if sent > 0 {
-                self.last_clean = Some(now_ms);
-                self.flight.extend(std::iter::repeat_n(now_ms + CLEAN_FLIGHT_MS, sent));
-                // Kept in order of expiry.
-                self.flight.make_contiguous().sort_unstable();
+            self.flight.extend(std::iter::repeat_n(now_ms + CLEAN_FLIGHT_MS, cells.len()));
+            // Kept in order of expiry.
+            self.flight.make_contiguous().sort_unstable();
+            if worn {
+                step.flash = cells;
+            } else {
+                step.clean = cells;
             }
         }
         step
@@ -317,21 +320,14 @@ fn merge(mask: &[bool], cols: usize, rows: usize, max: usize) -> Vec<Cells> {
     v
 }
 
-/// The marked tiles as at most `max` rectangles that hold nothing else; the largest
-/// first, the rest wait for the next time.
-fn cover(mask: &[bool], cols: usize, rows: usize, max: usize) -> Vec<Cells> {
-    let mut v = exact(mask, cols, rows);
-    v.sort_by_key(|c| std::cmp::Reverse(c.area()));
-    v.truncate(max);
-    v
-}
-
 /// The game's picture on the panel. See the module text.
 pub struct GameScreen {
     tiles: Tiles,
     area: Rect,
     tile: u32,
     quick: Waveform,
+    /// The two-level mode that also drives a pixel from a grey.
+    leave: Waveform,
 }
 
 impl GameScreen {
@@ -345,7 +341,8 @@ impl GameScreen {
         d.game_mode(true);
         let quick = opts.quick.unwrap_or(if d.caps().fast { Waveform::Fast } else { Waveform::A2 });
         let (cols, rows) = (area.w.div_ceil(tile) as usize, area.h.div_ceil(tile) as usize);
-        GameScreen { tiles: Tiles::new(cols, rows, opts), area, tile, quick }
+        let leave = if matches!(quick, Waveform::A2 | Waveform::Fast) { Waveform::Du } else { quick };
+        GameScreen { tiles: Tiles::new(cols, rows, opts), area, tile, quick, leave }
     }
 
     /// Back to the ordinary screen mode.
@@ -397,6 +394,11 @@ impl GameScreen {
         for c in &step.paint {
             paint(canvas, self.rect(*c), Quality::Quick);
         }
+        // Those that leave the greys first: the quickest mode would count their pixels
+        // as shown without driving them.
+        for c in &step.leave {
+            list.push(Refresh { rect: self.rect(*c), waveform: self.leave, full: false });
+        }
         for c in &step.quick {
             list.push(Refresh { rect: self.rect(*c), waveform: self.quick, full: false });
         }
@@ -432,8 +434,11 @@ impl GameScreen {
 mod tests {
     use super::*;
 
+    /// Tiles that were shown quick once already, so that they are black and white.
     fn tiles() -> Tiles {
-        Tiles::new(20, 18, Options::default())
+        let mut t = Tiles::new(20, 18, Options::default());
+        t.t.iter_mut().for_each(|t| t.grey = false);
+        t
     }
     fn one(col: usize, row: usize) -> Cells {
         Cells { col, row, cols: 1, rows: 1 }
@@ -454,86 +459,76 @@ mod tests {
         assert_eq!(t.step(1017).quick, vec![one(10, 10)]);
         t.mark(3, 4, 1034);
         assert!(t.step(1034).quick.is_empty());
-        assert!(t.step(1069).quick.is_empty());
-        assert_eq!(t.step(1070).quick, vec![one(3, 4)], "after its gap, with the newest picture");
-        assert!(t.step(1071).is_empty());
+        assert!(t.step(1119).quick.is_empty());
+        assert_eq!(t.step(1120).quick, vec![one(3, 4)], "after its gap, with the newest picture");
+        assert!(t.step(1121).is_empty());
     }
 
     #[test]
-    fn a_still_tile_is_cleaned_while_another_goes_on_moving() {
+    fn nothing_is_cleaned_and_nothing_flashes_while_anything_moves() {
         let mut t = tiles();
         t.mark(1, 1, 0);
-        t.mark(8, 8, 0);
         t.step(0);
-        let mut cleaned_at = None;
-        for now in (20..2000).step_by(20) {
-            t.mark(8, 8, now); // never rests
+        for now in (20..5000).step_by(20) {
+            t.mark(8, 8, now);
             let s = t.step(now);
-            assert!(!covered(&s.clean, 8, 8) && !covered(&s.flash, 8, 8), "a moving tile is not cleaned");
-            if covered(&s.clean, 1, 1) {
-                assert!(cleaned_at.is_none(), "cleaned once");
-                cleaned_at = Some(now);
+            assert!(s.clean.is_empty() && s.flash.is_empty() && s.leave.is_empty(), "{now}");
+        }
+        // The picture stands still: once, everything that was drawn quick, no flash.
+        let mut cleans = Vec::new();
+        for now in (5000..8000).step_by(20) {
+            let s = t.step(now);
+            // (The last change may still go out first.)
+            assert!(s.flash.is_empty());
+            if !s.clean.is_empty() {
+                cleans.push((now, s.clean));
             }
         }
-        assert_eq!(cleaned_at, Some(400));
-        assert!(!t.at_rest());
-        // It comes to rest: cleaned too, and then there is nothing left to do.
-        let mut last = Step::default();
-        for now in (2000..4000).step_by(20) {
-            let s = t.step(now);
-            if !s.is_empty() {
-                last = s;
-            }
-        }
-        assert!(covered(&last.flash, 8, 8), "worn by a hundred quick updates: its own flash");
+        assert_eq!(cleans.len(), 1);
+        assert_eq!(cleans[0].0, 4980 + 1000);
+        assert!(covered(&cleans[0].1, 1, 1) && covered(&cleans[0].1, 8, 8));
         assert!(t.at_rest());
     }
 
     #[test]
-    fn wear_brings_a_flash_of_that_tile_only() {
+    fn a_clean_tile_leaves_the_greys_in_the_mode_that_drives_from_them() {
         let mut t = tiles();
+        t.mark(2, 2, 0);
+        assert_eq!(t.step(0).quick, vec![one(2, 2)]);
+        assert_eq!(t.step(1000).clean, vec![one(2, 2)]);
+        // It changes again, with a tile that was never clean.
+        t.mark(2, 2, 3000);
+        t.mark(9, 9, 3000);
+        let s = t.step(3000);
+        assert_eq!((s.leave, s.quick), (vec![one(2, 2)], vec![one(9, 9)]));
+        assert!(covered(&s.paint, 2, 2) && covered(&s.paint, 9, 9));
+        // From then on it is black and white: the quickest mode.
+        t.mark(2, 2, 3200);
+        let s = t.step(3200);
+        assert_eq!((s.leave.len(), s.quick), (0, vec![one(2, 2)]));
+        // A screen drawn clean by the game itself is in greys everywhere.
+        t.reset();
+        t.mark(9, 9, 9000);
+        assert_eq!(t.step(9000).leave, vec![one(9, 9)]);
+    }
+
+    #[test]
+    fn a_flash_only_when_asked_for_and_only_at_rest() {
+        let mut t = Tiles::new(20, 18, Options { flash_wear: 20, ..Options::default() });
         let mut now = 0;
-        // Tile A is updated 20 times, tile B once.
         for _ in 0..20 {
             t.mark(2, 2, now);
-            t.step(now);
-            now += 100;
+            let s = t.step(now);
+            assert!(s.flash.is_empty());
+            now += 150;
         }
-        t.mark(5, 5, now);
-        t.step(now);
-        let s = t.step(now + 400);
-        assert_eq!(s.flash, vec![one(2, 2)]);
-        assert_eq!(s.clean, vec![one(5, 5)]);
+        let s = t.step(now + 1000);
+        assert_eq!((s.flash, s.clean.len()), (vec![one(2, 2)], 0));
         // Flashed: fresh again.
-        t.mark(2, 2, now + 1000);
-        t.step(now + 1000);
-        let s = t.step(now + 1400);
+        t.mark(2, 2, now + 3000);
+        t.step(now + 3000);
+        let s = t.step(now + 4000);
         assert_eq!((s.flash.len(), s.clean), (0, vec![one(2, 2)]));
-    }
-
-    #[test]
-    fn a_new_scene_is_flashed_clean_when_it_stands_still() {
-        let mut t = tiles();
-        t.mark_cells(Cells { col: 0, row: 0, cols: 20, rows: 18 }, 0);
-        let s = t.step(0);
-        assert_eq!(s.quick, vec![Cells { col: 0, row: 0, cols: 20, rows: 18 }]);
-        let s = t.step(400);
-        assert_eq!(s.flash, vec![Cells { col: 0, row: 0, cols: 20, rows: 18 }], "the old scene's shadows go");
-        assert!(s.clean.is_empty());
-        assert!(t.at_rest());
-    }
-
-    #[test]
-    fn clean_ups_are_gathered() {
-        let mut t = tiles();
-        t.mark(1, 1, 0);
-        t.step(0);
-        t.mark(2, 1, 100);
-        t.step(100);
-        assert_eq!(t.step(400).clean, vec![one(1, 1)]);
-        // The second comes to rest at 500, but a clean-up has just been done.
-        assert!(t.step(500).is_empty());
-        assert_eq!(t.step(600).clean, vec![one(2, 1)]);
     }
 
     #[test]
@@ -571,42 +566,33 @@ mod tests {
                 assert_eq!(covered(&s.paint, col, row), marked.contains(&(col, row)));
             }
         }
-        // Every one of them is cleaned later, and no tile that was left alone.
-        let mut cleaned = vec![false; 20 * 18];
-        for now in (400..6000).step_by(50) {
-            let st = t.step(now);
-            for c in st.clean.iter().chain(&st.flash) {
-                for row in c.row..c.row + c.rows {
-                    for col in c.col..c.col + c.cols {
-                        cleaned[row * 20 + col] = true;
-                    }
-                }
-            }
+        // Every one of them is cleaned when the picture rests.
+        let st = t.step(1000);
+        assert!(st.clean.len() <= MAX_CLEAN && !st.clean.is_empty());
+        for &(c, r) in &marked {
+            assert!(covered(&st.clean, c, r));
         }
         assert!(t.at_rest());
-        for row in 0..18 {
-            for col in 0..20 {
-                assert_eq!(cleaned[row * 20 + col], marked.contains(&(col, row)));
-            }
-        }
     }
 
     #[test]
     fn the_panel_is_never_given_more_than_it_takes() {
-        let mut t = Tiles::new(20, 18, Options { tile_gap_ms: 0, ..Options::default() });
-        // A checkerboard changing every 5 ms: the worst there is.
+        let mut t = Tiles::new(20, 18, Options { tile_gap_ms: 0, still_ms: 0, ..Options::default() });
+        // A checkerboard changing every 5 ms, cleaned whenever it can be: the worst there is.
         let mut most = 0;
         let mut sent: VecDeque<(u64, usize)> = VecDeque::new();
         for now in (0..3000).step_by(5) {
-            for row in 0..18 {
-                for col in 0..20 {
-                    if (row + col) % 2 == 0 {
-                        t.mark(col, row, now);
+            if now % 10 == 0 {
+                for row in 0..18 {
+                    for col in 0..20 {
+                        if (row + col) % 2 == 0 {
+                            t.mark(col, row, now);
+                        }
                     }
                 }
             }
             let s = t.step(now);
-            sent.push_back((now + QUICK_FLIGHT_MS, s.quick.len()));
+            sent.push_back((now + QUICK_FLIGHT_MS, s.quick.len() + s.leave.len()));
             sent.push_back((now + CLEAN_FLIGHT_MS, s.clean.len() + s.flash.len()));
             sent.retain(|(until, _)| *until > now);
             most = most.max(sent.iter().map(|(_, n)| n).sum::<usize>());
@@ -623,7 +609,6 @@ mod tests {
         }
         let v = exact(&mask, 6, 4);
         assert_eq!(v, vec![Cells { col: 1, row: 0, cols: 2, rows: 2 }, one(4, 1), one(0, 3)]);
-        assert_eq!(cover(&mask, 6, 4, 1), vec![Cells { col: 1, row: 0, cols: 2, rows: 2 }]);
         assert_eq!(merge(&mask, 6, 4, 1), vec![Cells { col: 0, row: 0, cols: 5, rows: 4 }]);
     }
 }

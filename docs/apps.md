@@ -266,20 +266,26 @@ parts of its own canvas (`Quality::Quick`: black and white, greys as a fixed dot
 menus too: it costs battery).
 
 - A tile that changes goes out at once in the quick mode; nothing waits for the panel. A
-  tile that keeps changing is sent again only after `tile_gap_ms` (70), so its pixels get far
-  enough to be seen; other tiles do not wait for it.
+  tile that keeps changing is sent again only after `tile_gap_ms` (120, the time the quick
+  mode takes at room temperature), so every picture of it that is shown is shown whole;
+  other tiles do not wait for it.
 - In game mode an update turns pixels that are still being driven around instead of waiting
   for them (`Display::game_mode`, eros `EROS_UPD_TURN`; on a system without it the same
   pictures arrive later), the panel stays powered between updates, and `present` answers
   `WouldBlock` rather than wait when the driver has its 64 updates in flight.
-- A tile that has stood still for `still_ms` (400) is drawn again in clean greys while
-  others move. After `flash_wear` (20) quick updates that clean-up is a flash of the tile
-  alone; a new scene (70 % of the tiles at once) makes every tile flash when it rests. The
-  whole screen never flashes.
+- While anything moves, nothing is cleaned and nothing flashes: a clean-up in the middle of
+  play is a shimmer, and a pixel on its way to a grey cannot follow the game. When the whole
+  picture has stood still for `still_ms` (1000), what was drawn quick is drawn once in clean
+  greys, changed pixels only. `flash_wear` (0: never) makes that a flash for worn tiles.
+- The panel's quickest mode (A2) drives a pixel only from black or white; from a grey it
+  drives nothing, and the driver then counts the pixel as shown. A tile that was cleaned is
+  therefore sent in DU the first time it changes again (`Step::leave`), and in the quick
+  mode from then on. A game that presents by itself must do the same.
 - `game::Tiles` is the policy alone (pure, time passed in) for a program that presents by
   itself. Rosie switches the mode off when an app ends, also one that died with it on.
 
-Not yet seen on the panel: the numbers above are first guesses to be tuned by eye.
+Seen on the panel once (Inkboy 0.2.0, which cleaned and flashed tile by tile during play: it
+shimmered); the numbers above still want tuning by eye.
 
 ### Open in reader
 
