@@ -672,6 +672,18 @@ impl App {
         open
     }
 
+    /// The tab the current screen belongs to: the screen itself, else the bottom of the
+    /// stack (Home when neither is a tab, as under the sleep image).
+    pub(crate) fn root_tab(&self) -> Tab {
+        std::iter::once(&self.screen)
+            .chain(self.stack.iter().map(|(s, _)| s))
+            .find_map(|s| match s {
+                Screen::Root(t) => Some(*t),
+                _ => None,
+            })
+            .unwrap_or(Tab::Home)
+    }
+
     /// A reader screen is somewhere below the current one.
     pub(crate) fn on_stack_reader(&self) -> bool {
         self.stack.iter().any(|(s, _)| matches!(s, Screen::Reader(_)))
@@ -1305,8 +1317,15 @@ impl App {
         Ok(true)
     }
 
-    /// Draw the first screen and handle input forever.
-    pub fn run(&mut self, p: &mut Platform) -> io::Result<()> {
+    /// Everything of a start up to and including the first screen. After a power-off by
+    /// itself (`crate::session`) the place the user was at is drawn first and the start-up
+    /// work comes after it; otherwise the work comes first, as it always did.
+    pub(crate) fn start(&mut self, p: &mut Platform) -> io::Result<()> {
+        let restored = crate::session::restore(self, p);
+        if restored {
+            self.redraw(p, Change::Screen)?;
+            start_mark(if self.reader.is_some() { "first frame (restored book)" } else { "first frame (restored tab)" });
+        }
         crate::settings::refresh(self, p);
         crate::quick::start(self, p);
         crate::settings::start(self, p);
@@ -1314,7 +1333,23 @@ impl App {
         crate::usbhost::start(self, p);
         crate::vpn::start(self, p);
         crate::firewall::start(self, p);
-        self.redraw(p, Change::Screen)?;
+        if restored {
+            // What the start-up work changed on the screen (the clock, a status icon, a
+            // settings row); nothing is sent to the panel when nothing did.
+            self.redraw(p, Change::Content)?;
+            if self.reader.is_some() {
+                reader::prefetch(self);
+            }
+        } else {
+            self.redraw(p, Change::Screen)?;
+            start_mark("first frame");
+        }
+        Ok(())
+    }
+
+    /// Draw the first screen and handle input forever.
+    pub fn run(&mut self, p: &mut Platform) -> io::Result<()> {
+        self.start(p)?;
         loop {
             // Wake every second only while something is busy; otherwise wake rarely (the Wi-Fi
             // status poll) or not at all, so an idle reader keeps the CPU asleep.
@@ -1393,6 +1428,22 @@ impl App {
             Some(c) => self.redraw(p, c),
             None => Ok(()),
         }
+    }
+}
+
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The process started (first thing in `main`): `start_mark` counts from here.
+pub fn mark_started() {
+    let _ = STARTED.set(Instant::now());
+}
+
+/// One log line with the time since the process started, for reading a start's timing from
+/// the device's log: "rosie: start: first frame at 412 ms". Silent without `mark_started`
+/// (the sim, tests).
+pub fn start_mark(what: &str) {
+    if let Some(t) = STARTED.get() {
+        eprintln!("rosie: start: {what} at {} ms", t.elapsed().as_millis());
     }
 }
 

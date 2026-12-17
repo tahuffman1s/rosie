@@ -747,6 +747,12 @@ pub trait System {
     fn set_status_light(&mut self, _l: storage::StatusLight) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+    /// Ask the system to make its next start a quick one (eros: `eros-quickstart arm`);
+    /// Rosie asks right before it switches the device off after a long sleep. A system
+    /// without the command fails here, which the caller ignores.
+    fn quickstart_arm(&mut self) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// Everything Rosie talks to, for one run.

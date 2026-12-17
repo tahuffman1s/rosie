@@ -42,6 +42,7 @@
 //! | `EROS_SYS_ROOT` | empty; prefix for `/proc`, `/sys`, `/etc`, `/var`, `/run` reads |
 //! | `EROS_RTC_DEV` | `/dev/rtc0` |
 //! | `EROS_SSH_CMD` | `eros-ssh` (`apply`; SSH over Wi-Fi, key login only) |
+//! | `EROS_QUICKSTART_CMD` | `eros-quickstart` (`arm`; the next start is a quick one, see `system`) |
 
 use crate::Platform;
 use std::io;

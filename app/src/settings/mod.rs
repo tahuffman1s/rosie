@@ -491,6 +491,7 @@ pub fn power_key(app: &mut App, p: &mut Platform) -> io::Result<()> {
 /// Sleep as the power key does (also when the auto-sleep delay has passed).
 pub fn sleep_now(app: &mut App, p: &mut Platform) -> io::Result<()> {
     app.settings.img.sleep = images::load_sleep(&app.settings.img.paths);
+    app.overnight.place = Some(crate::session::capture(app));
     let back = std::mem::replace(&mut app.screen, Screen::Setting(Page::Sleeping));
     let shown = app.redraw(p, Change::LeaveBook);
     let slept = shown
@@ -509,6 +510,7 @@ pub fn sleep_now(app: &mut App, p: &mut Platform) -> io::Result<()> {
     // The idle countdown restarts at waking (the monotonic clock stood still while asleep),
     // also after a refused sleep so it is not retried at once.
     app.idle_from = app.now_ms();
+    app.overnight.place = None;
     app.screen = back;
     app.settings.img.sleep = None;
     app.redraw(p, Change::Screen)?;

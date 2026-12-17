@@ -26,6 +26,9 @@ mod pointer;
 #[allow(dead_code)]
 mod mock;
 mod screens;
+mod session;
+#[cfg(test)]
+mod session_tests;
 mod settings;
 #[cfg(test)]
 mod sd_tests;
@@ -231,6 +234,7 @@ fn library_shots(app: &mut App, p: &mut rosie_platform::Platform, state: &rosie_
 }
 
 fn main() {
+    app::mark_started();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--sim") {
         let out = args.get(2).map(String::as_str).unwrap_or("rosie-screens");
@@ -247,7 +251,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    app::start_mark("platform open");
     let mut app = App::new(&platform, false);
+    app::start_mark("app ready");
     if let Err(e) = app.run(&mut platform) {
         eprintln!("rosie: {e}");
         std::process::exit(1);

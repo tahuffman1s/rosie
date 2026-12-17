@@ -107,3 +107,37 @@ fn perf_big_library() {
     }
     println!("PERF search keystroke avg              {}", ms(tot / 7));
 }
+
+/// A start after a power-off by itself (`crate::session`) against a normal one: what runs
+/// before the first picture. `cargo test --release -p rosie perf_start -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn perf_start() {
+    let root = mock::TempRoot::new("perf-start");
+    let (p, _st) = sim::headless_in(root.path());
+    mock::write_demo_library(&p.system.paths().books).unwrap();
+    let mut app = App::new(&p, true);
+    mock::apply_demo_state(&mut app.lib, false).unwrap();
+    let id = app.current().unwrap().id;
+    let record = crate::session::file(&app);
+    let text = format!("version = 1\nsaved = {}\nscreen = reader\nbook = {}\npath = {}\n", p.clock.unix(), id.0, app.book(id).unwrap().path.display());
+    drop(app);
+    println!("PERF Text::new (inside App::new)         {}", ms(time(|| drop(rosie_ui::text::Text::new()))));
+    for restored in [false, true] {
+        let name = if restored { "restored" } else { "normal  " };
+        let (mut p, st) = sim::headless_in(root.path());
+        let mut app = None;
+        println!("PERF {name} App::new                   {}", ms(time(|| app = Some(App::new(&p, true)))));
+        let mut app = app.unwrap();
+        if restored {
+            // `App::start` up to the first picture; the rest of it comes after.
+            std::fs::write(&record, &text).unwrap();
+            println!("PERF {name} session::restore (book)    {}", ms(time(|| assert!(crate::session::restore(&mut app, &mut p)))));
+            println!("PERF {name} first redraw               {}", ms(time(|| redraw(&mut app, &mut p, Change::Screen))));
+        } else {
+            println!("PERF {name} App::start (first redraw last) {}", ms(time(|| app.start(&mut p).unwrap())));
+        }
+        assert_eq!(st.borrow().refreshes.len(), 1);
+        assert_eq!(matches!(app.screen, Screen::Reader(_)), restored);
+    }
+}

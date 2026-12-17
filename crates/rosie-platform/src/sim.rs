@@ -26,7 +26,8 @@ pub struct SimState {
     /// How many free-space queries ran.
     pub space_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// What the sim's power control was asked to do, in order ("power_off", "reboot",
-    /// "reboot_to Fel", "suspend", ...).
+    /// "reboot_to Fel", "suspend", ...); a quick-start request (`System::quickstart_arm`)
+    /// is in it too, as "quickstart arm", so its place before "power_off" can be checked.
     pub power_log: Vec<String>,
     /// The next this many suspend attempts fail with EBUSY (as eros's driver may).
     pub suspend_busy: u32,
@@ -728,6 +729,10 @@ impl crate::System for SimSystem {
         }
         std::fs::write(f, format!("{}\n", l.word()))?;
         self.sim.borrow_mut().led_log.push(format!("apply {}", l.word()));
+        Ok(())
+    }
+    fn quickstart_arm(&mut self) -> io::Result<()> {
+        self.sim.borrow_mut().power_log.push("quickstart arm".into());
         Ok(())
     }
     fn logs(&self, max: usize) -> Vec<String> {

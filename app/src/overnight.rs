@@ -17,7 +17,9 @@
 //! the same alarm also wakes the device that long after it went to sleep, and it then
 //! switches itself off with the sleep image still on the screen. A key press in between
 //! starts the count again at the next sleep. On the charger it sleeps on and looks again
-//! after the same time. A device that is off cannot run the overnight tasks.
+//! after the same time. A device that is off cannot run the overnight tasks. Right before
+//! it switches off, where the user was is recorded for the next start and the system is
+//! asked for a quick one (`crate::session`).
 use std::time::{Duration, Instant};
 
 use crate::app::App;
@@ -60,6 +62,9 @@ pub struct State {
     pub headless: bool,
     /// An alarm is armed in the RTC (so a disabled setting clears it once).
     armed: bool,
+    /// Where the user was when the sleep image came up (`settings::sleep_now`): recorded
+    /// for the next start if this sleep ends in a power-off (`crate::session`).
+    pub(crate) place: Option<crate::session::Place>,
 }
 
 // ---------------------------------------------------------------- settings
@@ -271,10 +276,21 @@ pub fn sleep(app: &mut App, p: &mut Platform) -> std::io::Result<()> {
                 off_at = Some(p.clock.unix() + off_s);
             } else {
                 off_at = None;
+                if p.power.is_some() {
+                    // The next start opens where the user was, and is asked to be quick.
+                    let place = app.overnight.place.clone().unwrap_or_else(|| crate::session::capture(app));
+                    crate::session::save_for_power_off(app, p, &place);
+                }
                 match p.power.as_mut().map(|pw| pw.power_off()) {
-                    // Only a platform that does not really switch off comes back from this.
+                    // Only a platform that does not really switch off comes back from this
+                    // (or one whose power-off command returns before the power goes: the
+                    // record must stay).
                     Some(Ok(())) => break Ok(()),
-                    Some(Err(e)) => eprintln!("rosie: power off after sleep: {e}"),
+                    Some(Err(e)) => {
+                        eprintln!("rosie: power off after sleep: {e}");
+                        // Still on: the next start is whatever comes, not a wake.
+                        crate::session::discard(app);
+                    }
                     None => {}
                 }
             }
@@ -579,7 +595,7 @@ mod tests {
         charger(&mut p, false);
         sleep_clock(&mut p, &st, T0, 3600);
         crate::settings::sleep_now(&mut app, &mut p).unwrap();
-        assert_eq!(log(&st), [format!("alarm {}", T0 + 3600), "suspend".into(), "power_off".into(), "lights".into()]);
+        assert_eq!(log(&st), [format!("alarm {}", T0 + 3600), "suspend".into(), "quickstart arm".into(), "power_off".into(), "lights".into()]);
     }
 
     #[test]

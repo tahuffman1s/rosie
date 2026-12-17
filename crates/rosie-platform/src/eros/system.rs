@@ -9,6 +9,8 @@
 //! `mount`), `EROS_LED_CMD` (`eros-led`; called with `apply`). The status light choice is
 //! the word in `<books>/eros/status-light`.
 //!
+//! Quick start: `EROS_QUICKSTART_CMD` (`eros-quickstart`; called with `arm`).
+//!
 //! Persisted next to Rosie's data (`<data>/`): `utc_offset` (seconds, text),
 //! `time_format` (`12` or `24`, for apps).
 
@@ -161,6 +163,7 @@ pub struct ErosSystem {
     ssh_cmd: String,
     usb_state: PathBuf,
     usbdrive_cmd: String,
+    quickstart_cmd: String,
 }
 
 /// Runs `cmd arg`; the trimmed stderr (or the exit status) as the error.
@@ -207,6 +210,7 @@ impl ErosSystem {
             ssh_cmd: super::env_or("EROS_SSH_CMD", "eros-ssh"),
             usb_state,
             usbdrive_cmd: super::env_or("EROS_USBDRIVE_CMD", "eros-usbdrive"),
+            quickstart_cmd: super::env_or("EROS_QUICKSTART_CMD", "eros-quickstart"),
         }
     }
 
@@ -379,6 +383,10 @@ impl System for ErosSystem {
         }
         std::fs::write(&f, format!("{}\n", l.word()))?;
         run_tool(&self.led_cmd, "apply")
+    }
+
+    fn quickstart_arm(&mut self) -> io::Result<()> {
+        run_tool(&self.quickstart_cmd, "arm")
     }
 
     fn logs(&self, max: usize) -> Vec<String> {
@@ -614,6 +622,19 @@ mod tests {
         s.led_cmd = d.join("none").to_string_lossy().into_owned();
         assert!(s.set_status_light(StatusLight::Off).is_err());
         assert_eq!(s.status_light(), StatusLight::Off);
+    }
+
+    #[test]
+    fn quickstart_command() {
+        let (d, mut s) = fake_sys("quick");
+        s.quickstart_cmd = script(&d, "qs", "echo \"$1\" > \"$0.arg\"");
+        s.quickstart_arm().unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("qs.arg")).unwrap().trim(), "arm");
+        // A failing or missing command is an error for the caller to ignore.
+        s.quickstart_cmd = script(&d, "qsbad", "exit 3");
+        assert!(s.quickstart_arm().is_err());
+        s.quickstart_cmd = d.join("missing").to_string_lossy().into_owned();
+        assert!(s.quickstart_arm().is_err());
     }
 
     #[test]
