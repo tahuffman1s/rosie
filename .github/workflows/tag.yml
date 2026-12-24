@@ -1,0 +1,41 @@
+# A push to main whose workspace version (Cargo.toml) has no tag vX.Y.Z yet gets that tag
+# here, and the release workflow is started on it: releasing = raising the version and
+# pushing to main. The release notes are the message of that commit.
+# Tags pushed with GITHUB_TOKEN start no workflows, but a workflow_dispatch sent with it does.
+name: tag
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # push the tag
+      actions: write    # start release.yml
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag the workspace version and start the release
+        run: |
+          set -eu
+          v=$(cargo metadata --no-deps --format-version 1 --locked |
+            python3 -I -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="rosie"))')
+          echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::version $v is not X.Y.Z"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$v" > /dev/null; then
+            echo "v$v is already tagged: nothing to do"; exit 0
+          fi
+          git tag "v$v" "$GITHUB_SHA"
+          git push origin "refs/tags/v$v"
+          gh workflow run release.yml --ref "v$v"
+          echo "::notice::tagged v$v at ${GITHUB_SHA::7} and started the release"

@@ -1,7 +1,9 @@
 # Rosie release: on a tag vX.Y.Z, build the armv7 binary, package it, sign the manifest and
 # publish the GitHub release (rosie-package.json, .minisig, rosie-X.Y.Z-armv7.gz) that the
 # device's "Update Rosie" fetches from releases/latest/download/.
-# workflow_dispatch builds and packages (artifact) but never signs or publishes.
+# The tag is made by tag.yml when a push to main raises the workspace version; it then starts
+# this workflow on the tag. Started by hand on a branch, it builds and packages (artifact) but
+# never signs or publishes.
 #
 # The build is the one of the eros repository's `rosie` job (.github/workflows/build.yml):
 # same runner, toolchain, Bootlin compiler (same sha256) and `cargo build --release --locked`.
