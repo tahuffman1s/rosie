@@ -290,6 +290,8 @@ fn group_rows(app: &App, g: Group) -> Vec<E> {
                 choice("Screen speed", "Faster page turns or cleaner pages", crate::eink::bias_label(pol.bias).into(), AppMsg::Eink(crate::eink::Msg::CycleBias)),
                 choice("Fast mode", "Quick, rougher updates for typing and menus", on_off(pol.fast), AppMsg::Eink(crate::eink::Msg::ToggleFast)),
                 choice("Black/white mode", "Sharper, faster updates where there are no greys", on_off(pol.du), AppMsg::Eink(crate::eink::Msg::ToggleDu)),
+                choice("Direct mode", "Quicker still than fast mode, where the screen can do it", on_off(pol.direct), AppMsg::Eink(crate::eink::Msg::ToggleDirect)),
+                choice("Quick greys", "Grey updates in half the time; may leave faint shadows", on_off(crate::eink::quick_greys(&app.prefs)), AppMsg::Eink(crate::eink::Msg::ToggleGreys)),
                 choice("Auto clear ghosting", "Flashes by itself when shadows have built up", on_off(pol.flash_promote), AppMsg::Eink(crate::eink::Msg::ToggleGhost)),
             ]
         }

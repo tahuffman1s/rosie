@@ -146,6 +146,11 @@ pub trait Display {
     /// It costs battery: use it while a game is being played, not in its menus. Apps use
     /// it through `rosie_app::game`. Default: nothing changes.
     fn game_mode(&mut self, _on: bool) {}
+    /// How `Waveform::Gl16` is shown. Off (as it starts): as a partial update of the
+    /// flashing 16-grey mode, which is exact and leaves nothing behind. On: in the panel's
+    /// own less flashing mode, which takes about half the time and has been seen to leave
+    /// faint shadows of the page before. Default: nothing changes.
+    fn quick_greys(&mut self, _on: bool) {}
 }
 
 /// What a display can do at the moment.

@@ -17,6 +17,8 @@ pub const BIAS: &str = "ui.refresh.bias"; // speed | balanced | quality
 pub const FAST: &str = "ui.refresh.fast"; // fast two-level mode
 pub const DU: &str = "ui.refresh.du"; // black/white mode for black/white content
 pub const GHOST: &str = "ui.refresh.ghost_full"; // full refresh when ghosting has built up
+pub const DIRECT: &str = "ui.refresh.direct"; // the direct mode in place of the fast one, where the panel has it
+pub const GREYS: &str = "ui.refresh.quick_greys"; // grey updates in the panel's own shorter mode
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Msg {
@@ -24,6 +26,8 @@ pub enum Msg {
     ToggleFast,
     ToggleDu,
     ToggleGhost,
+    ToggleDirect,
+    ToggleGreys,
 }
 
 pub fn policy(prefs: &Prefs) -> Policy {
@@ -32,7 +36,19 @@ pub fn policy(prefs: &Prefs) -> Policy {
         Some("quality") => Bias::Quality,
         _ => Bias::Balanced,
     };
-    Policy { bias, fast: prefs.bool(FAST, true), du: prefs.bool(DU, true), flash_promote: prefs.bool(GHOST, true) }
+    Policy {
+        bias,
+        fast: prefs.bool(FAST, true),
+        du: prefs.bool(DU, true),
+        flash_promote: prefs.bool(GHOST, true),
+        direct: prefs.bool(DIRECT, true),
+    }
+}
+
+/// Grey updates in the panel's own shorter mode (`Display::quick_greys`). Off unless chosen:
+/// it has been seen to leave faint shadows.
+pub fn quick_greys(prefs: &Prefs) -> bool {
+    prefs.bool(GREYS, false)
 }
 
 pub fn bias_label(b: Bias) -> &'static str {
@@ -74,6 +90,8 @@ pub fn update(app: &mut App, _p: &mut Platform, msg: Msg) -> io::Result<Change> 
         Msg::ToggleFast => app.prefs.set(FAST, if pol.fast { "off" } else { "on" }),
         Msg::ToggleDu => app.prefs.set(DU, if pol.du { "off" } else { "on" }),
         Msg::ToggleGhost => app.prefs.set(GHOST, if pol.flash_promote { "off" } else { "on" }),
+        Msg::ToggleDirect => app.prefs.set(DIRECT, if pol.direct { "off" } else { "on" }),
+        Msg::ToggleGreys => app.prefs.set(GREYS, if quick_greys(&app.prefs) { "off" } else { "on" }),
     }
     let pol = policy(&app.prefs);
     app.set_refresh_policy(pol);
@@ -254,6 +272,40 @@ mod tests {
         let n = r.mark();
         r.send(AppMsg::PagePrev);
         assert!(r.since(n).iter().all(|f| f.waveform != Waveform::Fast));
+    }
+
+    /// A new screen is on the panel in the fast mode, then in greys; and once it stands
+    /// the next page of its list is made ready without anything changing.
+    #[test]
+    fn a_new_screen_is_fast_then_cleaned_and_the_next_page_is_made_ready() {
+        use crate::app::{Screen, Tab};
+        let mut r = rig("eink-screen");
+        let n = r.mark();
+        r.send(AppMsg::Tab(Tab::Library));
+        assert_eq!(r.app.screen, Screen::Root(Tab::Library));
+        let rs = r.since(n);
+        assert!(!rs.is_empty() && rs.iter().all(|f| f.waveform == Waveform::Fast), "{rs:?}");
+        let (page, pages, held) = (r.app.page, r.app.pages, r.app.covers.borrow().len());
+        assert!(pages > 1);
+        r.settle();
+        cleaned(&r, n);
+        assert!(r.app.covers.borrow().len() > held, "the next page's covers were not made ready");
+        assert_eq!((r.app.page, r.app.pages), (page, pages));
+        // Turning to it draws what was made ready: nothing more is decoded.
+        let held = r.app.covers.borrow().len();
+        r.send(AppMsg::PageNext);
+        assert_eq!((r.app.page, r.app.covers.borrow().len()), (page + 1, held));
+    }
+
+    #[test]
+    fn direct_and_quick_greys_settings() {
+        let mut r = rig("eink-direct");
+        assert!(policy(&r.app.prefs).direct && !quick_greys(&r.app.prefs));
+        r.send(AppMsg::Eink(Msg::ToggleDirect));
+        r.send(AppMsg::Eink(Msg::ToggleGreys));
+        assert!(!policy(&r.app.prefs).direct && quick_greys(&r.app.prefs));
+        r.send(AppMsg::Eink(Msg::ToggleGreys));
+        assert!(!quick_greys(&r.app.prefs));
     }
 
     #[test]

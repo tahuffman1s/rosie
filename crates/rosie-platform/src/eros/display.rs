@@ -23,6 +23,8 @@ pub struct ErosDisplay {
     first: bool,
     /// The kernel refused waveform 8 (EINVAL): no Fast for the rest of the process.
     no_fast: bool,
+    /// `Waveform::Gl16` goes out as the panel's own GL16 ([`Display::quick_greys`]).
+    gl16: bool,
     /// The kernel refused waveform 9 (EINVAL): no Direct for the rest of the process.
     no_direct: bool,
     /// The last INFO answer and when it was read.
@@ -98,6 +100,7 @@ impl ErosDisplay {
             marker: 0,
             first: true,
             no_fast: false,
+            gl16: false,
             no_direct: false,
             info: Some((info, Instant::now())),
             game: false,
@@ -225,15 +228,24 @@ impl ErosDisplay {
 
     fn send(&mut self, mut req: UpdateReq) -> io::Result<()> {
         req.marker = self.next_marker();
-        if self.game && !self.no_turn {
+        // A game's picture changes its mind all the time, and so does what the two-level
+        // modes show outside one (a pressed button let go, the next page asked for before
+        // this one has arrived): those pixels turn round instead of making the update wait.
+        let two_level = req.waveform == ioctl::WF_FAST || req.waveform == ioctl::WF_DIRECT;
+        if (self.game || two_level) && !self.no_turn {
             req.flags |= ioctl::UPD_TURN;
         }
         match self.io.update(&req) {
             // A kernel before the flag: the same update without it, from now on.
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) && req.flags & ioctl::UPD_TURN != 0 => {
-                self.no_turn = true;
                 req.flags &= !ioctl::UPD_TURN;
-                self.send_plain(req)
+                let r = self.send_plain(req);
+                // Taken without the flag: it was the flag the kernel does not know. Refused
+                // again: it was something else (the waveform), and the flag is tried again.
+                if !matches!(&r, Err(e) if e.raw_os_error() == Some(libc::EINVAL)) {
+                    self.no_turn = true;
+                }
+                r
             }
             r => self.busy(r, req),
         }
@@ -350,7 +362,7 @@ impl Display for ErosDisplay {
                 y: p.y as u32,
                 width: p.w,
                 height: p.h,
-                waveform: waveform_id(rf.waveform),
+                waveform: if rf.waveform == Waveform::Gl16 && self.gl16 { ioctl::WF_GL16 } else { waveform_id(rf.waveform) },
                 flags: if rf.full { ioctl::UPD_FULL } else { 0 },
                 marker: 0,
                 reserved: 0,
@@ -372,6 +384,9 @@ impl Display for ErosDisplay {
             direct: self.direct_ok(),
             temperature: info.map(|i| i.temperature),
         }
+    }
+    fn quick_greys(&mut self, on: bool) {
+        self.gl16 = on;
     }
     fn game_mode(&mut self, on: bool) {
         let Some(file) = self.warm_file() else {
@@ -656,11 +671,13 @@ mod tests {
         let before = updates(&f).len();
         f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
         let u = updates(&f);
-        assert_eq!((u[before].waveform, u[before + 1].waveform), (ioctl::WF_DIRECT, ioctl::WF_FAST));
-        assert_eq!((u[before].x, u[before].width), (u[before + 1].x, u[before + 1].width));
+        // With the turn flag, without it, then as Fast.
+        assert_eq!((u[before].waveform, u[before + 1].waveform, u[before + 2].waveform), (ioctl::WF_DIRECT, ioctl::WF_DIRECT, ioctl::WF_FAST));
+        assert_eq!((u[before].x, u[before].width), (u[before + 2].x, u[before + 2].width));
+        assert_eq!(u[before + 2].flags, ioctl::UPD_TURN, "the flag itself was not what was refused");
         assert!(!f.d.caps().direct);
         f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
-        assert_eq!(updates(&f).len(), before + 3);
+        assert_eq!(updates(&f).len(), before + 4);
         assert_eq!(updates(&f).last().unwrap().waveform, ioctl::WF_FAST);
         // Without Fast there is no Direct either: the Fast fallback.
         let mut f = fix_direct(0, false, 21);
@@ -668,6 +685,24 @@ mod tests {
         assert!(!f.d.caps().direct);
         f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
         assert_eq!(updates(&f).last().unwrap().waveform, ioctl::WF_DU);
+    }
+
+    #[test]
+    fn two_level_updates_turn_pixels_round_and_greys_are_as_asked() {
+        let mut f = fix_direct(42, false, 21);
+        let p = vec![0u8; 825 * 1200];
+        let r = Rect::new(0, 0, 8, 8);
+        f.d.present(&frame(&p), &[]).unwrap();
+        f.d.present(&frame(&p), &[rf(r, Waveform::Fast, false), rf(r, Waveform::Direct, false), rf(r, Waveform::Gl16, false), rf(r, Waveform::Du, false)]).unwrap();
+        let u = updates(&f);
+        let n = u.len();
+        assert_eq!([u[n - 4].flags, u[n - 3].flags, u[n - 2].flags, u[n - 1].flags], [ioctl::UPD_TURN, ioctl::UPD_TURN, 0, 0]);
+        // Gl16 is the flashing mode's partial update, until quick greys are asked for.
+        assert_eq!(u[n - 2].waveform, ioctl::WF_GC16);
+        f.d.quick_greys(true);
+        f.d.present(&frame(&p), &[rf(r, Waveform::Gl16, false), rf(r, Waveform::Gc16, false)]).unwrap();
+        let u = updates(&f);
+        assert_eq!((u[u.len() - 2].waveform, u[u.len() - 1].waveform), (ioctl::WF_GL16, ioctl::WF_GC16));
     }
 
     #[test]
@@ -688,16 +723,18 @@ mod tests {
         f.d.present(&frame(&p), &[]).unwrap();
         fast_req(&mut f, &p);
         let u = updates(&f);
-        assert_eq!(u.len(), 4);
-        assert_eq!((u[2].waveform, u[3].waveform), (8, ioctl::WF_GC16));
-        assert_eq!((u[2].x, u[2].y, u[2].width, u[2].height), (u[3].x, u[3].y, u[3].width, u[3].height));
-        assert_eq!(u[3].flags, 0);
+        // Asked with the turn flag, then without it (it might have been the flag), then the fallback.
+        assert_eq!(u.len(), 5);
+        assert_eq!((u[2].waveform, u[2].flags, u[3].waveform, u[3].flags), (8, ioctl::UPD_TURN, 8, 0));
+        assert_eq!(u[4].waveform, ioctl::WF_GC16);
+        assert_eq!((u[2].x, u[2].y, u[2].width, u[2].height), (u[4].x, u[4].y, u[4].width, u[4].height));
+        assert_eq!(u[4].flags, 0);
         assert!(!f.d.caps().fast);
         // later Fast goes straight to the fallback
         fast_req(&mut f, &p);
         let u = updates(&f);
-        assert_eq!(u.len(), 5);
-        assert_eq!(u[4].waveform, ioctl::WF_GC16);
+        assert_eq!(u.len(), 6);
+        assert_eq!(u[5].waveform, ioctl::WF_GC16);
         // a black-and-white rect falls back to DU
         let bw: Vec<u8> = (0..W * H).map(|i| if i % 3 == 0 { 0 } else { 255 }).collect();
         fast_req(&mut f, &bw);

@@ -222,6 +222,8 @@ pub struct App {
     rec: Recognizer,
     tree: Option<El<Msg>>,
     pressed: Option<Rect>,
+    /// The screen was drawn since the next page's pictures were last made ready (`warm_next_page`).
+    warm_due: bool,
 
     pub screen: Screen,
     stack: Vec<(Screen, usize)>,
@@ -326,6 +328,7 @@ impl App {
             rec: Recognizer::new(),
             tree: None,
             pressed: None,
+            warm_due: false,
             screen: Screen::Root(Tab::Home),
             stack: Vec::new(),
             page: 0,
@@ -939,6 +942,8 @@ impl App {
         self.want_covers();
         let caps = p.display.caps();
         self.planner.set_panel(caps.fast, caps.temperature);
+        self.planner.set_direct(caps.direct);
+        p.display.quick_greys(crate::eink::quick_greys(&self.prefs));
         let plan = self.planner.plan_at(&self.shown, &c.pixels, change, self.now_ms());
         crate::eink::log("redraw", self.planner.decisions());
         if !plan.is_empty() {
@@ -948,7 +953,34 @@ impl App {
         self.canvas = c;
         self.tree = Some(tree);
         self.pressed = None;
+        self.warm_due = true;
         self.reoverlay(p)
+    }
+
+    /// While nothing is asked for: the next page of the list on the screen is laid out and
+    /// drawn once into nothing, so that its covers and icons are decoded and its text is
+    /// measured when the page is turned to. Nothing on the panel or in the app changes.
+    pub(crate) fn warm_next_page(&mut self) {
+        if !std::mem::take(&mut self.warm_due) {
+            return;
+        }
+        // Only the lists of books and apps: their pages are built from the app's state
+        // alone. (Other screens keep things between two drawings that this would disturb.)
+        let list = matches!(
+            self.screen,
+            Screen::Root(Tab::Library | Tab::Apps) | Screen::Author(_) | Screen::SeriesBooks(_) | Screen::CollectionBooks(_) | Screen::Folder(_)
+        );
+        if self.overnight.headless || !list || self.sort_open || self.shelf.any() || self.page + 1 >= self.pages {
+            return;
+        }
+        let keep = (self.page, self.paged.get());
+        self.page += 1;
+        let mut tree = self.view();
+        let mut c = Canvas::new(self.canvas.width, self.canvas.height);
+        widget::render(&mut tree, &mut self.text, &mut c);
+        self.page = keep.0;
+        self.paged.set(keep.1);
+        self.want_covers();
     }
 
     /// Draws the mouse cursor over what the panel shows (never into `canvas`, so screenshots
@@ -975,6 +1007,8 @@ impl App {
         let change = if to.is_some() { Change::Drag } else { Change::Content };
         let caps = p.display.caps();
         self.planner.set_panel(caps.fast, caps.temperature);
+        self.planner.set_direct(caps.direct);
+        p.display.quick_greys(crate::eink::quick_greys(&self.prefs));
         let plan = self.planner.plan_rects_at(&rects, &c.pixels, change, self.now_ms());
         crate::eink::log("cursor", self.planner.decisions());
         if !plan.is_empty() {
@@ -1259,7 +1293,11 @@ impl App {
             }
             // Fast-mode areas whose activity stopped get their quality update.
             any |= crate::pointer::tick(self, p)?;
-            any |= crate::eink::tick(self, p)?;
+            if crate::eink::tick(self, p)? {
+                any = true;
+                // The screen stands, in its greys: time for what is likely asked next.
+                self.warm_next_page();
+            }
             return Ok(any);
         }
         // Any input restarts the auto-sleep countdown.

@@ -65,6 +65,8 @@ pub const TABLE: &[Item] = &[
     Item { name: "Screen speed", section: "Screen", keywords: "refresh speed quality balanced waveform e-ink fast", root: true, target: || AppMsg::Eink(crate::eink::Msg::CycleBias) },
     Item { name: "Fast mode", section: "Screen", keywords: "refresh fast typing keyboard e-ink black white", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleFast) },
     Item { name: "Black/white mode", section: "Screen", keywords: "refresh du black white e-ink", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleDu) },
+    Item { name: "Direct mode", section: "Screen", keywords: "refresh direct drive fast quick e-ink speed", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleDirect) },
+    Item { name: "Quick greys", section: "Screen", keywords: "refresh grey gray gl16 speed shadows ghosting e-ink", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleGreys) },
     Item { name: "Auto clear ghosting", section: "Screen", keywords: "refresh ghosting flash automatic e-ink", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleGhost) },
     Item { name: "Boot logo", section: "Sleep & power", keywords: "startup image splash picture", root: true, target: || open(Page::Images(Kind::Logo)) },
     Item { name: "Sleep image", section: "Sleep & power", keywords: "standby screensaver picture cover", root: true, target: || open(Page::Images(Kind::Sleep)) },

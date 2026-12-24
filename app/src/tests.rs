@@ -152,6 +152,11 @@ fn is_full_grey(r: &rosie_platform::Refresh) -> bool {
     r.rect == FULL && matches!(r.waveform, Waveform::Gl16 | Waveform::Gc16)
 }
 
+/// A new screen: at once in the fast mode (what changed of it), or one full flash.
+fn is_navigation(rs: &[rosie_platform::Refresh]) -> bool {
+    !rs.is_empty() && (rs.iter().all(|r| r.waveform == Waveform::Fast) || (rs.len() == 1 && rs[0].rect == FULL && rs[0].waveform == Waveform::Gc16))
+}
+
 #[test]
 fn flow() {
     let mut r = Rig::new();
@@ -161,11 +166,13 @@ fn flow() {
     assert_eq!(r.app.screen, Screen::Root(Tab::Home));
     assert!(r.st.borrow().screen.iter().any(|&v| v == 0), "something was drawn");
 
-    // Library tab.
+    // Library tab: the new screen in the fast mode, then (settled) in greys.
+    let n = r.refreshes();
     r.tap(309, 1150);
     assert_eq!(r.app.screen, Screen::Root(Tab::Library));
     assert_eq!(r.app.view, View::Books);
-    assert!(is_full_grey(&r.last()));
+    let nav: Vec<_> = r.st.borrow().refreshes[n..].iter().filter(|f| f.rect.h > 100).copied().collect();
+    assert!(is_navigation(&nav), "{nav:?}");
 
     // Swipe left: page 2.
     assert_eq!(r.app.page, 0);
@@ -323,12 +330,12 @@ fn every_tenth_screen_change_is_gc16() {
         r.app.update(Msg::Tab(tab));
         r.app.redraw(&mut r.p, Change::Screen).unwrap();
         screens += 1;
-        assert_eq!(r.refreshes(), n + 1);
-        let got = r.last();
+        let got = r.st.borrow().refreshes[n..].to_vec();
         if screens % 10 == 0 {
-            assert_eq!((got.waveform, got.full), (Waveform::Gc16, true), "screen {screens}");
+            assert_eq!((got.len(), got[0].waveform, got[0].full), (1, Waveform::Gc16, true), "screen {screens}");
         } else {
-            assert_eq!((got.waveform, got.full), (Waveform::Gl16, false), "screen {screens}");
+            // At once in the fast mode; its greys follow when it stands still.
+            assert!(got.iter().any(|f| f.waveform == Waveform::Fast) && got.iter().all(|f| !f.full), "screen {screens}: {got:?}");
         }
     }
 }

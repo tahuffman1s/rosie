@@ -30,6 +30,8 @@
 //! |    | piggybacked on a plan call when due)   | Gc16 partial if bias Quality or tile ghost > 40     |                 |
 //! | 6  | `Status`                               | quiet, gap 0, never full, never promotes            | status          |
 //! | 7  | `Image`                                | Gc16 partial on its rects (gap 16), ghost -> 0      | image           |
+//! | 8  | `Screen`, fast ok, bias not Quality,   | Fast per changed rect (gap 16), cleaned like any    | navigate        |
+//! |    | not the first screen, not promoted     | other; not counted as ghost twice                   |                 |
 //! | 8  | `Book`/`Screen`                        | Gl16 over the screen, unless promoted to Gc16 full: | ghost-budget    |
 //! |    |                                        | (a) `flash_promote` and mean ghost >= budget        |                 |
 //! |    |                                        |     (Speed 14, Balanced 10, Quality 6), or         | user-count      |
@@ -39,6 +41,9 @@
 //! |    |                                        | and no promotion it is Gc16 partial                 |                 |
 //! | 9  | `Content` otherwise                    | merge gap 16; > 60 % of screen: Gl16 screen         | large           |
 //! |    |                                        | else quiet per rect                                 | bilevel/grey    |
+//!
+//! Wherever `Fast` is named, `Direct` is emitted while the panel has it (`set_direct`) and
+//! `policy.direct` is on.
 //!
 //! Ghost units (per covered tile): Gl16 +1, Du +1, A2 +1, Fast +2, cleanup Gl16 +1; image-like
 //! content doubles it. Gc16 (full or partial) sets covered tiles to 0.
@@ -103,11 +108,13 @@ pub struct Policy {
     pub fast: bool,
     pub du: bool,
     pub flash_promote: bool,
+    /// Where the panel has a direct mode, what would go out as `Fast` goes out as `Direct`.
+    pub direct: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { bias: Bias::Balanced, fast: true, du: true, flash_promote: true }
+        Policy { bias: Bias::Balanced, fast: true, du: true, flash_promote: true, direct: true }
     }
 }
 
@@ -134,10 +141,13 @@ pub struct Planner {
     full_every_screens: u32,
     full_every_pages: u32,
     screens: u32,
+    /// No screen has been planned yet: the first one is drawn whole, in greys.
+    first_screen: bool,
     pages: u32,
     forced: bool,
     policy: Policy,
     fast_available: bool,
+    direct_available: bool,
     temperature: Option<i32>,
     tiles_x: u32,
     tiles_y: u32,
@@ -162,10 +172,12 @@ impl Planner {
             full_every_screens: 10,
             full_every_pages: 8,
             screens: 0,
+            first_screen: true,
             pages: 0,
             forced: false,
             policy: Policy::default(),
             fast_available: false,
+            direct_available: false,
             temperature: None,
             tiles_x,
             tiles_y,
@@ -189,6 +201,12 @@ impl Planner {
     pub fn set_panel(&mut self, fast_available: bool, temperature: Option<i32>) {
         self.fast_available = fast_available;
         self.temperature = temperature;
+    }
+
+    /// Whether the panel has its direct mode now (it can come and go: `DisplayCaps::direct`).
+    /// While it does and the policy allows it, every `Fast` decision is emitted as `Direct`.
+    pub fn set_direct(&mut self, available: bool) {
+        self.direct_available = available;
     }
 
     /// The screen has another size (the UI was turned by a quarter turn): the tiles start
@@ -284,10 +302,19 @@ impl Planner {
             }
             Change::Screen => {
                 self.screens += 1;
+                let first = core::mem::take(&mut self.first_screen);
                 if self.full_every_screens > 0 && self.screens >= self.full_every_screens {
                     self.full(&mut out, "user-count");
                 } else if self.over_budget() {
                     self.full(&mut out, "ghost-budget");
+                } else if !first && self.fast_ok() && self.policy.bias != Bias::Quality {
+                    // (The first screen after a start is drawn whole, in greys.)
+                    // The new screen is seen at once in two levels and drawn in greys when
+                    // nothing more is asked for: a quality update of the whole screen takes
+                    // well over a second, and the next tap would wait for it.
+                    for rect in merge_rects(clipped, 16) {
+                        self.emit(&mut out, rect, self.quick(), false, "navigate", 0);
+                    }
                 } else {
                     self.emit(&mut out, screen, Waveform::Gl16, false, "navigate", 1);
                 }
@@ -309,7 +336,7 @@ impl Planner {
             Change::Pressed => {
                 for rect in merge_rects(clipped, 0) {
                     if self.fast_ok() {
-                        self.emit(&mut out, rect, Waveform::Fast, false, "pressed", 1);
+                        self.emit(&mut out, rect, self.quick(), false, "pressed", 1);
                     } else {
                         self.emit(&mut out, rect, Waveform::A2, false, "fast-off", 1);
                     }
@@ -334,8 +361,11 @@ impl Planner {
                     if self.area_pct(&merged) >= 40 && change != Change::Scroll {
                         self.emit(&mut out, screen, Waveform::Gl16, false, "large", 1);
                     } else {
+                        // A whole page seen for a moment in two levels leaves no more
+                        // behind than its clean-up does: it is not counted twice.
+                        let weight = if self.area_pct(&merged) >= 40 { 0 } else { 1 };
                         for rect in merged {
-                            self.emit(&mut out, rect, Waveform::Fast, false, reason, 1);
+                            self.emit(&mut out, rect, self.quick(), false, reason, weight);
                         }
                     }
                 } else {
@@ -364,6 +394,16 @@ impl Planner {
 
     fn fast_ok(&self) -> bool {
         self.policy.fast && self.fast_available
+    }
+
+    /// The two-level mode for what must be seen at once: the direct one where the panel
+    /// has it, else the fast one.
+    fn quick(&self) -> Waveform {
+        if self.policy.direct && self.direct_available {
+            Waveform::Direct
+        } else {
+            Waveform::Fast
+        }
     }
 
     fn idle_delay(&self) -> u64 {
@@ -401,11 +441,11 @@ impl Planner {
         for rect in merged {
             let pct = self.area_pct(&[rect]);
             if self.fast_ok() && pct < 40 && self.any_tile(&rect, |t| t.fast) {
-                self.emit(out, rect, Waveform::Fast, false, "hysteresis", 1);
+                self.emit(out, rect, self.quick(), false, "hysteresis", 1);
                 continue;
             }
             if self.fast_ok() && pct < 15 && self.burst(&rect) {
-                self.emit(out, rect, Waveform::Fast, false, "burst", 1);
+                self.emit(out, rect, self.quick(), false, "burst", 1);
                 continue;
             }
             let (wf, image) = self.quiet(next, &rect);
@@ -796,6 +836,57 @@ mod tests {
     }
     fn is_fast(r: &Refresh) -> bool {
         r.waveform == Waveform::Fast
+    }
+
+    #[test]
+    fn a_new_screen_is_fast_then_cleaned_and_flashes_no_sooner() {
+        let mut p = pl();
+        let img = blank();
+        let all = Rect::new(0, 0, W, H);
+        // The first screen after a start is one grey update of the whole screen.
+        let out = p.plan_rects_at(&[all], &img, Change::Screen, 0);
+        assert_eq!((out.len(), out[0].waveform, out[0].rect), (1, Waveform::Gl16, all));
+        // Ten screens in a row: each at once in the fast mode, cleaned when it stands.
+        let mut promoted = 0;
+        for i in 1..11u64 {
+            let out = p.plan_rects_at(&[all], &img, Change::Screen, i * 5000);
+            if is_promo(&out) {
+                promoted += 1;
+                continue;
+            }
+            assert!(!out.is_empty() && out.iter().all(is_fast), "{out:?}");
+            let c = p.tick(i * 5000 + 600, &img);
+            assert!(!c.is_empty() && c.iter().all(|r| !is_fast(r)) && !p.cleanup_pending());
+        }
+        // The ghost budget fills as it did when every screen was one grey update.
+        let mut q = pl();
+        q.set_policy(Policy { fast: false, ..Policy::default() });
+        q.plan_rects_at(&[all], &img, Change::Screen, 0);
+        let slow = (1..11u64).filter(|i| is_promo(&q.plan_rects_at(&[all], &img, Change::Screen, i * 5000))).count();
+        assert_eq!(promoted, slow);
+        // Quality: greys at once, as before.
+        let mut q = pl();
+        q.set_policy(Policy { bias: Bias::Quality, ..Policy::default() });
+        assert_eq!(q.plan_rects_at(&[all], &img, Change::Screen, 0)[0].waveform, Waveform::Gl16);
+    }
+
+    #[test]
+    fn what_is_fast_goes_direct_where_the_panel_has_it() {
+        let mut p = pl();
+        let img = blank();
+        p.set_direct(true);
+        let out = p.plan_rects_at(&[FIELD], &img, Change::Pressed, 0);
+        assert_eq!(out[0].waveform, Waveform::Direct);
+        assert!(p.cleanup_pending());
+        let c = p.tick(1000, &img);
+        assert!(c.iter().all(|r| r.waveform == Waveform::Gl16) && !p.cleanup_pending());
+        // Not with the setting off, and not when the panel has lost the mode.
+        p.set_policy(Policy { direct: false, ..Policy::default() });
+        assert!(is_fast(&p.plan_rects_at(&[FIELD], &img, Change::Pressed, 2000)[0]));
+        p.set_policy(Policy::default());
+        p.set_direct(false);
+        let out = p.plan_rects_at(&[FIELD], &img, Change::Pressed, 3000);
+        assert!(out.iter().any(is_fast) && out.iter().all(|r| r.waveform != Waveform::Direct));
     }
     fn is_promo(o: &[Refresh]) -> bool {
         o.len() == 1 && o[0].waveform == Waveform::Gc16 && o[0].full
