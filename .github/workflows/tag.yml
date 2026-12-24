@@ -1,6 +1,6 @@
 # A push to main whose workspace version (Cargo.toml) has no tag vX.Y.Z yet gets that tag
 # here, and the release workflow is started on it: releasing = raising the version and
-# pushing to main. The release notes are the message of that commit.
+# pushing to main. The release notes are the message of the commit that raised the version.
 # Tags pushed with GITHUB_TOKEN start no workflows, but a workflow_dispatch sent with it does.
 name: tag
 

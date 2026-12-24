@@ -115,8 +115,11 @@ jobs:
           rev=$(git rev-parse HEAD)
           out=$RUNNER_TEMP/release
           mkdir -p "$out"
-          # Release notes: the message of the tagged commit.
-          { echo "Rosie $VERSION"; echo; git log -1 --format=%b; } > "$RUNNER_TEMP/notes.md"
+          # Release notes: the message of the commit that set this version (the newest one
+          # that changed a version line of Cargo.toml), which need not be the tagged one.
+          git fetch -q --unshallow origin 2>/dev/null || true
+          noted=$(git log -1 --format=%H -G'^version = "' -- Cargo.toml)
+          { echo "Rosie $VERSION"; echo; git log -1 --format=%b "${noted:-HEAD}"; } > "$RUNNER_TEMP/notes.md"
           cargo run --release --locked -q -p rosie-update --example rosie-package -- \
             --bin "target/$TARGET/release/rosie" --version "$VERSION" --rev "$rev" \
             --gz-url "https://github.com/$REPO/releases/download/v$VERSION/rosie-$VERSION-armv7.gz" \
