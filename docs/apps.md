@@ -273,6 +273,11 @@ menus too: it costs battery).
   for them (`Display::game_mode`, eros `EROS_UPD_TURN`; on a system without it the same
   pictures arrive later), the panel stays powered between updates, and `present` answers
   `WouldBlock` rather than wait when the driver has its 64 updates in flight.
+- Where the panel has a direct mode (`DisplayCaps::direct`; eros `EROS_WF_DIRECT`), the
+  quick mode is `Waveform::Direct` by itself: each pixel is driven straight to its side, so
+  it is seen to move at once and is there in half the time. Where the panel has none (an
+  older system, a cold panel, the driver's `direct` setting at 0) the same requests are
+  shown as `Waveform::Fast`; a program does nothing for either. Not yet run on the device.
 - While anything moves, nothing is cleaned and nothing flashes: a clean-up in the middle of
   play is a shimmer, and a pixel on its way to a grey cannot follow the game. When the whole
   picture has stood still for `still_ms` (1000), what was drawn quick is drawn once in clean

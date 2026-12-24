@@ -525,7 +525,8 @@ impl Planner {
         self.decisions.push(Decision { rect, waveform: wf, full, reason });
         let (x0, y0, x1, y1) = self.tile_span(&rect);
         let now1 = self.now + 1;
-        let cleans = wf != Waveform::Fast && wf != Waveform::A2;
+        let two_level = matches!(wf, Waveform::Fast | Waveform::Direct);
+        let cleans = !two_level && wf != Waveform::A2;
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let covered = {
@@ -535,10 +536,10 @@ impl Planner {
                 let t = &mut self.tiles[(y * self.tiles_x + x) as usize];
                 match wf {
                     Waveform::Gc16 | Waveform::Init => t.ghost = 0,
-                    Waveform::Fast => t.ghost = t.ghost.saturating_add(2 * weight),
+                    Waveform::Fast | Waveform::Direct => t.ghost = t.ghost.saturating_add(2 * weight),
                     _ => t.ghost = t.ghost.saturating_add(weight),
                 }
-                if wf == Waveform::Fast {
+                if two_level {
                     t.fast = true;
                 } else if cleans && covered {
                     t.fast = false;
@@ -548,7 +549,7 @@ impl Planner {
                 }
             }
         }
-        if wf == Waveform::Fast {
+        if two_level {
             self.deadline = Some(self.now + self.idle_delay());
         } else if self.deadline.is_some() && !self.tiles.iter().any(|t| t.fast) {
             self.deadline = None;

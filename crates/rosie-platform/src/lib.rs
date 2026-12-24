@@ -87,6 +87,13 @@ pub enum Waveform {
     /// else white). The area must later get a quality (non-Fast) refresh; the planner
     /// schedules that.
     Fast,
+    /// Direct two-level mode, for moving pictures: as `Fast`, but each pixel is driven
+    /// straight to its side, so it is seen to move at once and is there in half the time
+    /// (eros driver: `EROS_WF_DIRECT`). The driver keeps count of what a pixel is owed for
+    /// it and pays it when the pixel turns back or is cleaned, so the area must later get
+    /// a quality refresh, as after `Fast`. Where the panel has no such mode
+    /// ([`DisplayCaps::direct`]) it is shown as `Fast`.
+    Direct,
 }
 
 /// One area to show, and how.
@@ -146,6 +153,10 @@ pub trait Display {
 pub struct DisplayCaps {
     /// `Waveform::Fast` is available.
     pub fast: bool,
+    /// `Waveform::Direct` is available (else it is shown as `Fast`). It can come and go
+    /// while a program runs: the panel has it only when warm enough and when the
+    /// driver's `direct` setting allows it.
+    pub direct: bool,
     /// Panel temperature in degrees C at the last measurement, when known.
     pub temperature: Option<i32>,
 }

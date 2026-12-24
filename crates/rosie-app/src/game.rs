@@ -339,9 +339,17 @@ impl GameScreen {
         let tile = tile.max(8);
         let d = &mut cx.platform_mut().display;
         d.game_mode(true);
-        let quick = opts.quick.unwrap_or(if d.caps().fast { Waveform::Fast } else { Waveform::A2 });
+        // Direct where the panel has it now; the display shows it as Fast when it has not.
+        let caps = d.caps();
+        let quick = opts.quick.unwrap_or(if caps.direct {
+            Waveform::Direct
+        } else if caps.fast {
+            Waveform::Fast
+        } else {
+            Waveform::A2
+        });
         let (cols, rows) = (area.w.div_ceil(tile) as usize, area.h.div_ceil(tile) as usize);
-        let leave = if matches!(quick, Waveform::A2 | Waveform::Fast) { Waveform::Du } else { quick };
+        let leave = if matches!(quick, Waveform::A2 | Waveform::Fast | Waveform::Direct) { Waveform::Du } else { quick };
         GameScreen { tiles: Tiles::new(cols, rows, opts), area, tile, quick, leave }
     }
 

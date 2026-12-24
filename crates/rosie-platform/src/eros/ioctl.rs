@@ -14,6 +14,8 @@ pub const WF_A2: u32 = 6;
 pub const WF_DU4: u32 = 7;
 /// Fast two-level mode (threshold at 128); `Info::frames[8] > 0` when available.
 pub const WF_FAST: u32 = 8;
+/// Direct two-level mode; `Info::frames[9] > 0` when available (else played as Fast).
+pub const WF_DIRECT: u32 = 9;
 pub const WF_AUTO: u32 = 0xff;
 
 pub const UPD_FULL: u32 = 0x01;
@@ -176,6 +178,10 @@ pub struct RecordingIoctl {
     pub reject_turn: Rc<Cell<bool>>,
     /// What `info` reports as `frames[8]`.
     pub fast_frames: Rc<Cell<u32>>,
+    /// What `info` reports as `frames[9]`.
+    pub direct_frames: Rc<Cell<u32>>,
+    /// Updates with waveform 9 fail with EINVAL while set (a kernel before the mode).
+    pub reject_direct: Rc<Cell<bool>>,
     /// What `info` reports as `temperature`.
     pub temperature: Rc<Cell<i32>>,
 }
@@ -188,6 +194,8 @@ impl RecordingIoctl {
             reject_fast: Rc::new(Cell::new(false)),
             reject_turn: Rc::new(Cell::new(false)),
             fast_frames: Rc::new(Cell::new(0)),
+            direct_frames: Rc::new(Cell::new(0)),
+            reject_direct: Rc::new(Cell::new(false)),
             temperature: Rc::new(Cell::new(22)),
         }
     }
@@ -217,6 +225,9 @@ impl EinkIoctl for RecordingIoctl {
         if req.waveform == WF_FAST && self.reject_fast.get() {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
+        if req.waveform == WF_DIRECT && self.reject_direct.get() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         Ok(())
     }
     fn wait(&mut self, marker: u32, timeout_ms: u32) -> io::Result<()> {
@@ -227,6 +238,7 @@ impl EinkIoctl for RecordingIoctl {
         self.calls.borrow_mut().push(Call::Info);
         let mut i = Info { width: 1200, height: 825, temperature: self.temperature.get(), ..Info::default() };
         i.frames[8] = self.fast_frames.get();
+        i.frames[9] = self.direct_frames.get();
         Ok(i)
     }
     fn line_length(&mut self) -> io::Result<u32> {

@@ -23,6 +23,8 @@ pub struct ErosDisplay {
     first: bool,
     /// The kernel refused waveform 8 (EINVAL): no Fast for the rest of the process.
     no_fast: bool,
+    /// The kernel refused waveform 9 (EINVAL): no Direct for the rest of the process.
+    no_direct: bool,
     /// The last INFO answer and when it was read.
     info: Option<(ioctl::Info, Instant)>,
     /// [`Display::game_mode`] is on.
@@ -96,6 +98,7 @@ impl ErosDisplay {
             marker: 0,
             first: true,
             no_fast: false,
+            no_direct: false,
             info: Some((info, Instant::now())),
             game: false,
             no_turn: false,
@@ -175,6 +178,28 @@ impl ErosDisplay {
 
     fn fast_ok(&self) -> bool {
         !self.no_fast && self.info.is_some_and(|(i, _)| i.frames[8] > 0)
+    }
+
+    fn direct_ok(&self) -> bool {
+        !self.no_direct && self.fast_ok() && self.info.is_some_and(|(i, _)| i.frames[9] > 0)
+    }
+
+    /// A Direct request: waveform 9 when the panel has it now, else the same as Fast. An
+    /// EINVAL (a kernel before the mode) turns Direct off for good and the same rect is
+    /// resent as Fast.
+    fn send_direct(&mut self, mut req: UpdateReq, bilevel: bool) -> io::Result<()> {
+        self.read_info(false);
+        if self.direct_ok() {
+            match self.send(req) {
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    self.no_direct = true;
+                    self.read_info(true);
+                }
+                r => return r,
+            }
+        }
+        req.waveform = ioctl::WF_FAST;
+        self.send_fast(req, bilevel)
     }
 
     /// A Fast request: waveform 8 when the panel has it, else DU (all pixels black or
@@ -263,6 +288,7 @@ fn waveform_id(w: Waveform) -> u32 {
         Waveform::A2 => ioctl::WF_A2,
         Waveform::Du4 => ioctl::WF_DU4,
         Waveform::Fast => ioctl::WF_FAST,
+        Waveform::Direct => ioctl::WF_DIRECT,
     }
 }
 
@@ -331,6 +357,8 @@ impl Display for ErosDisplay {
             };
             if rf.waveform == Waveform::Fast {
                 self.send_fast(req, bilevel)?;
+            } else if rf.waveform == Waveform::Direct {
+                self.send_direct(req, bilevel)?;
             } else {
                 self.send(req)?;
             }
@@ -341,6 +369,7 @@ impl Display for ErosDisplay {
         let info = self.read_info(false);
         DisplayCaps {
             fast: self.fast_ok(),
+            direct: self.direct_ok(),
             temperature: info.map(|i| i.temperature),
         }
     }
@@ -400,6 +429,7 @@ mod tests {
         calls: Rc<RefCell<Vec<Call>>>,
         busy: Rc<Cell<u32>>,
         turn: Rc<Cell<bool>>,
+        reject_direct: Rc<Cell<bool>>,
     }
     impl Drop for Fix {
         fn drop(&mut self) {
@@ -412,6 +442,10 @@ mod tests {
     }
 
     fn fix_with(fast_frames: u32, reject_fast: bool) -> Fix {
+        fix_direct(fast_frames, reject_fast, 0)
+    }
+
+    fn fix_direct(fast_frames: u32, reject_fast: bool, direct_frames: u32) -> Fix {
         static N: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "rosie-fb-test-{}-{}",
@@ -423,11 +457,13 @@ mod tests {
         let rec = RecordingIoctl::new();
         rec.fast_frames.set(fast_frames);
         rec.reject_fast.set(reject_fast);
+        rec.direct_frames.set(direct_frames);
+        let reject_direct = rec.reject_direct.clone();
         let calls = rec.calls.clone();
         let busy = rec.busy.clone();
         let turn = rec.reject_turn.clone();
         let d = ErosDisplay::with_ioctl(f, Box::new(rec)).unwrap();
-        Fix { d, path, calls, busy, turn }
+        Fix { d, path, calls, busy, turn, reject_direct }
     }
 
     fn pattern() -> Vec<u8> {
@@ -599,6 +635,42 @@ mod tests {
     }
 
     #[test]
+    fn direct_sends_waveform_9_where_the_panel_has_it_and_fast_where_not() {
+        let r = Rect::new(0, 0, 8, 8);
+        let p = vec![0u8; 825 * 1200];
+        // No Direct in the panel (frames[9] 0): sent as Fast, and caps say so.
+        let mut f = fix_with(42, false);
+        f.d.present(&frame(&p), &[]).unwrap();
+        assert!(!f.d.caps().direct);
+        f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
+        assert_eq!(updates(&f).last().unwrap().waveform, ioctl::WF_FAST);
+        // The panel has it: waveform 9.
+        let mut f = fix_direct(42, false, 21);
+        f.d.present(&frame(&p), &[]).unwrap();
+        assert!(f.d.caps().direct && f.d.caps().fast);
+        f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
+        assert_eq!(updates(&f).last().unwrap().waveform, ioctl::WF_DIRECT);
+        // A kernel that reports the frames but refuses the mode: the same rect as Fast,
+        // and Direct is not asked for again.
+        f.reject_direct.set(true);
+        let before = updates(&f).len();
+        f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
+        let u = updates(&f);
+        assert_eq!((u[before].waveform, u[before + 1].waveform), (ioctl::WF_DIRECT, ioctl::WF_FAST));
+        assert_eq!((u[before].x, u[before].width), (u[before + 1].x, u[before + 1].width));
+        assert!(!f.d.caps().direct);
+        f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
+        assert_eq!(updates(&f).len(), before + 3);
+        assert_eq!(updates(&f).last().unwrap().waveform, ioctl::WF_FAST);
+        // Without Fast there is no Direct either: the Fast fallback.
+        let mut f = fix_direct(0, false, 21);
+        f.d.present(&frame(&p), &[]).unwrap();
+        assert!(!f.d.caps().direct);
+        f.d.present(&frame(&p), &[rf(r, Waveform::Direct, false)]).unwrap();
+        assert_eq!(updates(&f).last().unwrap().waveform, ioctl::WF_DU);
+    }
+
+    #[test]
     fn fast_sends_waveform_8() {
         let mut f = fix_with(5, false);
         let p = pattern();
@@ -646,9 +718,9 @@ mod tests {
     #[test]
     fn caps_reports_frames_and_temperature() {
         let mut f = fix_with(0, false);
-        assert_eq!(f.d.caps(), DisplayCaps { fast: false, temperature: Some(22) });
+        assert_eq!(f.d.caps(), DisplayCaps { fast: false, direct: false, temperature: Some(22) });
         let mut g = fix_with(3, false);
-        assert_eq!(g.d.caps(), DisplayCaps { fast: true, temperature: Some(22) });
+        assert_eq!(g.d.caps(), DisplayCaps { fast: true, direct: false, temperature: Some(22) });
         // INFO is cached: no further call within 10 s
         let n = g.calls.borrow().iter().filter(|c| **c == Call::Info).count();
         g.d.caps();

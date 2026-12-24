@@ -170,7 +170,7 @@ impl Display for SimDisplay {
             for y in a.y..a.bottom() {
                 let start = (y as u32 * s.width + a.x as u32) as usize;
                 let end = start + a.w as usize;
-                if r.waveform == crate::Waveform::Fast {
+                if matches!(r.waveform, crate::Waveform::Fast | crate::Waveform::Direct) {
                     for i in start..end {
                         s.screen[i] = if frame.pixels[i] < 128 { 0 } else { 255 };
                         s.fast[i] = true;
@@ -188,7 +188,7 @@ impl Display for SimDisplay {
         Ok(())
     }
     fn caps(&mut self) -> crate::DisplayCaps {
-        crate::DisplayCaps { fast: !self.0.borrow().fast_unavailable, temperature: Some(22) }
+        crate::DisplayCaps { fast: !self.0.borrow().fast_unavailable, direct: false, temperature: Some(22) }
     }
     fn game_mode(&mut self, on: bool) {
         self.0.borrow_mut().game = on;
@@ -911,7 +911,7 @@ mod tests {
     #[test]
     fn caps_follow_fast_unavailable() {
         let (mut p, st) = headless_in(&std::env::temp_dir().join("rosie-sim-test"));
-        assert_eq!(p.display.caps(), crate::DisplayCaps { fast: true, temperature: Some(22) });
+        assert_eq!(p.display.caps(), crate::DisplayCaps { fast: true, direct: false, temperature: Some(22) });
         st.borrow_mut().fast_unavailable = true;
         assert!(!p.display.caps().fast);
     }
