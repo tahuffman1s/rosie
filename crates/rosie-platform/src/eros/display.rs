@@ -37,10 +37,20 @@ pub struct ErosDisplay {
     sysfs: Option<PathBuf>,
     /// `keep_warm_ms` as it was before game mode raised it.
     warm_was: Option<String>,
+    /// While someone is using the interface the panel is kept powered longer after an
+    /// update, so that the next tap's feedback does not wait for it to power up: the last
+    /// two-level update (what taps, typing and new screens are shown with), and
+    /// `keep_warm_ms` as it was before it was raised for that.
+    touched: Option<Instant>,
+    touch_warm_was: Option<String>,
 }
 
 /// How long the panel stays powered after an update in game mode (ms; the driver's most).
 const GAME_WARM_MS: &str = "10000";
+/// The same while the interface is being used, and how long after the last two-level
+/// update that lasts (a page turned while reading puts the driver's own time back).
+const TOUCH_WARM_MS: &str = "4000";
+const TOUCH_WARM_FOR: Duration = Duration::from_secs(5);
 /// The driver's own `keep_warm_ms`, put back when a game left its value behind.
 const DEFAULT_WARM_MS: &str = "1000";
 
@@ -107,6 +117,8 @@ impl ErosDisplay {
             no_turn: false,
             sysfs: None,
             warm_was: None,
+            touched: None,
+            touch_warm_was: None,
         })
     }
 
@@ -274,6 +286,26 @@ impl ErosDisplay {
     fn warm_file(&self) -> Option<PathBuf> {
         self.sysfs.as_ref().map(|d| d.join("keep_warm_ms"))
     }
+
+    /// After a `present` outside game mode: `two_level` says whether it had an update of
+    /// the kind the interface answers a touch with.
+    fn touch_warm(&mut self, two_level: bool, now: Instant) {
+        let Some(file) = self.warm_file() else { return };
+        if two_level {
+            if self.touch_warm_was.is_none() {
+                let was = std::fs::read_to_string(&file).ok().map(|s| s.trim().to_string());
+                // A value left behind by a process that died is not one to go back to.
+                self.touch_warm_was = was.filter(|v| v != GAME_WARM_MS && v != TOUCH_WARM_MS).or(Some(DEFAULT_WARM_MS.into()));
+                let _ = std::fs::write(&file, TOUCH_WARM_MS);
+            }
+            self.touched = Some(now);
+        } else if self.touched.is_some_and(|t| now.duration_since(t) >= TOUCH_WARM_FOR) {
+            self.touched = None;
+            if let Some(v) = self.touch_warm_was.take() {
+                let _ = std::fs::write(&file, v);
+            }
+        }
+    }
 }
 
 impl Drop for ErosDisplay {
@@ -350,6 +382,10 @@ impl Display for ErosDisplay {
             self.first = false;
             return Ok(());
         }
+        if !self.game && !refresh.is_empty() {
+            let two_level = refresh.iter().any(|rf| matches!(rf.waveform, Waveform::Fast | Waveform::Direct | Waveform::A2));
+            self.touch_warm(two_level, Instant::now());
+        }
         for rf in refresh {
             let r = rf.rect.intersect(&screen);
             if r.is_empty() {
@@ -393,6 +429,11 @@ impl Display for ErosDisplay {
             self.game = on;
             return;
         };
+        // What the interface raised for itself goes back first: the game's time counts from the driver's.
+        if let Some(v) = self.touch_warm_was.take() {
+            let _ = std::fs::write(&file, v);
+        }
+        self.touched = None;
         let now = std::fs::read_to_string(&file).ok().map(|s| s.trim().to_string());
         if on && !self.game {
             // A value a game left behind (it was killed) is not one to go back to.
@@ -706,6 +747,40 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_is_kept_warm_while_the_interface_is_used() {
+        let mut f = fix_with(42, false);
+        let p = vec![0u8; 825 * 1200];
+        let r = Rect::new(0, 0, 8, 8);
+        f.d.present(&frame(&p), &[]).unwrap();
+        let dir = std::env::temp_dir().join(format!("rosie-fb-touch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep_warm_ms"), "1500\n").unwrap();
+        f.d.set_sysfs(Some(dir.clone()));
+        let warm = || std::fs::read_to_string(dir.join("keep_warm_ms")).unwrap();
+        // A page turned while reading: the driver's own time.
+        f.d.present(&frame(&p), &[rf(r, Waveform::Gl16, false)]).unwrap();
+        assert_eq!(warm(), "1500\n");
+        // A tap's feedback: kept warm, also through the clean-up that follows at once.
+        f.d.present(&frame(&p), &[rf(r, Waveform::Fast, false)]).unwrap();
+        assert_eq!(warm(), "4000");
+        f.d.present(&frame(&p), &[rf(r, Waveform::Gl16, false)]).unwrap();
+        assert_eq!(warm(), "4000");
+        // Five seconds after the last of them, the next page turn puts the time back.
+        let t = Instant::now();
+        f.d.touch_warm(false, t + Duration::from_secs(4));
+        assert_eq!(warm(), "4000");
+        f.d.touch_warm(false, t + Duration::from_secs(6));
+        assert_eq!(warm(), "1500");
+        // A game takes over from the driver's time, not from the raised one, and gives it back.
+        f.d.present(&frame(&p), &[rf(r, Waveform::Fast, false)]).unwrap();
+        f.d.game_mode(true);
+        assert_eq!(warm(), "10000");
+        f.d.game_mode(false);
+        assert_eq!(warm(), "1500");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fast_sends_waveform_8() {
         let mut f = fix_with(5, false);
         let p = pattern();
@@ -794,6 +869,10 @@ mod tests {
         assert_eq!(updates(&f).last().unwrap().flags, 0);
         // A game that died left its value: switching off without having switched on
         // (Rosie, after an app) puts the driver's own back.
+        std::fs::write(dir.join("keep_warm_ms"), "10000\n").unwrap();
+        f.d.game_mode(false);
+        assert_eq!(warm(), "1500", "what this process had before it raised the time for its own use");
+        // The same in a process that had raised nothing: the driver's own.
         std::fs::write(dir.join("keep_warm_ms"), "10000\n").unwrap();
         f.d.game_mode(false);
         assert_eq!(warm(), "1000");
