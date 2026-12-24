@@ -89,6 +89,8 @@ pub fn hint(msg: &AppMsg) -> Option<Change> {
             Some(Change::Menu)
         }
         AppMsg::Brightness(_) | AppMsg::Warmth(_) => Some(Change::Drag),
+        // A list's next or previous page (a book's own page turn reports `Book` and keeps it).
+        AppMsg::PagePrev | AppMsg::PageNext => Some(Change::Scroll),
         _ => None,
     }
 }
@@ -222,6 +224,38 @@ mod tests {
         cleaned(&r, n);
     }
 
+    /// A page of a list is on the panel in the fast mode at once, whatever its size, and
+    /// several in a row are cleaned once, when the paging has stopped.
+    #[test]
+    fn list_pages_are_fast_then_cleaned_once() {
+        use crate::app::{Screen, Tab};
+        let mut r = rig("eink-paging");
+        r.app.show(Screen::Root(Tab::Library));
+        r.app.redraw(&mut r.p, Change::Screen).unwrap();
+        r.settle();
+        assert!(r.app.pages > 1, "the demo library fits one page");
+        let n = r.mark();
+        r.send(AppMsg::PageNext);
+        let rs = r.since(n);
+        assert!(!rs.is_empty() && rs.iter().all(|f| f.waveform == Waveform::Fast), "{rs:?}");
+        r.send(AppMsg::PagePrev);
+        r.send(AppMsg::PageNext);
+        assert!(r.since(n).iter().all(|f| f.waveform == Waveform::Fast));
+        assert!(r.app.cleanup_pending());
+        r.settle();
+        cleaned(&r, n);
+        // Nothing was cleaned between the pages: every quality refresh comes after the last fast one.
+        let rs = r.since(n);
+        let last_fast = rs.iter().rposition(|f| f.waveform == Waveform::Fast).unwrap();
+        assert!(rs[..last_fast].iter().all(|f| f.waveform == Waveform::Fast), "{rs:?}");
+        // With "Quality" chosen, a page is drawn in greys at once, as before.
+        r.send(AppMsg::Eink(Msg::CycleBias));
+        r.settle();
+        let n = r.mark();
+        r.send(AppMsg::PagePrev);
+        assert!(r.since(n).iter().all(|f| f.waveform != Waveform::Fast));
+    }
+
     #[test]
     fn fast_off_setting_and_unavailable_panel() {
         let mut r = rig("eink-off");
@@ -264,5 +298,6 @@ mod tests {
         assert_eq!(apply(hint(&AppMsg::ReaderMenu), Change::Content), Change::Menu);
         assert_eq!(apply(hint(&AppMsg::Brightness(3)), Change::Content), Change::Drag);
         assert_eq!(apply(hint(&AppMsg::PageNext), Change::Book), Change::Book);
+        assert_eq!(apply(hint(&AppMsg::PageNext), Change::Content), Change::Scroll);
     }
 }

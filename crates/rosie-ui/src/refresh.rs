@@ -17,6 +17,7 @@
 //! | 2  | `Pressed`                              | fast ok: Fast per rect (gap 0); else A2             | pressed/fast-off|
 //! | 3  | `Typing`,`Menu`,`Scroll`,`Drag`        | fast ok, changed area < 40 % of screen: Fast per    | typing/menu/    |
 //! |    |                                        | rect (gap 16); area >= 40 %: Gl16 screen            | scroll/drag/large|
+//! |    |                                        | (`Scroll`, a list's page: Fast whatever the area)   |                 |
 //! |    |                                        | Quality: Menu/Scroll/Drag are plain `Content`;      |                 |
 //! |    |                                        | fast not ok: plain `Content` path                   | fast-off        |
 //! | 4  | `Content`, rect < 40 %, a tile of it   | Fast (stays Fast until the cleanup)                 | hysteresis      |
@@ -326,7 +327,11 @@ impl Planner {
                     self.content(&mut out, clipped, next, false);
                 } else if self.fast_ok() {
                     let merged = merge_rects(clipped, 16);
-                    if self.area_pct(&merged) >= 40 {
+                    // A page of a list is most of the screen, and the next one is often
+                    // asked for before a quality update of this one would have finished (a
+                    // pixel being driven makes the next update of it wait): it goes fast
+                    // whatever its size, and is cleaned when the paging stops.
+                    if self.area_pct(&merged) >= 40 && change != Change::Scroll {
                         self.emit(&mut out, screen, Waveform::Gl16, false, "large", 1);
                     } else {
                         for rect in merged {
@@ -863,6 +868,21 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].waveform, Waveform::Gl16);
         assert!(!p.cleanup_pending());
+    }
+
+    #[test]
+    fn a_page_of_a_list_is_fast_whatever_its_size() {
+        let mut p = pl();
+        let img = blank();
+        let page = Rect::new(0, 60, 825, 1000);
+        for i in 0..4 {
+            let out = p.plan_rects_at(&[page], &img, Change::Scroll, 500 + i * 300);
+            assert!(!out.is_empty() && out.iter().all(is_fast), "{out:?}");
+        }
+        assert!(p.cleanup_pending());
+        let c = p.tick(1400 + 600, &img);
+        assert_eq!(c.len(), 1);
+        assert!(!is_fast(&c[0]) && !p.cleanup_pending());
     }
 
     #[test]
