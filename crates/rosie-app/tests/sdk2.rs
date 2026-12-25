@@ -203,3 +203,22 @@ fn events_type_is_unchanged() {
     h.borrow_mut().script = vec![vec![Event::Key { key: Key::Enter, down: false, time_ms: 1000 }], vec![Event::Key { key: Key::Enter, down: true, time_ms: 1100 }]].into();
     assert_eq!(run_with(Old, p, AppEnv::from_lookup(|_| None)).unwrap(), 7, "up edge ignored, down edge delivered");
 }
+
+#[test]
+fn the_open_target_travels_in_the_environment() {
+    let plain = AppEnv::from_lookup(|_| None);
+    assert_eq!(plain.open, None);
+    assert!(!plain.to_vars().iter().any(|(k, _)| *k == "ROSIE_OPEN"));
+    let started = AppEnv::from_lookup(|k| (k == "ROSIE_OPEN").then(|| "https://example.org/a b".to_string()));
+    assert_eq!(started.open.as_deref(), Some("https://example.org/a b"));
+    assert!(started.to_vars().contains(&("ROSIE_OPEN", "https://example.org/a b".to_string())));
+}
+
+#[test]
+fn roles_in_app_toml_are_optional_and_unknown_ones_are_kept() {
+    use rosie_app::manifest::Manifest;
+    let base = "id = \"dev.test.x\"\nname = \"X\"\nversion = \"1.0.0\"\nexec = \"bin/x\"\n";
+    assert!(Manifest::parse(base).unwrap().roles.is_empty());
+    let m = Manifest::parse(&format!("{base}roles = [\"reader\", \"hologram\"]\n")).unwrap();
+    assert_eq!(m.roles, ["reader", "hologram"]);
+}

@@ -27,7 +27,8 @@ icon        = "icon.png"               # optional, relative; square .png (128x12
 min_rosie   = "0.2.0"                  # semver; the app is offered only to Rosie >= this
 description = "A counter."
 author      = "Someone"
-permissions = ["wifi", "books-read"]   # wifi light power books-read books-write network
+permissions = ["wifi", "books-read"]   # wifi light power books-read books-write network audio
+roles       = ["reader"]               # optional: reader browser email music (see "Default apps")
 ```
 
 `id`, `name`, `version`, `exec` are required; the rest default (`min_rosie` to `0.0.0`).
@@ -49,6 +50,7 @@ Rosie runs the exec as a child process: cwd = the app folder, environment:
 | `ROSIE_APP_DATA` | `/mnt/ext1/eros/app-data/<id>` (created by Rosie) |
 | `ROSIE_BOOKS` | books root, `/mnt/ext1` (see "Storage") |
 | `ROSIE_REQUEST` | `<app-data>/request.toml`: the file an app writes to ask Rosie for something after it exits (see "Open in reader") |
+| `ROSIE_OPEN` | only when the app is started to open something (see "Default apps"): a file's absolute path, or a link |
 | `ROSIE_VERSION` | the running Rosie's version |
 | `ROSIE_PLATFORM` | `eros` or `sim` |
 | `ROSIE_SIM_ROOT`, `ROSIE_SIM_OUT`, `ROSIE_SIM_SCRIPT` | sim only: files root, PNG of the last frame, input script |
@@ -65,6 +67,8 @@ Conventions, all handled by the SDK by default:
 
 - Home key exits the app (code 0), on the key-down edge.
 - Power key suspends: draw nothing new, `Power::suspend`, then redraw full after waking.
+  (In Rosie's own screens a short press sleeps and holding the key opens the power menu:
+  Sleep, Restart, Power off. The menu is not shown over a running app.)
 - Leave within 2 s of SIGTERM.
 
 ## SDK
@@ -306,9 +310,35 @@ from `update`. On a write error it logs to stderr and returns `Flow::Stay`.
 
 Rosie side: after the child exits, if `AppEnv::request_path()` (= `<app-data>/request.toml`)
 exists, read it, delete it (also when it cannot be parsed), and if it has `open` with an
-existing file, open that book in the reader instead of returning to the apps screen. Only
-the `open` key exists so far; unknown keys are ignored. A stale file from a crashed run
-is handled the same way, so Rosie should also delete it before starting an app.
+existing file, open that book in the reader instead of returning to the apps screen (or
+hand it to the app chosen for it, see "Default apps"). Only the `open` key exists so far;
+unknown keys are ignored. Rosie deletes a file left by a crashed run before starting the
+app.
+
+### Default apps
+
+Settings, Default apps lets the user choose which installed app opens a kind of thing. The
+roles: `reader` (books), `browser` (links), `email` (`mailto:`), `music` (sound files).
+The choice is saved as `default.<role>` = the app's id in Rosie's `settings.txt`; with
+nothing chosen Rosie's own reader opens books, and nothing opens the rest (Rosie says so).
+Any installed app can be chosen; an app that lists a role in `roles` of its `app.toml` is
+shown first in that role's list, as "Made for this".
+
+The chosen app is started like any app, with one more variable: `ROSIE_OPEN`, the absolute
+path of the file or the link. `cx.open_target()` (`AppEnv::open`) is `None` on an ordinary
+start. Rosie starts it
+
+- when the user opens a book in Rosie (Home, the Library, a book's page) and a reader app
+  is chosen. Rosie cannot see the place in the book then: it only marks the book as being
+  read. The reader app's end brings the user back to where they started it;
+- when another app asks Rosie to open something (`open` in `request.toml`):
+  `http://`, `https://` go to the browser, `mailto:` to email, a file ending in `.mp3
+  .flac .ogg .oga .opus .m4a .m4b .aac .wav` to music, any other file to the reader (the
+  chosen app, else Rosie's own). From the SDK: `cx.open_in_reader(path)` for files and
+  `cx.open_link("https://...")` for links; both return `Flow::Exit(0)`.
+
+An app is never handed what it asked for itself (a reader app that asks for a book gets
+Rosie's reader), and a chain of apps handing on to each other ends after 8 runs.
 
 ### Text
 

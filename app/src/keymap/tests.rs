@@ -21,7 +21,9 @@ fn defaults_match_the_old_key_behaviour() {
         assert_eq!(m.action(ctx, Logical::Home, Press::Short), Action::Home);
         assert_eq!(m.action(ctx, Logical::Menu, Press::Short), Action::Menu);
         assert_eq!(m.action(ctx, Logical::Power, Press::Short), Action::Sleep);
-        assert_eq!(m.action(ctx, Logical::Power, Press::Long), Action::None);
+        // Holding power is the power menu (`crate::power`); nothing else has a long press.
+        assert_eq!(m.action(ctx, Logical::Power, Press::Long), Action::PowerMenu);
+        assert_eq!(m.action(ctx, Logical::Home, Press::Long), Action::None);
     }
     assert_eq!((m.long_press_ms, m.double_press_ms), (600, 0));
 }

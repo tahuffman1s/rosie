@@ -154,6 +154,8 @@ pub enum Msg {
     Cal(crate::cal::Msg),
     Apps(crate::apps::Msg),
     Readx(crate::readx::Msg),
+    /// The power menu (`crate::power`).
+    Power(crate::power::Msg),
 }
 
 impl Msg {
@@ -280,6 +282,14 @@ pub struct App {
     pub(crate) pointer: crate::pointer::State,
     /// Attached USB keyboards and mice (`crate::hwkeys`).
     pub hwkeys: crate::hwkeys::State,
+    /// The power menu (`crate::power`).
+    pub power: crate::power::State,
+    /// Printers, where the system can print (`crate::printers`).
+    pub printers: crate::printers::State,
+    /// Sound, where the device has it (`crate::audio`).
+    pub audio: crate::audio::State,
+    /// The books folder chooser (`crate::folder`).
+    pub folder: crate::folder::State,
 
     /// Status bar clock, from `Platform::clock` (set on every redraw).
     time: String,
@@ -302,8 +312,8 @@ impl App {
         let (b, wm) = p.light.as_ref().map(|l| l.get()).unwrap_or((60, 40));
         let paths = p.system.paths();
         rosie_reader::set_page_cache_dir(Some(paths.data.join("cache/pages")));
-        let lib = open_library(&paths, crate::sd::initial_sources(p));
         let prefs = if sim { crate::prefs::Prefs::load(&paths.data.join("sim")) } else { crate::prefs::Prefs::load(&paths.data) };
+        let lib = open_library(&paths, &crate::folder::books_dir(&prefs, &paths), crate::sd::initial_sources(p));
         // The UI starts in its saved rotation (a quarter turn swaps the sides).
         let (w, h) = crate::rotate::start_rotation(&prefs).ui_size(w, h);
         let mut text = Text::new();
@@ -365,6 +375,10 @@ impl App {
             firewall: crate::firewall::State::new(p),
             pointer: crate::pointer::State::new(w, h),
             hwkeys: Default::default(),
+            power: Default::default(),
+            folder: Default::default(),
+            audio: crate::audio::State::new(p),
+            printers: crate::printers::State::new(p),
             prefs,
             time: clock_text(p),
             now: p.clock.unix(),
@@ -608,6 +622,10 @@ impl App {
         if self.usb.locked() {
             return crate::usb::page(self);
         }
+        // Switching off or restarting: only what the panel keeps showing.
+        if let Some(how) = self.power.ending {
+            return crate::power::end_view(self, how);
+        }
         let mut root = match self.screen.clone() {
             Screen::Root(Tab::Home) => screens::home::view(self),
             Screen::Root(Tab::Library) => screens::library::view(self),
@@ -636,6 +654,8 @@ impl App {
         if self.quick.open {
             root = crate::quick::overlay(self, root);
         }
+        let root = crate::apps::notice_over(self, root);
+        let root = crate::power::overlay(self, root);
         crate::usb::overlay_over(self, crate::usbhost::overlay_over(self, root))
     }
 
@@ -739,7 +759,12 @@ impl App {
                 if was_open { Change::LeaveBook } else { Change::Screen }
             }
             Msg::Back => {
-                // Back closes whatever is drawn on top first: quick settings, an app sheet.
+                // Back closes whatever is drawn on top first: the power menu, quick
+                // settings, an app sheet.
+                if self.power.open {
+                    self.power.open = false;
+                    return Change::Content;
+                }
                 if self.quick.open {
                     self.quick.open = false;
                     return Change::Content;
@@ -888,7 +913,7 @@ impl App {
                 Change::Content
             }
             // Routed by `dispatch` (they need the platform).
-            Msg::Set(_) | Msg::Typo(_) | Msg::Quick(_) | Msg::Timeset(_) | Msg::Cal(_) | Msg::Apps(_) | Msg::Readx(_) | Msg::Eink(_) => Change::Content,
+            Msg::Set(_) | Msg::Typo(_) | Msg::Quick(_) | Msg::Timeset(_) | Msg::Cal(_) | Msg::Apps(_) | Msg::Readx(_) | Msg::Eink(_) | Msg::Power(_) => Change::Content,
             Msg::CycleSleep => {
                 crate::idle::cycle(self);
                 Change::Content
@@ -902,10 +927,10 @@ impl App {
     }
 
     fn turn(&mut self, d: i32) -> Change {
-        if matches!(self.screen, Screen::Reader(_)) {
+        if matches!(self.screen, Screen::Reader(_)) && !self.power.open {
             return reader::turn(self, d);
         }
-        if self.sort_open || self.shelf.any() {
+        if self.sort_open || self.shelf.any() || self.power.open {
             return Change::Content;
         }
         let max = self.pages.saturating_sub(1);
@@ -1178,6 +1203,15 @@ impl App {
             Msg::Cal(m) => Some(crate::cal::update(self, p, m)?),
             Msg::Apps(m) => Some(crate::apps::update(self, p, m)?),
             Msg::Readx(m) => Some(crate::readx::update(self, p, m)?),
+            Msg::Power(m) => Some(crate::power::update(self, p, m)?),
+            // A book goes to the reader app when one is chosen (Settings, Default apps).
+            Msg::Read(id) => match crate::defaults::read(self, p, id) {
+                Some(c) => Some(c),
+                None => {
+                    msg = Msg::Read(id);
+                    None
+                }
+            },
             other => {
                 msg = other;
                 None
@@ -1241,7 +1275,7 @@ impl App {
                     }
                 }
                 // From the top edge: the quick settings, on any screen.
-                Dir::Down if y < QUICK_EDGE && !self.quick.open => self.dispatch(p, Msg::Quick(crate::quick::Msg::Toggle))?,
+                Dir::Down if y < QUICK_EDGE && !self.quick.open && !self.power.open => self.dispatch(p, Msg::Quick(crate::quick::Msg::Toggle))?,
                 Dir::Up if self.quick.open => self.dispatch(p, Msg::Quick(crate::quick::Msg::Close))?,
                 _ => {}
             },
@@ -1303,6 +1337,10 @@ impl App {
         // Any input restarts the auto-sleep countdown.
         self.idle_from = self.now_ms();
         self.lib.hold_background(crate::index::HOLD);
+        // Still here after a power-off or restart (the simulator): the screen comes back.
+        if crate::power::wake(self) {
+            self.redraw(p, Change::Screen)?;
+        }
         let mut raws = crate::orient::raw_codes(self);
         let mut shown = false;
         for ev in events {
@@ -1371,6 +1409,8 @@ impl App {
         crate::usbhost::start(self, p);
         crate::vpn::start(self, p);
         crate::firewall::start(self, p);
+        crate::audio::start(self, p);
+        crate::printers::start(self, p);
         if restored {
             // What the start-up work changed on the screen (the clock, a status icon, a
             // settings row); nothing is sent to the panel when nothing did.
@@ -1425,6 +1465,16 @@ impl App {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            // Sound: a look at the outputs every 3 s, only while the Sound page is open.
+            let timeout = match (timeout, crate::audio::poll_timeout(self)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            // Printers: a printer being set up, and the list while its page is open.
+            let timeout = match (timeout, crate::printers::poll_timeout(self)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             // The status bar clock (next minute) and the auto-sleep deadline are the only
             // timers an idle reader needs.
             let timeout = match (timeout, crate::idle::next_wake(self, p)) {
@@ -1454,7 +1504,7 @@ impl App {
     /// Let every feature look at its background work; redraw once if any asks.
     pub fn tick(&mut self, p: &mut Platform) -> io::Result<()> {
         let mut change: Option<Change> = None;
-        for f in [crate::usb::tick, crate::usbhost::tick, crate::vpn::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::orient::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick, crate::screens::reader::tick] {
+        for f in [crate::usb::tick, crate::usbhost::tick, crate::vpn::tick, crate::audio::tick, crate::printers::tick, crate::sd::tick, crate::settings::tick, crate::typo::tick, crate::quick::tick, crate::orient::tick, crate::timeset::tick, crate::cal::tick, crate::apps::tick, crate::readx::tick, crate::index::tick, crate::screens::reader::tick] {
             if let Some(c) = f(self, p)? {
                 change = Some(match change {
                     Some(Change::Screen) | None => c,
@@ -1492,11 +1542,14 @@ fn clock_text(p: &Platform) -> String {
 
 /// Opens the library under the platform's paths and scans it; if the data folder cannot
 /// be used, falls back to a temporary one (books still show, state is lost at reboot).
-pub(crate) fn open_library(paths: &rosie_platform::Paths, sources: (Vec<PathBuf>, Vec<PathBuf>)) -> Library {
+/// `books_dir`: the books folder (`crate::folder`), the whole storage or a folder of it.
+pub(crate) fn open_library(paths: &rosie_platform::Paths, books_dir: &Path, sources: (Vec<PathBuf>, Vec<PathBuf>)) -> Library {
     let try_open = |data: &Path| -> Option<Library> {
         std::fs::create_dir_all(data).ok()?;
         let cfg = Config {
-            books_dir: paths.books.clone(),
+            books_dir: books_dir.to_path_buf(),
+            // A chosen folder: the books outside it are set aside, not forgotten.
+            volume: (books_dir != paths.books).then(|| paths.books.clone()),
             db_path: data.join("library.db"),
             thumbs_dir: data.join("thumbs"),
             thumbs: ThumbSizes { grid: (216, 324), hero: (360, 540) },

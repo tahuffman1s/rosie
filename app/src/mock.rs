@@ -636,6 +636,7 @@ mod tests {
             thumbs_dir: root.path().join("data/thumbs"),
             thumbs: Default::default(),
             exclude: vec![root.path().join("data")],
+            volume: None,
         };
         std::fs::create_dir_all(root.path().join("data")).unwrap();
         let mut lib = Library::open(cfg).unwrap();

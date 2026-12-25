@@ -66,11 +66,15 @@ impl Rig {
     }
     fn key(&mut self, key: Key) {
         self.t += 300;
-        self.st.borrow_mut().script.push_back(vec![Event::Key {
-            key,
-            down: true,
-            time_ms: self.t,
-        }]);
+        // Down and up: the power key acts when it is let go (holding it is the power menu).
+        for (down, dt) in [(true, 0), (false, 80)] {
+            self.st.borrow_mut().script.push_back(vec![Event::Key {
+                key,
+                down,
+                time_ms: self.t + dt,
+            }]);
+            self.app.step(&mut self.p, None).unwrap();
+        }
         self.run();
     }
     fn find(&self, want: &AppMsg) -> Rect {

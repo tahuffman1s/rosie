@@ -85,7 +85,7 @@ pub struct State {
     /// Bumped whenever a cached free-space value may be wrong: the card came, went or was
     /// remounted, or Rosie wrote to / deleted from a volume (`space_changed`).
     epoch: u64,
-    internal_path: PathBuf,
+    pub(crate) internal_path: PathBuf,
     internal_slot: Slot,
     sd_slot: Slot,
     space_tx: Sender<SpaceAnswer>,

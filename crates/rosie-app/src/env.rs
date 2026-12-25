@@ -15,6 +15,10 @@ pub const PLATFORM: &str = "ROSIE_PLATFORM";
 /// The file an app asks for Rosie's keyboard through (see [`crate::keyboard`]). Unset: the
 /// app draws the keyboard itself.
 pub const KEYBOARD: &str = "ROSIE_KEYBOARD";
+/// What the app was started to open: the absolute path of a file, or a link (`https://..`,
+/// `mailto:..`). Set when Rosie starts the app as the default for that kind of thing
+/// (Settings, Default apps). Unset: an ordinary start.
+pub const OPEN: &str = "ROSIE_OPEN";
 pub const SIM_ROOT: &str = "ROSIE_SIM_ROOT";
 pub const SIM_OUT: &str = "ROSIE_SIM_OUT";
 pub const SIM_SCRIPT: &str = "ROSIE_SIM_SCRIPT";
@@ -37,6 +41,9 @@ pub struct AppEnv {
     pub sim_script: Option<PathBuf>,
     /// Where to ask for Rosie's keyboard (`ROSIE_KEYBOARD`); `None`: there is none to ask.
     pub keyboard: Option<PathBuf>,
+    /// What to open at start (`ROSIE_OPEN`): a file's absolute path or a link. `None`: an
+    /// ordinary start.
+    pub open: Option<String>,
 }
 
 impl AppEnv {
@@ -60,6 +67,7 @@ impl AppEnv {
             sim_out: get(SIM_OUT).map(PathBuf::from),
             sim_script: get(SIM_SCRIPT).map(PathBuf::from),
             keyboard: get(KEYBOARD).map(PathBuf::from),
+            open: get(OPEN),
         }
     }
 
@@ -90,6 +98,9 @@ impl AppEnv {
             if let Some(o) = o {
                 v.push((k, p(o)));
             }
+        }
+        if let Some(o) = &self.open {
+            v.push((OPEN, o.clone()));
         }
         v
     }

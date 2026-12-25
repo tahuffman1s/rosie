@@ -309,6 +309,13 @@ struct Sources {
     thumbs_dir: PathBuf,
     extra: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
+    volume: Option<PathBuf>,
+}
+
+/// `p` is on the storage but outside the books folder and every extra source
+/// (`Config::volume`): set aside.
+fn set_aside(volume: Option<&Path>, books_dir: &Path, extra: &[PathBuf], p: &Path) -> bool {
+    volume.is_some_and(|v| p.starts_with(v)) && !p.starts_with(books_dir) && !extra.iter().any(|e| p.starts_with(e))
 }
 
 impl Sources {
@@ -621,7 +628,9 @@ fn phase1(conn: &mut Connection, src: &Sources, shared: &Shared, abort: &(dyn Fn
     let mut gone = Vec::new();
     for (p, e) in &existing {
         let path = Path::new(p);
-        if !seen.contains(p) && !src.hidden.iter().any(|h| path.starts_with(h)) && !unreadable.iter().any(|u| path.starts_with(u)) {
+        // Nor outside a chosen books folder: those books are set aside, not gone.
+        let aside = set_aside(src.volume.as_deref(), &src.books_dir, &src.extra, path);
+        if !seen.contains(p) && !aside && !src.hidden.iter().any(|h| path.starts_with(h)) && !unreadable.iter().any(|u| path.starts_with(u)) {
             tx.execute("DELETE FROM books WHERE id=?", [e.id])?;
             gone.push(e.id);
             if !e.junk || e.hidden != 0 { rep.removed += 1 }
@@ -739,6 +748,7 @@ impl Inner {
             thumbs_dir: self.config.thumbs_dir.clone(),
             extra: self.extra.clone(),
             hidden: self.hidden.clone(),
+            volume: self.config.volume.clone(),
         }
     }
 
@@ -752,7 +762,7 @@ impl Inner {
     }
 
     fn is_hidden(&self, p: &Path) -> bool {
-        self.hidden.iter().any(|h| p.starts_with(h))
+        self.hidden.iter().any(|h| p.starts_with(h)) || set_aside(self.config.volume.as_deref(), &self.config.books_dir, &self.extra, p)
     }
 
     fn ctx(&self) -> index::Ctx {

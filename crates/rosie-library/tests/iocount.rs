@@ -299,6 +299,7 @@ fn config(tmp: &Path, books: &Path) -> Config {
         thumbs_dir: tmp.join("thumbs"),
         thumbs: ThumbSizes { grid: (216, 324), hero: (360, 540) },
         exclude: vec![],
+        volume: None,
     }
 }
 

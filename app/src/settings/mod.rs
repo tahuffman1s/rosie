@@ -72,6 +72,22 @@ pub enum Page {
     Rotation,
     /// One category of the Settings tab, with its rows.
     Group(Group),
+    /// Choose the app for one role (`crate::defaults`).
+    DefaultApp(crate::defaults::Role),
+    /// Choose the folder the library keeps its books in (`crate::folder`).
+    BooksFolder,
+    /// Volume, mute and output (`crate::audio`); only where the system has sound.
+    Sound,
+    /// Bluetooth headphones and speakers (`crate::bluetooth`).
+    Bluetooth,
+    /// Play a sound file (`crate::player`).
+    Player,
+    /// The printers that are set up (`crate::printers`).
+    Printers,
+    /// Set a printer up.
+    PrinterAdd,
+    /// Choose a printer's driver.
+    PrinterModels,
 }
 
 /// The categories of the Settings tab that open a page of rows. (Light, Date & time and
@@ -82,11 +98,13 @@ pub enum Group {
     Reading,
     Screen,
     Power,
+    /// Which app opens books, links, mail and music (`crate::defaults`).
+    Defaults,
     Device,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [Group::Connections, Group::Reading, Group::Screen, Group::Power, Group::Device];
+    pub const ALL: [Group; 6] = [Group::Connections, Group::Reading, Group::Screen, Group::Power, Group::Defaults, Group::Device];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -94,6 +112,7 @@ impl Group {
             Group::Reading => "Reading",
             Group::Screen => "Screen",
             Group::Power => "Sleep & power",
+            Group::Defaults => "Default apps",
             Group::Device => "Device & updates",
         }
     }
@@ -119,6 +138,14 @@ pub enum Msg {
     UsbHost(crate::usbhost::Msg),
     Vpn(crate::vpn::Msg),
     Firewall(crate::firewall::Msg),
+    /// Default apps (`crate::defaults`).
+    Default(crate::defaults::Msg),
+    /// The books folder (`crate::folder`).
+    Folder(crate::folder::Msg),
+    /// Sound (`crate::audio`).
+    Audio(crate::audio::Msg),
+    /// Printers (`crate::printers`).
+    Printers(crate::printers::Msg),
 }
 
 pub struct State {
@@ -235,16 +262,21 @@ pub fn root_view(app: &mut App) -> E {
     let open = |p: Page| set(Msg::Open(p));
     let group = |g: Group| set(Msg::Open(Page::Group(g)));
     let ic = |name: &str, or: Icon| Icon::named(name).unwrap_or(or);
-    let rows = vec![
+    let mut rows = vec![
         category(Icon::Wifi, Group::Connections.title(), "Wi-Fi, VPN, firewall, Calibre, USB", Some(m.wifi.summary()), group(Group::Connections)),
         category(Icon::Sun, "Light", "Brightness and warmth", Some(light), open(Page::Frontlight)),
         category(Icon::Book, Group::Reading.title(), "Font, tap zones, dictionary, statistics", None, group(Group::Reading)),
         category(Icon::Contrast, Group::Screen.title(), "Rotation, refresh and speed", Some(display::label(app)), group(Group::Screen)),
         category(Icon::Moon, Group::Power.title(), "Auto sleep, power off, sleep image", Some(crate::idle::label(app)), group(Group::Power)),
         category(Icon::Clock, "Date & time", "Clock, time zone, 12 or 24 hours", Some(crate::timeset::row_value(app)), AppMsg::Timeset(crate::timeset::Msg::Open(crate::timeset::Page::Main))),
+        category(Icon::Apps, Group::Defaults.title(), "Reader, web browser, email, music", None, group(Group::Defaults)),
         category(ic("circle-stack", Icon::Download), "Storage", "Free space and the SD card", storage::row_value(app), open(Page::Storage)),
         category(ic("device-tablet", Icon::Settings), Group::Device.title(), "System update, device info, keyboard", update::row_value(app), group(Group::Device)),
     ];
+    // Sound, after Light, on a device that has it.
+    if let Some((ic, title, inside, value, on_tap)) = crate::audio::settings_row(app) {
+        rows.insert(2, category(ic, title, inside, Some(value), on_tap));
+    }
     let list = crate::screens::paged_list(app).items(rows);
     let body = column(vec![header("Settings").el(), search::root_field()]).flex(1, list.el());
     crate::screens::frame(app, body.el(), Some(crate::app::Tab::Settings), false)
@@ -267,6 +299,7 @@ fn group_rows(app: &App, g: Group) -> Vec<E> {
             v.extend(crate::quick::settings_rows(app));
             v.push(crate::vpn::settings_row(app));
             v.push(crate::firewall::settings_row(app));
+            v.extend(crate::printers::settings_row(app));
             v.extend(tail(crate::cal::settings_rows(app)));
             v.push(crate::usb::settings_row(app));
             v.push(crate::usbhost::settings_row(app));
@@ -275,6 +308,7 @@ fn group_rows(app: &App, g: Group) -> Vec<E> {
         Group::Reading => {
             let mut v = crate::typo::settings_rows(app);
             v.extend(tail(crate::readx::settings_rows(app)));
+            v.push(crate::defaults::reader_row(app));
             v
         }
         Group::Screen => {
@@ -303,6 +337,7 @@ fn group_rows(app: &App, g: Group) -> Vec<E> {
             crate::overnight::settings_row(app, set(Msg::Overnight)),
             nav_row("Status light", Some(app.sd.light.label().to_string()), open(Page::StatusLight), true),
         ],
+        Group::Defaults => crate::defaults::settings_rows(app),
         Group::Device => vec![
             nav_row("System update", update::row_value(app), open(Page::Update), false),
             nav_row("Device info", None, open(Page::DeviceInfo), false),
@@ -378,6 +413,14 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::Keyboard => keyboard::view(app),
         Page::Rotation => display::view(app),
         Page::Group(g) => group_view(app, g),
+        Page::DefaultApp(r) => crate::defaults::view(app, r),
+        Page::BooksFolder => crate::folder::view(app),
+        Page::Sound => crate::audio::view(app),
+        Page::Bluetooth => crate::bluetooth::view(app),
+        Page::Player => crate::player::view(app),
+        Page::Printers => crate::printers::view(app),
+        Page::PrinterAdd => crate::printers::add_view(app),
+        Page::PrinterModels => crate::printers::models_view(app),
     }
 }
 
@@ -386,13 +429,18 @@ fn sleeping_view(app: &mut App) -> E {
     if let Some(pix) = app.settings.img.sleep.clone() {
         return raw(pix, images::W, images::H).el();
     }
+    still_view(app, "Sleeping")
+}
+
+/// A picture for the panel to keep: the current book's cover over `caption`.
+pub(crate) fn still_view(app: &mut App, caption: &str) -> E {
     let (cw, ch) = (420u32, 630u32);
     let mut items: Vec<E> = vec![];
     if let Some(b) = app.current() {
         let cover = app.cover(&b, cw, ch);
         items.push(sized(Some(cw), Some(ch), image(cover).el()).el());
     }
-    items.push(sized(None, Some(90), label("Sleeping", DISPLAY).center().el()).el());
+    items.push(sized(None, Some(90), label(caption, DISPLAY).center().el()).el());
     let col = column(items)
         .gap(XXL)
         .cross(Cross::Center)
@@ -417,6 +465,10 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
         Msg::UsbHost(m) => crate::usbhost::update(app, p, m),
         Msg::Vpn(m) => crate::vpn::update(app, p, m),
         Msg::Firewall(m) => crate::firewall::update(app, p, m),
+        Msg::Default(m) => Ok(crate::defaults::update(app, m)),
+        Msg::Folder(m) => Ok(crate::folder::update(app, p, m)),
+        Msg::Audio(m) => crate::audio::update(app, p, m),
+        Msg::Printers(m) => crate::printers::update(app, p, m),
         Msg::Overnight => {
             crate::overnight::cycle(app);
             Ok(Change::Content)
@@ -466,6 +518,14 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
             crate::orient::refresh(app, p);
         }
         Page::KeyTest => crate::orient::key_test_open(app),
+        Page::Group(Group::Defaults) | Page::DefaultApp(_) => crate::defaults::on_open(app),
+        Page::BooksFolder => crate::folder::on_open(app, p),
+        Page::Sound => crate::audio::on_open(app),
+        Page::Bluetooth => crate::bluetooth::on_open(app),
+        Page::Player => crate::player::on_open(app, p),
+        Page::Printers => crate::printers::on_open(app),
+        Page::PrinterAdd => crate::printers::on_open_add(app),
+        Page::PrinterModels => crate::printers::on_open_models(app),
         _ => {}
     }
     app.push(Screen::Setting(pg.clone()));

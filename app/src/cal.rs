@@ -210,21 +210,22 @@ pub struct Browser {
 
 /// This feature's state, kept in `App`.
 pub struct State {
-    books_dir: PathBuf,
+    /// The books folder (`crate::folder`): Calibre's books go below it.
+    pub(crate) books_dir: PathBuf,
     wl: Wireless,
     edit: Edit,
     srv: Browser,
 }
 
 impl State {
-    pub fn new(p: &Platform, _prefs: &Prefs) -> State {
+    pub fn new(p: &Platform, prefs: &Prefs) -> State {
         let (tx, rx) = channel();
         let (jtx, jrx) = channel();
         let (rtx, rrx) = channel();
         let rtx2 = rtx.clone();
         std::thread::spawn(move || net::server_worker(jrx, rtx2));
         State {
-            books_dir: p.system.paths().books,
+            books_dir: crate::folder::books_dir(prefs, &p.system.paths()),
             wl: Wireless {
                 phase: Phase::Idle,
                 host: String::new(),

@@ -138,6 +138,12 @@ pub struct Config {
     /// Folders (and everything below) the scan skips, e.g. Rosie's data, logos and
     /// boot-assets folders. Hidden folders (leading dot) are always skipped.
     pub exclude: Vec<PathBuf>,
+    /// The storage `books_dir` is a folder of, when it is not all of it (the user chose a
+    /// books folder). Books the database knows below it but outside `books_dir` (and
+    /// outside every extra source) are set aside: not listed, not opened, and not
+    /// forgotten by a scan, so their reading state is back when the books folder is
+    /// widened again. `None`: nothing is set aside.
+    pub volume: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

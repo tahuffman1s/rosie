@@ -130,6 +130,7 @@ pub fn field_msg(app: &App, k: KeyPress) -> Option<Msg> {
         Screen::Setting(Page::Search) if app.settings.search.typing => Some(crate::settings::search_key(k)),
         Screen::Setting(Page::WifiPassword(_)) => Some(crate::settings::wifi_key(k)),
         Screen::Setting(Page::FirewallAdd) => Some(crate::firewall::key(k)),
+        Screen::Setting(Page::PrinterAdd | Page::PrinterModels) => Some(crate::printers::key(app, k)),
         Screen::Cal(crate::cal::Page::Edit(_)) => Some(Msg::Cal(crate::cal::Msg::Key(k))),
         Screen::Timeset(crate::timeset::Page::Zones) if app.timeset.typing => Some(Msg::Timeset(crate::timeset::Msg::Key(k))),
         Screen::Readx(crate::readx::Page::Note) => Some(crate::readx::msg(crate::readx::Msg::Key(k))),
@@ -166,6 +167,10 @@ pub fn typed(app: &mut App, p: &mut Platform, ev: Event) -> io::Result<()> {
     }
     if !down {
         return Ok(());
+    }
+    // Volume and mute keys, on a device with sound.
+    if let Some(msg) = crate::audio::media_key(app, code) {
+        return app.dispatch(p, msg);
     }
     if let Some(msg) = shortcut(app, code, mods) {
         return match msg {

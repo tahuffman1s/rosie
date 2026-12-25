@@ -215,11 +215,11 @@ fn prepare(app: &mut App) {
 }
 
 /// A library with nothing in it, in the temporary folder, for while the real one is closed.
-fn empty_library() -> Option<Library> {
+pub(crate) fn empty_library() -> Option<Library> {
     let dir = std::env::temp_dir().join(format!("rosie-usb-{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let _ = std::fs::remove_file(dir.join("library.db"));
-    Library::open(Config { books_dir: dir.join("books"), db_path: dir.join("library.db"), thumbs_dir: dir.join("thumbs"), thumbs: ThumbSizes { grid: (216, 324), hero: (360, 540) }, exclude: vec![] }).ok()
+    Library::open(Config { books_dir: dir.join("books"), db_path: dir.join("library.db"), thumbs_dir: dir.join("thumbs"), thumbs: ThumbSizes { grid: (216, 324), hero: (360, 540) }, exclude: vec![], volume: None }).ok()
 }
 
 /// Open the library again and scan it: books the computer added, covers, metadata. Waits
@@ -232,7 +232,7 @@ fn rescan(app: &mut App, p: &mut Platform) {
             app.usb.pending = true;
             return;
         }
-        let lib = crate::app::open_library(&paths, crate::sd::initial_sources(p));
+        let lib = crate::app::open_library(&paths, &crate::folder::books_dir(&app.prefs, &paths), crate::sd::initial_sources(p));
         drop(app.swap_library(lib));
         app.usb.released = false;
     } else if let Err(e) = crate::index::scan(&mut app.lib) {

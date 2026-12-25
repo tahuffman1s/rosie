@@ -87,6 +87,7 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
             app.quick.note = None;
             if app.quick.open {
                 crate::settings::detect_wifi(app, p);
+                crate::audio::refresh(app);
             }
             Ok(Change::Content)
         }
@@ -263,8 +264,12 @@ pub fn overlay(app: &mut App, root: E) -> E {
             .el(),
         slider_row(Icon::Sun, app.brightness, AppMsg::Brightness),
         slider_row(Icon::Warmth, app.warmth, AppMsg::Warmth),
-        gap_px(M as u32),
     ]);
+    // Volume, on a device with sound that has something to play through.
+    if let Some(v) = crate::audio::quick_row(app) {
+        col = col.push(v);
+    }
+    col = col.push(gap_px(M as u32));
     if in_app {
         col = col.push(padding((0, MARGIN, 0, MARGIN), r_app.el()).el());
     } else {

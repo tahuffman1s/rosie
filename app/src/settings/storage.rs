@@ -69,6 +69,7 @@ pub fn storage_view(app: &mut App) -> E {
         header("Storage").back(AppMsg::Back).el(),
         section("Internal storage"),
         kv("Books and data", &space_text(sd.internal_space, sd.internal_checking())),
+        nav_row("Books folder", Some(crate::folder::row_value(app)), set(SMsg::Open(super::Page::BooksFolder)), false),
     ]);
     if let Some(state) = &sd.state {
         col = col.push(section("SD card"));

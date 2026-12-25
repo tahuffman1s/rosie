@@ -19,6 +19,7 @@ fn env() -> Env {
         thumbs_dir: books.join("thumbs"),
         thumbs: ThumbSizes { grid: (30, 45), hero: (60, 90) },
         exclude: vec![],
+        volume: None,
     };
     Env { _tmp: tmp, books, cfg }
 }
@@ -489,6 +490,7 @@ fn calibre_metadata_changes_reach_unchanged_books() {
         thumbs_dir: dir.path().join("t"),
         thumbs: Default::default(),
         exclude: vec![],
+        volume: None,
     })
     .unwrap();
     assert_eq!(lib.scan().unwrap().added, 1);

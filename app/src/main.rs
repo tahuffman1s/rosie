@@ -1,8 +1,11 @@
 //! Rosie. `rosie` on the device; `rosie --sim OUTDIR` draws every screen to PNG files.
 mod app;
 mod apps;
+mod audio;
+mod bluetooth;
 mod cal;
 mod covers;
+mod defaults;
 mod eink;
 mod idle;
 mod overnight;
@@ -21,8 +24,12 @@ mod usb;
 mod usbhost;
 mod vpn;
 mod firewall;
+mod folder;
 mod hwkeys;
+mod player;
 mod pointer;
+mod power;
+mod printers;
 #[allow(dead_code)]
 mod mock;
 mod screens;
@@ -126,7 +133,7 @@ fn sim(out: &Path) -> std::io::Result<()> {
 
     app.show(Screen::Root(Tab::Home));
     settings::sim_shots(&mut app, &mut p, &state, out)?;
-    for shots in [typo::sim_shots, quick::sim_shots, timeset::sim_shots, cal::sim_shots, apps::sim_shots, readx::sim_shots] {
+    for shots in [power::sim_shots, typo::sim_shots, quick::sim_shots, timeset::sim_shots, cal::sim_shots, apps::sim_shots, readx::sim_shots] {
         app.show(Screen::Root(Tab::Home));
         shots(&mut app, &mut p, &state, out)?;
     }

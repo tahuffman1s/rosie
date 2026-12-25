@@ -141,6 +141,70 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
     app.screen = Screen::Setting(Page::Sleeping);
     shot(app, p, state, out, "sleep-screen")?;
 
+    go(app, p, Page::Storage)?;
+    crate::sd::settle_space(app, p);
+    shot(app, p, state, out, "storage")?;
+    go(app, p, Page::BooksFolder)?;
+    shot(app, p, state, out, "books-folder")?;
+    if let Some(d) = app.folder_first() {
+        super::update(app, p, Msg::Folder(crate::folder::Msg::Enter(d)))?;
+        shot(app, p, state, out, "books-folder-inside")?;
+    }
+    app.show(Screen::Root(Tab::Settings));
+
+    // Printers: as a system that can print would report (the simulator cannot; nothing is run)
+    app.printers.available = true;
+    app.printers.st = crate::printers::parse_status("state=on\ndefault=Office\nprinter=Office\tidle\tipp://192.168.1.20/ipp/print\nprinter=Den\tprinting\tsocket://192.168.1.50:9100\njob=Den-12\tDen\n");
+    app.screen = Screen::Setting(Page::Printers);
+    shot(app, p, state, out, "printers")?;
+    app.printers.draft = crate::printers::Draft { name: "Office".into(), addr: "ipp://192.168.1.20/ipp/print".into(), focus: crate::printers::Field::Addr, ..Default::default() };
+    app.screen = Screen::Setting(Page::PrinterAdd);
+    shot(app, p, state, out, "printer-add")?;
+    app.printers.models = ["Epson ET-2750", "Epson ET-4750", "Epson Stylus C88", "Canon MX420", "Canon PIXMA iP4300"].iter().map(|n| (format!("gutenprint.5.3://{n}/expert"), format!("{n} - CUPS+Gutenprint v5.3.4"))).collect();
+    app.printers.query = "epson".into();
+    app.screen = Screen::Setting(Page::PrinterModels);
+    shot(app, p, state, out, "printer-models")?;
+    app.printers.available = false;
+    app.printers.st = Default::default();
+    app.show(Screen::Root(Tab::Settings));
+
+    // Sound: as a device with it would report (the simulator has none; nothing is run)
+    app.audio.st = crate::audio::Status {
+        ready: true,
+        running: true,
+        absent: false,
+        volume: 45,
+        muted: false,
+        outputs: vec![
+            crate::audio::Output { id: "51".into(), name: "Headphones".into(), in_use: true },
+            crate::audio::Output { id: "62".into(), name: "Bluetooth speaker".into(), in_use: false },
+        ],
+    };
+    let had = std::mem::replace(&mut app.audio.available, true);
+    app.audio.bt.adapter = true;
+    app.audio.bt.on = true;
+    app.audio.bt.devices = vec![
+        crate::bluetooth::Device { addr: "AA:BB:CC:00:00:01".into(), name: "Bluetooth speaker".into(), paired: true, connected: true },
+        crate::bluetooth::Device { addr: "AA:BB:CC:00:00:02".into(), name: "Travel earbuds".into(), paired: true, connected: false },
+        crate::bluetooth::Device { addr: "AA:BB:CC:00:00:03".into(), name: "Living room soundbar".into(), paired: false, connected: false },
+    ];
+    app.screen = Screen::Setting(Page::Sound);
+    shot(app, p, state, out, "sound")?;
+    app.screen = Screen::Setting(Page::Bluetooth);
+    shot(app, p, state, out, "bluetooth")?;
+    crate::player::on_open(app, p);
+    app.screen = Screen::Setting(Page::Player);
+    shot(app, p, state, out, "player")?;
+    app.audio.bt = Default::default();
+    app.show(Screen::Root(Tab::Settings));
+    shot(app, p, state, out, "root-sound")?;
+    app.quick.open = true;
+    shot(app, p, state, out, "quick-sound")?;
+    app.quick.open = false;
+    app.audio.available = had;
+    app.audio.st = Default::default();
+    app.show(Screen::Root(Tab::Settings));
+
     go(app, p, Page::Developer)?;
     shot(app, p, state, out, "developer")?;
     super::update(app, p, Msg::Dev(dev::Msg::Ask(BootTarget::Fel)))?;

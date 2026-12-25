@@ -72,7 +72,7 @@ fn clock_visible(app: &App) -> bool {
 /// drives from under the computer) keep the device awake. (Add apps that ask to stay awake
 /// here.)
 fn keep_awake(app: &App) -> bool {
-    crate::settings::wants_tick(app) || crate::apps::wants_tick(app) || crate::cal::syncing(app) || app.usb.locked()
+    crate::settings::wants_tick(app) || crate::apps::wants_tick(app) || crate::cal::syncing(app) || app.usb.locked() || crate::player::playing(app)
 }
 
 /// Time until the clock must be redrawn or the device must sleep; `None`: no deadline.

@@ -274,14 +274,40 @@ impl Ctx {
         }
     }
 
+    /// Ask Rosie to open a link (`https://..`, `http://..`, `mailto:..`) after this app
+    /// exits, in the app the user chose for it (Settings, Default apps: web browser,
+    /// email). Works like [`Ctx::open_in_reader`]: return the `Flow::Exit(0)` from `update`.
+    /// Without a chosen app Rosie says so; a Rosie that does not know default apps yet
+    /// answers that it could not find the book.
+    pub fn open_link(&mut self, link: &str) -> Flow {
+        match self.write_request_value("open", link) {
+            Ok(()) => Flow::Exit(0),
+            Err(e) => {
+                eprintln!("rosie-app: open_link: {e}");
+                Flow::Stay
+            }
+        }
+    }
+
+    /// What Rosie started this app to open (`ROSIE_OPEN`): the absolute path of a file, or
+    /// a link. `None` for an ordinary start. Set when the app is the user's default for
+    /// that kind of thing (Settings, Default apps).
+    pub fn open_target(&self) -> Option<&str> {
+        self.env.open.as_deref()
+    }
+
     fn write_request(&self, key: &str, path: &std::path::Path) -> io::Result<()> {
         let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+        self.write_request_value(key, &abs.to_string_lossy())
+    }
+
+    fn write_request_value(&self, key: &str, value: &str) -> io::Result<()> {
         let file = self.env.request_path();
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
         // A TOML basic string: escape backslash and quote.
-        let v = abs.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let v = value.replace('\\', "\\\\").replace('"', "\\\"");
         std::fs::write(file, format!("{key} = \"{v}\"\n"))
     }
 

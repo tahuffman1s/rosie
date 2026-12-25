@@ -26,6 +26,7 @@ fn eros_log_is_never_listed() {
         thumbs_dir: t.path().join("data/thumbs"),
         thumbs: ThumbSizes::default(),
         exclude: vec![],
+        volume: None,
     };
     let mut lib = Library::open(cfg).unwrap();
     lib.set_sources(vec![card.clone()], vec![]);

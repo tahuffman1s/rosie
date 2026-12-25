@@ -7,7 +7,7 @@
 //! Format, install layout and launching: `docs/apps.md`. The store logic itself
 //! (index, verify, install, remove) is `rosie_app::store`; network work runs on threads
 //! (`net`) that `tick` polls.
-mod fake;
+pub(crate) mod fake;
 pub mod host;
 mod net;
 mod shots;
@@ -195,7 +195,7 @@ impl State {
 
     /// Icon of an installed app at `px`: its SVG rendered at that size, or its PNG reduced
     /// to grey, else the placeholder SVG.
-    fn app_icon(&mut self, i: usize, px: u32) -> Rc<GreyImage> {
+    pub(crate) fn app_icon(&mut self, i: usize, px: u32) -> Rc<GreyImage> {
         let id = self.list[i].manifest.id.clone();
         let key = format!("{id}@{px}");
         if let Some(g) = self.icons.get(&key) {
@@ -442,9 +442,30 @@ pub fn settings_rows(_app: &App) -> Vec<E> {
 /// queued up is dropped. Problems are put in
 /// `app.apps.notice`. The caller redraws in full (`Msg::Launch` does).
 pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
+    launch_with(app, p, id, None)
+}
+
+/// An app may hand on to another this many times in a row (a book to the reader app, a
+/// link to the browser) before Rosie stops following.
+const MAX_HANDOFFS: usize = 8;
+
+/// [`launch`], started to open `open` (a file's path or a link: `ROSIE_OPEN`). What the app
+/// asks Rosie to open when it ends goes to the app chosen for it (`crate::defaults`), which
+/// is run next, or to Rosie's reader.
+pub fn launch_with(app: &mut App, p: &mut Platform, id: &str, open: Option<String>) {
+    let mut next = Some((id.to_string(), open));
+    for _ in 0..MAX_HANDOFFS {
+        let Some((id, open)) = next.take() else { return };
+        let Some(request) = run_app(app, p, &id, open) else { return };
+        next = open_request(app, p, &request, &id);
+    }
+}
+
+/// One run of an app. Returns its request file (which may not exist); `None`: not installed.
+fn run_app(app: &mut App, p: &mut Platform, id: &str, open: Option<String>) -> Option<PathBuf> {
     let Some(a) = app.apps.find(id) else {
         app.apps.notice = Some("That app is not installed any more.".into());
-        return;
+        return None;
     };
     let (m, dir) = (a.manifest.clone(), a.dir.clone());
     let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
@@ -460,9 +481,12 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
         sim_out: None,
         sim_script: None,
         keyboard: None,
+        open,
     };
     let _ = std::fs::create_dir_all(&data);
     let request = data.join("request.toml");
+    // A request left by a run that crashed is not this run's.
+    let _ = std::fs::remove_file(&request);
     let translate_keys = !host::reads_keyboard(&m.exec_path(&env.dir));
     // Hosted apps draw in portrait: the UI goes back to it while one runs (see `rotate`).
     let turned = crate::rotate::enter_app(app, p);
@@ -487,15 +511,11 @@ pub fn launch(app: &mut App, p: &mut Platform, id: &str) {
     crate::keymap::reload(app, p);
     // An app (Fonts) may have added or removed reader fonts.
     crate::typo::fonts_folder_changed(app);
-    open_request(app, &request);
+    Some(request)
 }
 
-/// The app asked Rosie to open a book: `request.toml` with `open = "<absolute path>"`.
-/// The file is deleted; the book is added to the library if it is not known.
-fn open_request(app: &mut App, request: &Path) {
-    let Ok(text) = std::fs::read_to_string(request) else { return };
-    let _ = std::fs::remove_file(request);
-    let Some(path) = text.parse::<toml::Table>().ok().and_then(|t| t.get("open")?.as_str().map(PathBuf::from)) else { return };
+/// The book at `path`, added to the library first if it is not known.
+fn find_book(app: &mut App, path: &Path) -> Option<rosie_library::BookId> {
     let find = |app: &App| app.all(rosie_library::Sort::Recent).iter().find(|b| b.path == path).map(|b| b.id);
     let mut id = find(app);
     if id.is_none() && path.is_file() {
@@ -503,12 +523,53 @@ fn open_request(app: &mut App, request: &Path) {
         app.changed();
         id = find(app);
     }
-    match id {
-        Some(id) => {
+    id
+}
+
+/// The app `from` asked Rosie to open something: `request.toml` with `open = "<absolute
+/// path or link>"`. The file is deleted. A book opens in Rosie's reader (added to the
+/// library if it is not known) unless a reader app is chosen; a link, a mail address or a
+/// sound file needs an app chosen for it (`crate::defaults`). `Some`: the app to run next
+/// and what it is to open. An app is never handed what it asked for itself.
+fn open_request(app: &mut App, p: &mut Platform, request: &Path, from: &str) -> Option<(String, Option<String>)> {
+    use crate::defaults::Role;
+    let text = std::fs::read_to_string(request).ok()?;
+    let _ = std::fs::remove_file(request);
+    let target = text.parse::<toml::Table>().ok().and_then(|t| t.get("open")?.as_str().map(str::to_string))?;
+    let role = crate::defaults::role_of(&target);
+    let chosen = crate::defaults::chosen(app, role);
+    if role != Role::Reader {
+        return match chosen {
+            Some(id) if id != from => Some((id, Some(target))),
+            Some(_) => None,
+            // No music app: Rosie plays the file itself, where the device has sound.
+            None if role == Role::Music && app.audio.ready() && Path::new(&target).is_file() => {
+                crate::player::play_path(app, Path::new(&target));
+                crate::player::on_open(app, p);
+                app.push(Screen::Setting(crate::settings::Page::Player));
+                None
+            }
+            None => {
+                app.apps.notice = Some(crate::defaults::none_chosen(role, &target));
+                None
+            }
+        };
+    }
+    let path = PathBuf::from(&target);
+    let Some(id) = find_book(app, &path) else {
+        app.apps.notice = Some(format!("The app asked for a book Rosie could not find: {}", path.display()));
+        return None;
+    };
+    match chosen {
+        Some(reader) if reader != from => {
+            crate::defaults::opened_elsewhere(app, id, p.clock.unix());
+            Some((reader, Some(target)))
+        }
+        _ => {
             app.push(Screen::Reader(id));
             crate::screens::reader::open(app, id);
+            None
         }
-        None => app.apps.notice = Some(format!("The app asked for a book Rosie could not find: {}", path.display())),
     }
 }
 
@@ -676,6 +737,7 @@ fn permission_text(name: &str) -> &'static str {
         "books-read" => "Read your books",
         "books-write" => "Add and change books",
         "network" => "Use the internet",
+        "audio" => "Play sound",
         _ => "Something this Rosie does not know",
     }
 }
@@ -689,6 +751,7 @@ fn perm_name(p: rosie_app::Permission) -> String {
         BooksRead => "books-read",
         BooksWrite => "books-write",
         Network => "network",
+        Audio => "audio",
         Unknown => "?",
     }
     .into()
@@ -780,16 +843,21 @@ fn overlays(app: &mut App, page: E) -> E {
         let backdrop = column(vec![]).flex(1, tappable(spacer_el(), close).el()).push(sh).el();
         page = overlay(vec![page, backdrop]).el();
     }
-    if let Some(text) = &app.apps.notice {
-        let col = column(vec![
-            padding((L, MARGIN, S, MARGIN), label("Heads up", TITLE).el()).el(),
-            note(text.clone(), BODY),
-            padding((L, MARGIN, L, MARGIN), row(vec![primary("OK", AppMsg::Apps(Msg::Dismiss)).el()]).justify(Justify::End).el()).el(),
-        ]);
-        let backdrop = column(vec![]).flex(1, tappable(spacer_el(), AppMsg::Apps(Msg::Dismiss)).el()).push(panel(col.el(), AppMsg::Swallow).el()).el();
-        page = overlay(vec![page, backdrop]).el();
-    }
     page
+}
+
+/// The notice (an app stopped with an error, nothing is chosen to open a link) over
+/// `page`, on any screen: an app can be started from Home or a book's page too
+/// (`crate::defaults`).
+pub fn notice_over(app: &App, page: E) -> E {
+    let Some(text) = &app.apps.notice else { return page };
+    let col = column(vec![
+        padding((L, MARGIN, S, MARGIN), label("Heads up", TITLE).el()).el(),
+        note(text.clone(), BODY),
+        padding((L, MARGIN, L, MARGIN), row(vec![primary("OK", AppMsg::Apps(Msg::Dismiss)).el()]).justify(Justify::End).el()).el(),
+    ]);
+    let backdrop = column(vec![]).flex(1, tappable(spacer_el(), AppMsg::Apps(Msg::Dismiss)).el()).push(panel(col.el(), AppMsg::Swallow).el()).el();
+    overlay(vec![page, backdrop]).el()
 }
 
 fn details_view(app: &mut App, id: &str) -> E {

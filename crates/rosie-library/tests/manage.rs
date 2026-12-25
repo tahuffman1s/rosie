@@ -21,6 +21,7 @@ fn env() -> Env {
         thumbs_dir: tmp.path().join("data/thumbs"),
         thumbs: ThumbSizes { grid: (30, 45), hero: (60, 90) },
         exclude: vec![],
+        volume: None,
     };
     Env { _tmp: tmp, root, cfg }
 }

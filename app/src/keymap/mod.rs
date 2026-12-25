@@ -79,10 +79,16 @@ pub enum Action {
     RefreshScreen,
     Sleep,
     OpenLibrary,
+    /// The power menu: sleep, restart, power off (`crate::power`).
+    PowerMenu,
+    /// Sound, where the device has it (`crate::audio`); nothing elsewhere.
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
 }
 
 impl Action {
-    const ALL: [(&'static str, Action); 13] = [
+    const ALL: [(&'static str, Action); 17] = [
         ("none", Action::None),
         ("next_page", Action::NextPage),
         ("prev_page", Action::PrevPage),
@@ -96,6 +102,10 @@ impl Action {
         ("refresh_screen", Action::RefreshScreen),
         ("sleep", Action::Sleep),
         ("open_library", Action::OpenLibrary),
+        ("power_menu", Action::PowerMenu),
+        ("volume_up", Action::VolumeUp),
+        ("volume_down", Action::VolumeDown),
+        ("toggle_mute", Action::ToggleMute),
     ];
 }
 
@@ -121,6 +131,9 @@ impl Default for Keymap {
             ] {
                 bind.insert((ctx, k, Press::Short), a);
             }
+            // Holding the power key opens the power menu. (With a long press bound, the
+            // short press acts when the key is let go.)
+            bind.insert((ctx, Logical::Power, Press::Long), Action::PowerMenu);
         }
         Keymap { long_press_ms: 600, double_press_ms: 0, bind }
     }
@@ -359,6 +372,14 @@ impl Keys {
 /// Run one action (the one place that maps actions to Rosie's messages).
 pub fn run(app: &mut App, p: &mut Platform, action: Action) -> io::Result<()> {
     let reading = context(&app.screen) == Context::Reader;
+    // Over the power menu the keys only work the menu: power again or anything else puts
+    // it away.
+    if app.power.open {
+        return match action {
+            Action::None | Action::Select => Ok(()),
+            _ => app.dispatch(p, Msg::Power(crate::power::Msg::Close)),
+        };
+    }
     let msg = match action {
         Action::None | Action::Select => return Ok(()),
         Action::NextPage | Action::PrevPage if reading && app.readx.zones.swap_keys => {
@@ -384,6 +405,11 @@ pub fn run(app: &mut App, p: &mut Platform, action: Action) -> io::Result<()> {
         }
         Action::Sleep => return crate::settings::power_key(app, p),
         Action::OpenLibrary => Msg::Tab(Tab::Library),
+        Action::PowerMenu => Msg::Power(crate::power::Msg::Open),
+        Action::VolumeUp | Action::VolumeDown | Action::ToggleMute if !app.audio.ready() => return Ok(()),
+        Action::VolumeUp => crate::audio::step_msg(crate::audio::KEY_STEP),
+        Action::VolumeDown => crate::audio::step_msg(-crate::audio::KEY_STEP),
+        Action::ToggleMute => crate::audio::mute_msg(),
     };
     app.dispatch(p, msg)
 }

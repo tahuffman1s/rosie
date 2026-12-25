@@ -14,6 +14,8 @@ pub enum Permission {
     BooksRead,
     BooksWrite,
     Network,
+    /// Play sound (where the device has it).
+    Audio,
     /// A permission this version of Rosie does not know.
     #[serde(other)]
     Unknown,
@@ -49,6 +51,10 @@ pub struct Manifest {
     pub author: String,
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    /// What the app can be the default for (Settings, Default apps): `reader`, `browser`,
+    /// `email`, `music`. Names this Rosie does not know are kept and ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
 }
 
 fn zero_version() -> String {

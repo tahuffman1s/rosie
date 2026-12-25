@@ -61,6 +61,19 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
     app.apps.sheet = None;
     app.apps.confirm = None;
 
+    // Settings, Default apps: the chooser with these apps, one of them chosen.
+    let was = app.prefs.str("default.reader").map(str::to_string);
+    app.prefs.set("default.reader", "dev.example.notes");
+    app.show(Screen::Setting(crate::settings::Page::Group(crate::settings::Group::Defaults)));
+    shot(app, p, state, out, "defaults")?;
+    app.show(Screen::Setting(crate::settings::Page::DefaultApp(crate::defaults::Role::Reader)));
+    shot(app, p, state, out, "default-reader")?;
+    match was {
+        Some(v) => app.prefs.set("default.reader", v),
+        None => app.prefs.remove("default.reader"),
+    }
+    app.show(Screen::Root(Tab::Apps));
+
     update(app, p, Msg::ShowDetails("dev.example.notes".into()))?;
     shot(app, p, state, out, "details")?;
     app.show(Screen::Root(Tab::Apps));
