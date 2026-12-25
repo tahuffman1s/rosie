@@ -157,6 +157,15 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
     app.printers.st = crate::printers::parse_status("state=on\ndefault=Office\nprinter=Office\tidle\tipp://192.168.1.20/ipp/print\nprinter=Den\tprinting\tsocket://192.168.1.50:9100\njob=Den-12\tDen\n");
     app.screen = Screen::Setting(Page::Printers);
     shot(app, p, state, out, "printers")?;
+    let found = |name: &str, model: &str, place: &str, uri: &str, driverless| rosie_platform::mdns::Found { name: name.into(), model: model.into(), place: place.into(), uri: uri.into(), driverless };
+    app.printers.found = vec![
+        found("Brother HL-L2350DW", "Brother HL-L2350DW series", "Upstairs", "ipp://192.168.1.31/ipp/print", true),
+        found("Office", "EPSON ET-2750 Series", "", "ipp://192.168.1.20/ipp/print", true),
+        found("Canon MX420", "Canon MX420 series", "", "socket://192.168.1.44:9100", false),
+    ];
+    app.screen = Screen::Setting(Page::PrinterFind);
+    shot(app, p, state, out, "printer-find")?;
+    app.printers.found.clear();
     app.printers.draft = crate::printers::Draft { name: "Office".into(), addr: "ipp://192.168.1.20/ipp/print".into(), focus: crate::printers::Field::Addr, ..Default::default() };
     app.screen = Screen::Setting(Page::PrinterAdd);
     shot(app, p, state, out, "printer-add")?;

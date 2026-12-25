@@ -60,7 +60,7 @@ pub const TABLE: &[Item] = &[
     Item { name: "Sound", section: "Sound", keywords: "audio volume mute loud quiet speaker headphones output bluetooth pipewire music", root: false, target: || open(Page::Sound) },
     Item { name: "Bluetooth", section: "Sound", keywords: "bluetooth headphones earbuds speaker pair wireless audio connect", root: false, target: || open(Page::Bluetooth) },
     Item { name: "Play a file", section: "Sound", keywords: "music audiobook player play song track mp3 listen audio", root: false, target: || open(Page::Player) },
-    Item { name: "Printers", section: "Wi-Fi & connections", keywords: "printer print cups gutenprint ipp airprint paper driver add remove default", root: false, target: || open(Page::Printers) },
+    Item { name: "Printers", section: "Wi-Fi & connections", keywords: "printer print cups gutenprint ipp airprint paper driver add remove default find discover network", root: false, target: || open(Page::Printers) },
     Item { name: "Wi-Fi", section: "Wi-Fi & connections", keywords: "wifi wireless network internet", root: true, target: || open(Page::Wifi) },
     Item { name: "Airplane mode", section: "Wi-Fi & connections", keywords: "flight offline radio", root: true, target: || AppMsg::Quick(crate::quick::Msg::Airplane) },
     Item { name: "Calibre", section: "Wi-Fi & connections", keywords: "wireless device library sync books", root: true, target: || AppMsg::Cal(crate::cal::Msg::Open(crate::cal::Page::Main)) },

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub mod eros;
 pub mod keyboard;
+pub mod mdns;
 pub mod sim;
 pub mod storage;
 pub mod ntp;

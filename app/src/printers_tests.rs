@@ -57,6 +57,8 @@ fn rig(state: &str) -> Rig {
     }
     app.printers.cmd = cmd;
     app.printers.available = true;
+    // Never the real network.
+    app.printers.finder = Some(|_| Ok(()));
     app.screen = Screen::Root(Tab::Settings);
     Rig { p, app, dir }
 }
@@ -94,6 +96,24 @@ impl Rig {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("it never finished");
+    }
+    /// Open the find page and let the clock run until the looking is over.
+    fn look(&mut self, finder: Finder) {
+        self.app.printers.finder = Some(finder);
+        self.open(Page::PrinterFind);
+        assert!(self.app.printers.finding() && poll_timeout(&self.app).is_some());
+        self.found();
+    }
+    fn found(&mut self) {
+        for _ in 0..400 {
+            self.app.skew_ms += 600;
+            self.app.tick(&mut self.p).unwrap();
+            if !self.app.printers.finding() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("it never finished looking");
     }
     fn office_and_den(&mut self) {
         self.put("state", "on");
@@ -172,7 +192,7 @@ fn a_printer_is_set_up_from_a_name_and_an_address() {
     let mut r = rig("off");
     start(&mut r.app, &mut r.p);
     r.open(Page::Printers);
-    assert!(r.has(&set(SMsg::Open(Page::PrinterAdd))));
+    assert!(r.has(&set(SMsg::Open(Page::PrinterFind))));
     r.open(Page::PrinterAdd);
     assert_eq!(r.app.printers.draft.addr, "ipp://");
 
@@ -204,7 +224,7 @@ fn a_printer_is_set_up_from_a_name_and_an_address() {
     assert_eq!(r.app.printers.adding(), Some("myOffice"));
     assert_eq!(poll_timeout(&r.app), Some(Duration::ZERO));
     r.app.redraw(&mut r.p, Change::Content).unwrap();
-    assert!(!r.has(&set(SMsg::Open(Page::PrinterAdd))));
+    assert!(!r.has(&set(SMsg::Open(Page::PrinterFind))));
     r.settle();
     assert!(r.file("log").ends_with("add myOffice ipp://10.0.0.9/ipp/print everywhere\nstatus"));
     assert_eq!(r.app.printers.note, None);
@@ -233,7 +253,7 @@ fn a_printer_that_does_not_answer_is_said_on_the_list() {
     assert_eq!(r.app.printers.note.as_deref(), Some("far was not set up: Unable to connect: Host is down"));
     assert!(r.app.printers.st.printers.is_empty());
     r.app.redraw(&mut r.p, Change::Content).unwrap();
-    assert!(r.has(&set(SMsg::Open(Page::PrinterAdd))), "and another try is offered");
+    assert!(r.has(&set(SMsg::Open(Page::PrinterFind))), "and another try is offered");
 }
 
 #[test]
@@ -336,4 +356,87 @@ fn a_keyboard_types_into_the_fields() {
     assert_eq!(crate::hwkeys::field_msg(&r.app, KeyPress::Literal('a')), Some(m(Msg::Key(KeyPress::Literal('a')))));
     r.open(Page::PrinterModels);
     assert_eq!(crate::hwkeys::field_msg(&r.app, KeyPress::Literal('a')), Some(m(Msg::QueryKey(KeyPress::Literal('a')))));
+}
+
+fn seen(name: &str, model: &str, uri: &str, driverless: bool) -> Found {
+    Found { name: name.into(), model: model.into(), place: String::new(), uri: uri.into(), driverless }
+}
+
+/// Two printers, the second heard later; one with an address that is not one.
+fn two(on: &mut dyn FnMut(Vec<Found>) -> bool) -> io::Result<()> {
+    let hall = seen("Hall (EPSON)", "EPSON ET-2750", "ipp://10.0.0.20/ipp/print", true);
+    on(vec![hall.clone(), seen("evil", "", "ipp://10.0.0.1/$(reboot)", true)]);
+    on(vec![seen("Attic", "Canon MX420", "socket://10.0.0.44:9100", false), hall]);
+    Ok(())
+}
+
+#[test]
+fn a_printer_found_on_the_network_is_set_up_with_a_tap() {
+    let mut r = rig("off");
+    r.open(Page::Printers);
+    r.look(two);
+    // In the order they answered.
+    assert_eq!(r.app.printers.found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Hall (EPSON)", "Attic"]);
+    assert_eq!(poll_timeout(&r.app), None, "nothing left to wait for");
+    let pick = Msg::Pick("Hall (EPSON)".into());
+    assert!(r.has(&m(pick.clone())) && r.has(&m(Msg::Find)) && r.has(&set(SMsg::Open(Page::PrinterAdd))));
+    r.send(Msg::Pick("nobody".into()));
+    assert_eq!(r.app.screen, Screen::Setting(Page::PrinterFind));
+    r.send(pick.clone());
+    assert_eq!(r.app.screen, Screen::Setting(Page::PrinterAdd));
+    r.send(Msg::Add);
+    // Straight to the list, not to the find page.
+    assert_eq!(r.app.screen, Screen::Setting(Page::Printers));
+    r.settle();
+    assert!(r.file("log").contains("add Hall_EPSON ipp://10.0.0.20/ipp/print everywhere"));
+    // Found again, it is not offered again.
+    r.look(two);
+    assert!(!r.has(&m(pick)) && r.has(&m(Msg::Pick("Attic".into()))));
+    // And a page opened to type an address starts empty.
+    r.open(Page::PrinterAdd);
+    assert_eq!(r.app.printers.draft, Draft::default());
+}
+
+#[test]
+fn a_found_printer_that_needs_a_driver_asks_for_one() {
+    let mut r = rig("off");
+    r.open(Page::Printers);
+    r.look(two);
+    r.send(Msg::Pick("Attic".into()));
+    assert!(r.app.printers.draft.hint.as_deref().unwrap().contains("Canon MX420"));
+    r.send(Msg::Add);
+    assert_eq!(r.app.printers.draft.err.as_deref(), Some("Choose the printer's driver first."));
+    assert!(!r.file("log").contains("add "));
+    r.open(Page::PrinterModels);
+    r.send(Msg::Model("gutenprint.5.3://bjc-MX420/expert".into()));
+    r.send(Msg::Add);
+    r.settle();
+    assert!(r.file("log").contains("add Attic socket://10.0.0.44:9100 gutenprint.5.3://bjc-MX420/expert"));
+}
+
+#[test]
+fn finding_nothing_is_said_and_can_be_tried_again() {
+    let mut r = rig("off");
+    r.look(|_| Err(io::Error::other("not connected to a network")));
+    assert_eq!(r.app.printers.find_err.as_deref(), Some("not connected to a network"));
+    r.app.printers.finder = Some(two);
+    r.send(Msg::Find);
+    assert_eq!(r.app.printers.find_err, None);
+    r.found();
+    assert_eq!(r.app.printers.found.len(), 2);
+    // A thread that dies ends the looking as well.
+    r.app.printers.finder = Some(|_| panic!("on purpose"));
+    r.send(Msg::Find);
+    r.found();
+    assert!(r.app.printers.found.is_empty());
+}
+
+#[test]
+fn a_name_is_made_of_what_a_printer_calls_itself() {
+    let taken = [Printer { name: "office".into(), ..Default::default() }, Printer { name: "Office_2".into(), ..Default::default() }];
+    for (from, want) in [("EPSON ET-2750 Series", "EPSON_ET-2750_Series"), ("Brother HL [30:05]", "Brother_HL_30_05"), ("Office", "Office_3"), ("--\u{e9}", "Printer"), ("", "Printer")] {
+        assert_eq!(name_from(from, &taken), want);
+    }
+    let long = name_from(&"x".repeat(80), &taken);
+    assert_eq!((long.len(), name_error(&long)), (36, None));
 }
