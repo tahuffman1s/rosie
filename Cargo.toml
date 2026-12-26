@@ -9,13 +9,16 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/tahuffman1s/rosie"
 
 [workspace.dependencies]
-rosie-platform = { path = "crates/rosie-platform" }
-rosie-ui = { path = "crates/rosie-ui" }
+# The SDK, which apps are made with too, in its own repository: all at the same commit. sdk.yml
+# moves it on. To try a change of it: README.md.
+rosie-platform = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "abc613b42f15" }
+rosie-ui = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "abc613b42f15" }
+rosie-dict = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "abc613b42f15" }
+rosie-app = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "abc613b42f15" }
+rosie-update = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "abc613b42f15" }
 rosie-markdown = { path = "crates/rosie-markdown" }
 rosie-library = { path = "crates/rosie-library" }
 rosie-reader = { path = "crates/rosie-reader" }
-rosie-dict = { path = "crates/rosie-dict" }
-rosie-app = { path = "crates/rosie-app" }
 
 [profile.release]
 opt-level = "s"

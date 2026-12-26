@@ -12,7 +12,7 @@ rosie-library.workspace = true
 rosie-reader.workspace = true
 rosie-dict.workspace = true
 rosie-app = { workspace = true, features = ["store"] }
-rosie-update = { path = "../crates/rosie-update" }
+rosie-update.workspace = true
 rosie-calibre = { path = "../crates/rosie-calibre" }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 toml = "0.8"

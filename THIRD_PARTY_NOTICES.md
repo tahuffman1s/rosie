@@ -25,13 +25,14 @@ linked statically into the binary.
 
 MIT License, Copyright (c) Tailwind Labs, Inc. https://github.com/tailwindlabs/heroicons
 
-The unmodified 24 px outline and solid SVGs are in assets/icons/heroicons/ (the full licence
-text is assets/icons/heroicons/LICENSE; tag and checksum in its README.md). They are
+The unmodified 24 px outline and solid SVGs are in the Rosie SDK
+(https://github.com/tahuffman1s/rosie-sdk), assets/icons/heroicons/ (the full licence
+text is assets/icons/heroicons/LICENSE there; tag and checksum in its README.md). They are
 converted to Rust constants at build time and drawn as the interface icons.
 
 ## Fonts (SIL Open Font License 1.1)
 
-Embedded in the binary; the licence file of each family is in assets/fonts/ (LICENSE-*.txt)
+Embedded in the binary; the licence file of each family is in assets/fonts/ of the SDK (LICENSE-*.txt)
 and in `/usr/share/licenses/rosie/fonts/`:
 
 - Inter 4.1 (Copyright (c) 2016 The Inter Project Authors), LICENSE-Inter.txt

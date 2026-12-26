@@ -13,6 +13,7 @@ rosie-djvu = { path = "../rosie-djvu" }
 cc = "1"
 
 [dev-dependencies]
+rosie-ui.workspace = true
 rosie-djvu = { path = "../rosie-djvu", features = ["testing"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 png = "0.17"

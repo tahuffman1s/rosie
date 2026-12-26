@@ -9,7 +9,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn font(file: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)
+    PathBuf::from(rosie_ui::text::FONTS_DIR).join(file)
 }
 
 fn small() -> Reflow {

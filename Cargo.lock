@@ -1030,7 +1030,8 @@ dependencies = [
 
 [[package]]
 name = "rosie-app"
-version = "0.2.13"
+version = "0.3.0"
+source = "git+https://github.com/tahuffman1s/rosie-sdk?rev=abc613b42f15#abc613b42f15ee5c07c373ee278fb4417dfc689b"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1042,7 +1043,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
- "tempfile",
  "toml",
 ]
 
@@ -1058,10 +1058,10 @@ dependencies = [
 
 [[package]]
 name = "rosie-dict"
-version = "0.2.13"
+version = "0.3.0"
+source = "git+https://github.com/tahuffman1s/rosie-sdk?rev=abc613b42f15#abc613b42f15ee5c07c373ee278fb4417dfc689b"
 dependencies = [
  "flate2",
- "tempfile",
 ]
 
 [[package]]
@@ -1102,7 +1102,8 @@ dependencies = [
 
 [[package]]
 name = "rosie-platform"
-version = "0.2.13"
+version = "0.3.0"
+source = "git+https://github.com/tahuffman1s/rosie-sdk?rev=abc613b42f15#abc613b42f15ee5c07c373ee278fb4417dfc689b"
 dependencies = [
  "libc",
  "png 0.17.16",
@@ -1115,15 +1116,16 @@ dependencies = [
  "cc",
  "png 0.17.16",
  "rosie-djvu",
+ "rosie-ui",
  "zip 2.6.1",
 ]
 
 [[package]]
 name = "rosie-ui"
-version = "0.2.13"
+version = "0.3.0"
+source = "git+https://github.com/tahuffman1s/rosie-sdk?rev=abc613b42f15#abc613b42f15ee5c07c373ee278fb4417dfc689b"
 dependencies = [
  "cosmic-text",
- "png 0.18.1",
  "resvg",
  "rosie-platform",
  "tiny-skia",
@@ -1132,7 +1134,8 @@ dependencies = [
 
 [[package]]
 name = "rosie-update"
-version = "0.2.13"
+version = "0.3.0"
+source = "git+https://github.com/tahuffman1s/rosie-sdk?rev=abc613b42f15#abc613b42f15ee5c07c373ee278fb4417dfc689b"
 dependencies = [
  "flate2",
  "libc",
