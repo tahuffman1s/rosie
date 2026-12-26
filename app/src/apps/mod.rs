@@ -226,7 +226,7 @@ impl State {
 }
 
 /// The app placeholder (own work, AGPL): shown for apps without a usable icon.
-const PLACEHOLDER_SVG: &[u8] = include_bytes!("../../../assets/icons/brand/app-placeholder.svg");
+use rosie_ui::icons::APP_PLACEHOLDER as PLACEHOLDER_SVG;
 
 /// Grey tile of `px` x `px`: the SVG rendered at that size, or the PNG, or the placeholder.
 fn icon_grey(bytes: Option<&[u8]>, svg: bool, px: u32) -> GreyImage {

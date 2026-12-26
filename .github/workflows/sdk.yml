@@ -1,0 +1,21 @@
+# Every hour: takes a newer commit of the Rosie SDK when a part of it that Rosie uses has changed,
+# if Rosie's tests pass with it. That releases nothing: Rosie is released when its version is
+# raised (tag.yml), and has the newest SDK then. How: rosie-sdk, README.md, "How an
+# update travels". Started by hand it does so at once.
+name: sdk
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+jobs:
+  follow:
+    uses: tahuffman1s/rosie-sdk/.github/workflows/follow.yml@main
+    with:
+      release: false

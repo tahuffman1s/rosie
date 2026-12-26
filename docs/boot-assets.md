@@ -59,7 +59,7 @@ reader never sees a half-written file; it may see the `.gray` of a new picture a
 ## Rotation to the panel
 
 The panel scans **1200 x 825** (landscape, 1200 per line, 825 lines). Rosie's display
-code (`crates/rosie-platform/src/eros/display.rs`) rotates the portrait frame like this:
+code (`rosie-sdk/crates/rosie-platform/src/eros/display.rs`) rotates the portrait frame like this:
 
 ```
 portrait (x, y)  ->  panel column = y, panel row = 824 - x

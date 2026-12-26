@@ -105,6 +105,16 @@ jobs:
           file "$bin" | grep -q "statically linked" || { echo "::error::rosie is not statically linked"; exit 1; }
           rustc -V | tee "$RUNNER_TEMP/toolchain"
 
+      # The packing and signing tools are examples of the SDK's rosie-update: from the very commit
+      # that Rosie is built with (Cargo.toml).
+      - name: The SDK that Rosie names
+        run: |
+          set -eu
+          rev=$(sed -n 's/^rosie-update = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+          [ -n "$rev" ]
+          git clone -q https://github.com/tahuffman1s/rosie-sdk "$RUNNER_TEMP/sdk"
+          git -C "$RUNNER_TEMP/sdk" checkout -q --detach "$rev"
+
       - name: Package
         env:
           VERSION: ${{ steps.ver.outputs.version }}
@@ -120,7 +130,7 @@ jobs:
           git fetch -q --unshallow origin 2>/dev/null || true
           noted=$(git log -1 --format=%H -G'^version = "' -- Cargo.toml)
           { echo "Rosie $VERSION"; echo; git log -1 --format=%b "${noted:-HEAD}"; } > "$RUNNER_TEMP/notes.md"
-          cargo run --release --locked -q -p rosie-update --example rosie-package -- \
+          cargo run --manifest-path "$RUNNER_TEMP/sdk/Cargo.toml" --release --locked -q -p rosie-update --example rosie-package -- \
             --bin "target/$TARGET/release/rosie" --version "$VERSION" --rev "$rev" \
             --gz-url "https://github.com/$REPO/releases/download/v$VERSION/rosie-$VERSION-armv7.gz" \
             --notes "$RUNNER_TEMP/notes.md" --toolchain "$(cat "$RUNNER_TEMP/toolchain")" --out "$out"
@@ -152,13 +162,23 @@ jobs:
           name: rosie-package
           path: ${{ runner.temp }}/release
 
+      # The packing and signing tools are examples of the SDK's rosie-update: from the very commit
+      # that Rosie is built with (Cargo.toml).
+      - name: The SDK that Rosie names
+        run: |
+          set -eu
+          rev=$(sed -n 's/^rosie-update = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+          [ -n "$rev" ]
+          git clone -q https://github.com/tahuffman1s/rosie-sdk "$RUNNER_TEMP/sdk"
+          git -C "$RUNNER_TEMP/sdk" checkout -q --detach "$rev"
+
       # Build the signing and checking tools BEFORE the secret exists: no build script or proc macro
       # of any dependency ever runs while the key is in the environment or on disk.
       - name: Build the signing tools (no secret yet)
         run: |
           set -eu
-          cargo build --release --locked -q -p rosie-update --example sign --example rosie-package
-          cp target/release/examples/sign target/release/examples/rosie-package "$RUNNER_TEMP/"
+          cargo build --manifest-path "$RUNNER_TEMP/sdk/Cargo.toml" --release --locked -q -p rosie-update --example sign --example rosie-package
+          cp "$RUNNER_TEMP/sdk/target/release/examples/sign" "$RUNNER_TEMP/sdk/target/release/examples/rosie-package" "$RUNNER_TEMP/"
 
       - name: Sign the manifest
         env:
@@ -179,7 +199,7 @@ jobs:
           out=$RUNNER_TEMP/release
           # the compiled-in key is the key file
           pub=$(sed -n 2p keys/rosie-release.pub)
-          grep -q "\"$pub\"" crates/rosie-update/src/lib.rs
+          grep -q "\"$pub\"" "$RUNNER_TEMP/sdk/crates/rosie-update/src/lib.rs"
           # signature (trusted comment file:rosie-package.json) and the manifest rules, with the
           # same code the device runs
           "$RUNNER_TEMP/rosie-package" verify keys/rosie-release.pub "$out" ||

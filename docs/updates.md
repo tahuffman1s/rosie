@@ -42,7 +42,7 @@ you change Rosie for a new system level, set both constants to that level in the
 A newer Rosie whose range does not contain the system's level is reported as *incompatible*
 (`rosiepkg::CheckOutcome::Incompatible`): the system needs an update first, or Rosie is ahead of it.
 
-## Client flow (all in `crates/rosie-update`)
+## Client flow (all in `rosie-update`, a crate of the SDK)
 
 1. `launch::status(LAUNCH_BIN)` reads `interface`, the built-in version and the packages. A missing
    launcher is `SystemError::Unsupported`: the system cannot take packages.

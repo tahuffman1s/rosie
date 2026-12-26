@@ -16,7 +16,7 @@
 //! `reader.margin_v` (pt), `reader.justify`, `reader.hyphenate`, `ui.text_size`
 //! (small | normal | large).
 //!
-//! The reader fonts are bundled (assets/fonts); user fonts are every .ttf/.otf in
+//! The reader fonts are bundled (the SDK's assets/fonts); user fonts are every .ttf/.otf in
 //! `<books>/fonts` (eros: /mnt/ext1/fonts), grouped into families by file name.
 //! Hyphenation is English-only (Liang patterns in the reader crate's shim).
 use crate::app::{App, Msg as AppMsg, Screen};

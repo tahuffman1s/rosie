@@ -940,7 +940,7 @@ fn page_turns_before_counting_visit_every_page_once() {
 fn bold_font_files_on_and_off_come_back() {
     // As the app does it: bold weight sets the bold file as the regular face and bolds the
     // text; normal weight goes back to the regular file. MuPDF kept the bold face in use.
-    let font = |f: &str| Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(f));
+    let font = |f: &str| Some(PathBuf::from(rosie_ui::text::FONTS_DIR).join(f));
     let normal = Reflow { font: font("Bitter-Regular.ttf"), font_bold: font("Bitter-Bold.ttf"), font_italic: font("Bitter-Italic.ttf"), ..small() };
     let bold = Reflow { font: font("Bitter-Bold.ttf"), bold: true, ..normal.clone() };
     let p = write("bold.epub", &make_epub());
