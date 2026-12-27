@@ -94,6 +94,15 @@ tile has accumulated since its last flash:
 - images: GC16 partial; clock and status ticks: the smallest quiet update.
 - Settings > Screen: Screen speed (Speed / Balanced / Quality biases all thresholds), and
   switches for Fast mode, Black/white mode and Auto clear ghosting.
+- shadow tracking (Settings > Screen, off as it comes; an experiment): the clean-up of a
+  Fast area is a grey update, or a flash of the area when it has been through much. As it
+  comes, "much" is a count of updates per tile. With the switch on it is what Tusche's
+  count of shadows (`tusche::ghost`, `Planner::set_foresee`) says the quick modes left
+  there, pixel by pixel, from what was really sent: a pixel turned there and back owes
+  nothing, and a shadow counts twice where the picture is flat. Its weights are guesses
+  until fitted to the panel. `ui.refresh.foresee_flash` in `settings.txt` is the bound from
+  which an area is flashed (2000 if not set; 0 never), and the refresh log prints what was
+  foreseen at every clean-up, to choose it by. The flashes while reading are not touched.
 - `ROSIE_REFRESH_LOG=1`: one stderr line per refresh with mode, area and reason.
 - The simulator shows Fast areas thresholded (`SimState::fast_pixels`), so tests check that
   the clean-up always follows (`app/src/eink.rs` tests, `refresh` tests).

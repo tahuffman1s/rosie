@@ -72,6 +72,7 @@ pub const TABLE: &[Item] = &[
     Item { name: "Direct mode", section: "Screen", keywords: "refresh direct drive fast quick e-ink speed", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleDirect) },
     Item { name: "Pictures as dots", section: "Screen", keywords: "refresh covers pictures dots halftone dither fast e-ink grey gray", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleDots) },
     Item { name: "Quick greys", section: "Screen", keywords: "refresh grey gray gl16 speed shadows ghosting e-ink", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleGreys) },
+    Item { name: "Shadow tracking", section: "Screen", keywords: "refresh ghosting shadows flash foresee tusche experimental e-ink", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleForesee) },
     Item { name: "Auto clear ghosting", section: "Screen", keywords: "refresh ghosting flash automatic e-ink", root: true, target: || AppMsg::Eink(crate::eink::Msg::ToggleGhost) },
     Item { name: "Boot logo", section: "Sleep & power", keywords: "startup image splash picture", root: true, target: || open(Page::Images(Kind::Logo)) },
     Item { name: "Sleep image", section: "Sleep & power", keywords: "standby screensaver picture cover", root: true, target: || open(Page::Images(Kind::Sleep)) },

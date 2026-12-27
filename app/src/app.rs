@@ -333,6 +333,7 @@ impl App {
             planner: {
                 let mut pl = Planner::new(w, h);
                 pl.set_policy(crate::eink::policy(&prefs));
+                pl.set_foresee(crate::eink::foresee(&prefs));
                 pl
             },
             rec: Recognizer::new(),
@@ -1117,6 +1118,16 @@ impl App {
     /// The refresh policy's settings changed (`crate::eink`).
     pub(crate) fn set_refresh_policy(&mut self, pol: rosie_ui::refresh::Policy) {
         self.planner.set_policy(pol);
+    }
+
+    /// Shadow tracking was switched (`crate::eink`).
+    pub(crate) fn set_refresh_foresee(&mut self, f: Option<rosie_ui::refresh::Foresee>) {
+        self.planner.set_foresee(f);
+    }
+
+    /// What was foreseen at the last clean-up, with shadow tracking on.
+    pub(crate) fn refresh_foreseen(&self) -> &[(rosie_platform::Rect, u32)] {
+        self.planner.foreseen()
     }
 
     /// Every fast-mode area gets its quality update now, without waiting for the timer.

@@ -327,6 +327,7 @@ fn group_rows(app: &App, g: Group) -> Vec<E> {
                 choice("Direct mode", "Quicker still than fast mode, where the screen can do it", on_off(pol.direct), AppMsg::Eink(crate::eink::Msg::ToggleDirect)),
                 choice("Pictures as dots", "Covers stay pictures while a screen is shown fast", on_off(crate::eink::dots(&app.prefs)), AppMsg::Eink(crate::eink::Msg::ToggleDots)),
                 choice("Quick greys", "Grey updates in half the time; may leave faint shadows", on_off(crate::eink::quick_greys(&app.prefs)), AppMsg::Eink(crate::eink::Msg::ToggleGreys)),
+                choice("Shadow tracking", "Experimental: flashes a fast area only where shadows are expected", on_off(crate::eink::foresee(&app.prefs).is_some()), AppMsg::Eink(crate::eink::Msg::ToggleForesee)),
                 choice("Auto clear ghosting", "Flashes by itself when shadows have built up", on_off(pol.flash_promote), AppMsg::Eink(crate::eink::Msg::ToggleGhost)),
             ]
         }

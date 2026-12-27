@@ -13,7 +13,7 @@ use rosie_ui::refresh::{Bias, Change, Decision};
 
 /// Settings keys (the SDK's: apps refresh the panel as the user chose too).
 pub use rosie_app::prefs::{
-    dots, quick_greys, refresh_policy as policy, REFRESH_DOTS as DOTS, REFRESH_BIAS as BIAS, REFRESH_DIRECT as DIRECT, REFRESH_DU as DU, REFRESH_FAST as FAST, REFRESH_GHOST as GHOST,
+    dots, foresee, quick_greys, refresh_policy as policy, REFRESH_DOTS as DOTS, REFRESH_FORESEE as FORESEE, REFRESH_BIAS as BIAS, REFRESH_DIRECT as DIRECT, REFRESH_DU as DU, REFRESH_FAST as FAST, REFRESH_GHOST as GHOST,
     REFRESH_GREYS as GREYS,
 };
 
@@ -26,6 +26,7 @@ pub enum Msg {
     ToggleDirect,
     ToggleGreys,
     ToggleDots,
+    ToggleForesee,
 }
 
 pub fn bias_label(b: Bias) -> &'static str {
@@ -70,9 +71,11 @@ pub fn update(app: &mut App, _p: &mut Platform, msg: Msg) -> io::Result<Change> 
         Msg::ToggleDirect => app.prefs.set(DIRECT, if pol.direct { "off" } else { "on" }),
         Msg::ToggleGreys => app.prefs.set(GREYS, if quick_greys(&app.prefs) { "off" } else { "on" }),
         Msg::ToggleDots => app.prefs.set(DOTS, if dots(&app.prefs) { "off" } else { "on" }),
+        Msg::ToggleForesee => app.prefs.set(FORESEE, if foresee(&app.prefs).is_some() { "off" } else { "on" }),
     }
     let pol = policy(&app.prefs);
     app.set_refresh_policy(pol);
+    app.set_refresh_foresee(foresee(&app.prefs));
     Ok(Change::Content)
 }
 
@@ -103,6 +106,17 @@ fn log_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("ROSIE_REFRESH_LOG").is_some_and(|v| v != "0"))
 }
 
+/// With shadow tracking on and `ROSIE_REFRESH_LOG` set: what was foreseen on each area of
+/// a clean-up (hundredths of a 255th a pixel; the bound is `ui.refresh.foresee_flash`).
+pub fn log_foreseen(seen: &[(rosie_platform::Rect, u32)]) {
+    if !log_on() {
+        return;
+    }
+    for (r, v) in seen {
+        eprintln!("rosie: refresh foreseen: {v} on {}x{}+{}+{}", r.w, r.h, r.x, r.y);
+    }
+}
+
 /// One line per decision when `ROSIE_REFRESH_LOG` is set.
 pub fn log(what: &str, decisions: &[Decision]) {
     if !log_on() {
@@ -128,6 +142,7 @@ pub fn tick(app: &mut App, p: &mut Platform) -> io::Result<bool> {
     let now = app.now_ms();
     let Some(plan) = app.planner_tick(now) else { return Ok(false) };
     log("cleanup", app.refresh_decisions());
+    log_foreseen(app.refresh_foreseen());
     present_shown(app, p, &plan)?;
     Ok(true)
 }
@@ -309,6 +324,33 @@ mod tests {
         // Dots carry the greys: where the two differ, the dotted one is mixed.
         let differ = shown[0].iter().zip(&shown[1]).filter(|(a, b)| a != b).count();
         assert!(differ > 2000, "{differ} pixels differ");
+    }
+
+    /// "Shadow tracking" (Settings, Screen): off as it comes; on, the clean-up of a fast
+    /// area is decided by the shadows foreseen, and what was foreseen can be asked for.
+    #[test]
+    fn shadow_tracking_is_off_until_switched_on() {
+        use crate::app::{Screen, Tab};
+        let mut r = rig("eink-foresee");
+        assert!(foresee(&r.app.prefs).is_none());
+        r.app.show(Screen::Root(Tab::Library));
+        r.app.redraw(&mut r.p, Change::Screen).unwrap();
+        r.settle();
+        r.send(AppMsg::PageNext);
+        r.settle();
+        assert!(r.app.refresh_foreseen().is_empty(), "nothing is counted while it is off");
+        r.send(AppMsg::Eink(Msg::ToggleForesee));
+        assert!(foresee(&r.app.prefs).is_some());
+        r.settle();
+        let n = r.mark();
+        r.send(AppMsg::PageNext);
+        assert!(r.app.cleanup_pending());
+        r.settle();
+        cleaned(&r, n);
+        assert!(!r.app.refresh_foreseen().is_empty(), "the clean-up says what was foreseen");
+        // Kept over a restart of the planner's settings, and switched off again.
+        r.send(AppMsg::Eink(Msg::ToggleForesee));
+        assert!(foresee(&r.app.prefs).is_none() && r.app.refresh_foreseen().is_empty());
     }
 
     #[test]
