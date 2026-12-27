@@ -969,6 +969,7 @@ impl App {
         self.planner.set_panel(caps.fast, caps.temperature);
         self.planner.set_direct(caps.direct);
         p.display.quick_greys(crate::eink::quick_greys(&self.prefs));
+        rosie_ui::refresh::set_dots(crate::eink::dots(&self.prefs));
         let plan = self.planner.plan_at(&self.shown, &c.pixels, change, self.now_ms());
         crate::eink::log("redraw", self.planner.decisions());
         if !plan.is_empty() {
@@ -1034,6 +1035,7 @@ impl App {
         self.planner.set_panel(caps.fast, caps.temperature);
         self.planner.set_direct(caps.direct);
         p.display.quick_greys(crate::eink::quick_greys(&self.prefs));
+        rosie_ui::refresh::set_dots(crate::eink::dots(&self.prefs));
         let plan = self.planner.plan_rects_at(&rects, &c.pixels, change, self.now_ms());
         crate::eink::log("cursor", self.planner.decisions());
         if !plan.is_empty() {

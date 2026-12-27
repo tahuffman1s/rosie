@@ -13,7 +13,7 @@ use rosie_ui::refresh::{Bias, Change, Decision};
 
 /// Settings keys (the SDK's: apps refresh the panel as the user chose too).
 pub use rosie_app::prefs::{
-    quick_greys, refresh_policy as policy, REFRESH_BIAS as BIAS, REFRESH_DIRECT as DIRECT, REFRESH_DU as DU, REFRESH_FAST as FAST, REFRESH_GHOST as GHOST,
+    dots, quick_greys, refresh_policy as policy, REFRESH_DOTS as DOTS, REFRESH_BIAS as BIAS, REFRESH_DIRECT as DIRECT, REFRESH_DU as DU, REFRESH_FAST as FAST, REFRESH_GHOST as GHOST,
     REFRESH_GREYS as GREYS,
 };
 
@@ -25,6 +25,7 @@ pub enum Msg {
     ToggleGhost,
     ToggleDirect,
     ToggleGreys,
+    ToggleDots,
 }
 
 pub fn bias_label(b: Bias) -> &'static str {
@@ -68,6 +69,7 @@ pub fn update(app: &mut App, _p: &mut Platform, msg: Msg) -> io::Result<Change> 
         Msg::ToggleGhost => app.prefs.set(GHOST, if pol.flash_promote { "off" } else { "on" }),
         Msg::ToggleDirect => app.prefs.set(DIRECT, if pol.direct { "off" } else { "on" }),
         Msg::ToggleGreys => app.prefs.set(GREYS, if quick_greys(&app.prefs) { "off" } else { "on" }),
+        Msg::ToggleDots => app.prefs.set(DOTS, if dots(&app.prefs) { "off" } else { "on" }),
     }
     let pol = policy(&app.prefs);
     app.set_refresh_policy(pol);
@@ -271,6 +273,42 @@ mod tests {
         let held = r.app.covers.borrow().len();
         r.send(AppMsg::PageNext);
         assert_eq!((r.app.page, r.app.covers.borrow().len()), (page + 1, held));
+    }
+
+    /// While a page of the library is shown fast, its covers are dots of black and white
+    /// (the panel shows the frame cut at half: a cover was a blot), and what the app keeps
+    /// as shown is its own picture, so the clean-up brings the greys. Switched off, the
+    /// panel is given the greys as before. With `ROSIE_DOTS_OUT=<folder>` the panel's
+    /// picture of both is saved there.
+    #[test]
+    fn covers_are_dots_while_a_page_is_shown_fast() {
+        use crate::app::{Screen, Tab};
+        let mut shown: Vec<Vec<u8>> = Vec::new();
+        for on in [true, false] {
+            let mut r = rig(if on { "eink-dots" } else { "eink-blots" });
+            if !on {
+                r.send(AppMsg::Eink(Msg::ToggleDots));
+                assert!(!dots(&r.app.prefs));
+            }
+            r.app.show(Screen::Root(Tab::Library));
+            r.app.redraw(&mut r.p, Change::Screen).unwrap();
+            r.settle();
+            let n = r.mark();
+            r.send(AppMsg::PageNext);
+            assert!(r.since(n).iter().all(|f| f.waveform == Waveform::Fast));
+            let panel = r.st.borrow().screen.clone();
+            if let Some(dir) = std::env::var_os("ROSIE_DOTS_OUT") {
+                r.st.borrow().save_png(&std::path::Path::new(&dir).join(if on { "dots.png" } else { "blots.png" })).unwrap();
+            }
+            // The app's own picture has the greys.
+            assert!(r.app.shown_pixels().iter().any(|v| *v != 0 && *v != 255));
+            shown.push(panel);
+            r.settle();
+            cleaned(&r, n);
+        }
+        // Dots carry the greys: where the two differ, the dotted one is mixed.
+        let differ = shown[0].iter().zip(&shown[1]).filter(|(a, b)| a != b).count();
+        assert!(differ > 2000, "{differ} pixels differ");
     }
 
     #[test]

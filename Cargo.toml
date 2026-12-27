@@ -11,12 +11,12 @@ repository = "https://github.com/tahuffman1s/rosie"
 [workspace.dependencies]
 # The SDK, which apps are made with too, in its own repository: all at the same commit. sdk.yml
 # moves it on. To try a change of it: README.md.
-rosie-platform = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "eac97b2974d1" }
-rosie-ui = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "eac97b2974d1" }
-rosie-dict = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "eac97b2974d1" }
-rosie-app = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "eac97b2974d1" }
-rosie-markdown = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "eac97b2974d1" }
-rosie-update = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "eac97b2974d1" }
+rosie-platform = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "af60b0c6e750" }
+rosie-ui = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "af60b0c6e750" }
+rosie-dict = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "af60b0c6e750" }
+rosie-app = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "af60b0c6e750" }
+rosie-markdown = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "af60b0c6e750" }
+rosie-update = { git = "https://github.com/tahuffman1s/rosie-sdk", rev = "af60b0c6e750" }
 rosie-library = { path = "crates/rosie-library" }
 rosie-reader = { path = "crates/rosie-reader" }
 

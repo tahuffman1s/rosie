@@ -81,7 +81,16 @@ tile has accumulated since its last flash:
   update (GL16) over every fast area 400-900 ms after its activity stops (`Planner::tick`;
   the app's event loop wakes for it). Hysteresis: an area stays Fast until that clean-up.
 - page turns: GL16; GC16 full when the mean accumulated ghosting passes a budget, or when
-  the user's "Full refresh every N pages" is reached (always an upper bound).
+  the user's "Full refresh every N pages" is reached (always an upper bound). A page turned
+  within 0.7 s of the last one (leafing through a book; 1.5 s with Speed, never with
+  Quality or on a cold panel) goes Fast, and the page that is stopped at is drawn in greys
+  by the clean-up.
+- pictures in a Fast area: the panel shows such an area in two levels, so a cover would be
+  a blot until its clean-up. What goes out Fast is sent with its middle greys as black and
+  white dots of [Tusche](https://github.com/tahuffman1s/tusche)'s 4 x 4 pattern, fixed to
+  the screen (`rosie_ui::refresh::dots`): a cover is a picture at once, and what does not
+  change keeps its dots. Text and lines are left as they are. Settings > Screen, "Pictures
+  as dots" switches it off.
 - images: GC16 partial; clock and status ticks: the smallest quiet update.
 - Settings > Screen: Screen speed (Speed / Balanced / Quality biases all thresholds), and
   switches for Fast mode, Black/white mode and Auto clear ghosting.
