@@ -2,7 +2,7 @@ use super::*;
 use crate::app::{Msg as AppMsg, Screen, Tab};
 use crate::mock;
 use rosie_platform::sim::{self, SimHandle};
-use rosie_platform::{TouchPhase, Waveform};
+use rosie_platform::{Event, Key, Rect, TouchPhase, Waveform};
 
 struct Rig {
     _root: mock::TempRoot,
@@ -86,63 +86,6 @@ impl Rig {
 }
 
 #[test]
-fn points_round_trip_and_land_on_the_panel_corners() {
-    // A 1200 x 825 landscape UI on the 825 x 1200 panel, and the portrait ones.
-    for rot in Rotation::ALL {
-        let (w, h) = rot.ui_size(825, 1200);
-        for &(x, y) in &[(0, 0), (w as i32 - 1, 0), (0, h as i32 - 1), (w as i32 - 1, h as i32 - 1), (123, 77), (w as i32 / 2, h as i32 - 5)] {
-            let (px, py) = to_panel(rot, w, h, x, y);
-            assert!((0..825).contains(&px) && (0..1200).contains(&py), "{rot:?} ({x},{y}) -> ({px},{py})");
-            assert_eq!(to_ui(rot, w, h, px, py), (x, y), "{rot:?}");
-        }
-    }
-    // The UI's top-left corner: R90 at the panel's top-right (the top along the right edge),
-    // R270 at the bottom-left.
-    assert_eq!(to_panel(Rotation::R0, 825, 1200, 0, 0), (0, 0));
-    assert_eq!(to_panel(Rotation::R90, 1200, 825, 0, 0), (824, 0));
-    assert_eq!(to_panel(Rotation::R180, 825, 1200, 0, 0), (824, 1199));
-    assert_eq!(to_panel(Rotation::R270, 1200, 825, 0, 0), (0, 1199));
-    // The UI's top-right corner: down the panel's right edge for R90, up the left for R270.
-    assert_eq!(to_panel(Rotation::R90, 1200, 825, 1199, 0), (824, 1199));
-    assert_eq!(to_panel(Rotation::R270, 1200, 825, 1199, 0), (0, 0));
-}
-
-#[test]
-fn frame_and_rects_cover_the_same_pixels() {
-    for rot in Rotation::ALL {
-        let (w, h) = rot.ui_size(825, 1200);
-        let mut c = Canvas::new(w, h);
-        let marks = [(0, 0), (w as i32 - 1, 0), (0, h as i32 - 1), (w as i32 - 1, h as i32 - 1), (301, 207)];
-        for &(x, y) in &marks {
-            c.pixels[(y as u32 * w + x as u32) as usize] = 0;
-        }
-        let turned = turn_pixels(rot, &c);
-        assert_eq!(turned.len(), 825 * 1200);
-        assert_eq!(turned.iter().filter(|&&v| v == 0).count(), marks.len(), "{rot:?}");
-        for &(x, y) in &marks {
-            let (px, py) = to_panel(rot, w, h, x, y);
-            assert_eq!(turned[(py * 825 + px) as usize], 0, "{rot:?} ({x},{y})");
-        }
-        // A rect: its pixels and the panel rect's pixels are the same set.
-        let r = Rect::new(37, 11, 140, 59);
-        let pr = rect(rot, r, w, h);
-        assert_eq!(pr.w * pr.h, r.w * r.h);
-        let mut inside = 0;
-        for y in r.y..r.bottom() {
-            for x in r.x..r.right() {
-                let (px, py) = to_panel(rot, w, h, x, y);
-                assert!(pr.contains(px, py), "{rot:?} ({x},{y}) -> ({px},{py}) outside {pr:?}");
-                inside += 1;
-            }
-        }
-        assert_eq!(inside, pr.w * pr.h);
-        // Touches come back the same way.
-        let ev = Event::Touch { id: 1, phase: TouchPhase::Down, x: to_panel(rot, w, h, 301, 207).0, y: to_panel(rot, w, h, 301, 207).1, time_ms: 5 };
-        assert_eq!(event(rot, w, h, ev), Event::Touch { id: 1, phase: TouchPhase::Down, x: 301, y: 207, time_ms: 5 });
-    }
-}
-
-#[test]
 fn apply_is_one_full_refresh_of_the_whole_panel() {
     let mut r = Rig::new();
     r.open_book();
@@ -160,7 +103,7 @@ fn apply_is_one_full_refresh_of_the_whole_panel() {
     let (w, h) = r.app.size();
     let mut c = Canvas::new(w, h);
     c.pixels.copy_from_slice(r.app.shown_pixels());
-    assert_eq!(panel, turn_pixels(Rotation::R90, &c));
+    assert_eq!(panel, rosie_ui::rotate::turn_pixels(Rotation::R90, &c));
     // And back: again one full refresh, size restored.
     let n = r.refreshes();
     r.turn(Rotation::R0);

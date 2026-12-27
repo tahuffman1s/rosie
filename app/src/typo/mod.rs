@@ -208,7 +208,7 @@ impl State {
 
 /// The UI text scale saved in `prefs` (for `App::new`, before the state exists).
 pub fn saved_ui_scale(prefs: &Prefs) -> f32 {
-    UiSize::parse(prefs.str("ui.text_size").unwrap_or("")).scale()
+    rosie_app::prefs::text_scale(prefs)
 }
 
 /// Full screens of this feature (`Screen::Typo(Page)`).

@@ -18,6 +18,9 @@ MIT is used, Apache-2.0 for `self_cell` (offered as Apache-2.0 OR GPL-2.0-only).
 packages, versions and the licence used for each is `rust-crates.txt`, the texts are in
 `rust-crates-licenses.txt`, both in `/usr/share/licenses/rosie/`.
 
+One is not: Tusche (https://github.com/tahuffman1s/tusche), the dot renderer that the SDK's
+game screen takes its tiles from, is AGPL-3.0-or-later like Rosie, by the same author.
+
 The Rust standard library, `core`, `alloc` and `compiler_builtins` (MIT OR Apache-2.0) are
 linked statically into the binary.
 

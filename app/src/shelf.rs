@@ -233,22 +233,17 @@ fn menu_sheet(app: &App, id: BookId) -> E {
 
 fn confirm_sheet(app: &App, b: &Book) -> E {
     let place = if app.sd.on_sd(&b.path) { "SD card" } else { "internal storage" };
-    let buttons = row(vec![secondary("Cancel", AppMsg::Shelf(Msg::CancelDelete)).el(), primary("Delete", AppMsg::Shelf(Msg::Delete(b.id))).icon(Icon::Trash).el()]).gap(M).justify(Justify::End);
-    let col = column(vec![
-        padding((L, MARGIN, S, MARGIN), label(format!("Delete \u{201c}{}\u{201d}?", b.title), TITLE).lines(2).el()).el(),
-        crate::settings::parts::note(format!("The file will be removed from the {place}. This cannot be undone."), BODY.color(INK_2)),
-        padding((L, MARGIN, L, MARGIN), buttons.el()).el(),
-    ]);
-    panel(col.el(), AppMsg::Swallow).el()
+    parts::confirm_sheet(
+        &format!("Delete \u{201c}{}\u{201d}?", b.title),
+        &format!("The file will be removed from the {place}. This cannot be undone."),
+        AppMsg::Shelf(Msg::CancelDelete),
+        primary("Delete", AppMsg::Shelf(Msg::Delete(b.id))).icon(Icon::Trash),
+        AppMsg::Swallow,
+    )
 }
 
 fn notice_sheet(text: &str) -> E {
-    let col = column(vec![
-        padding((L, MARGIN, S, MARGIN), label("Heads up", TITLE).el()).el(),
-        crate::settings::parts::note(text, BODY),
-        padding((L, MARGIN, L, MARGIN), row(vec![primary("OK", AppMsg::Shelf(Msg::CloseNotice)).el()]).justify(Justify::End).el()).el(),
-    ]);
-    panel(col.el(), AppMsg::Swallow).el()
+    parts::notice_sheet("Heads up", text, "OK", AppMsg::Shelf(Msg::CloseNotice), AppMsg::Swallow)
 }
 
 /// The open sheets over `page`; tapping outside closes them (the notice has its own OK).
@@ -266,6 +261,5 @@ pub fn overlays(app: &mut App, page: E) -> E {
         None
     };
     let Some(sheet) = sheet else { return page };
-    let backdrop = column(vec![]).flex(1, tappable(spacer_el(), AppMsg::Dismiss).el()).push(sheet).el();
-    overlay(vec![page, backdrop]).el()
+    parts::over(page, sheet, AppMsg::Dismiss)
 }

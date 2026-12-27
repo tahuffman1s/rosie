@@ -8,7 +8,7 @@ use crate::prefs::Prefs;
 use rosie_platform::sim::SimHandle;
 use rosie_platform::Platform;
 use rosie_ui::canvas::Canvas;
-use rosie_ui::icons::{self, Icon};
+use rosie_ui::icons::Icon;
 use rosie_ui::refresh::Change;
 use rosie_ui::theme::*;
 use rosie_ui::Rect;
@@ -219,12 +219,11 @@ pub fn sim_shots(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path)
 
 // ---------------------------------------------------------------- panel
 
-const TILE_H: u32 = 112;
 
 /// `root` with the panel over it when it is open.
 pub fn overlay(app: &mut App, root: E) -> E {
     let q = &app.quick;
-    let tile = |ic: Icon, name: &str, on: bool, m: Msg| -> E { Tile { icon: ic, label: name.to_string(), on, msg: AppMsg::Quick(m), r: Rect::default() }.el() };
+    let tile = |ic: Icon, name: &str, on: bool, m: Msg| -> E { parts::tile(ic, name, on, AppMsg::Quick(m)).el() };
     let slider_row = |ic: Icon, v: u8, mk: fn(u8) -> AppMsg| -> E {
         padding((0, MARGIN, 0, MARGIN), slider(v, 5, mk).icons(ic, ic).el()).el()
     };
@@ -343,43 +342,6 @@ impl Widget<AppMsg> for Scrim {
     }
     fn tap(&self, x: i32, y: i32) -> Option<(AppMsg, Rect)> {
         self.r.contains(x, y).then(|| (AppMsg::Quick(Msg::Close), Rect::new(x, y, 0, 0)))
-    }
-}
-
-/// A square-ish toggle tile: icon over a caption; inverted when on.
-struct Tile {
-    icon: Icon,
-    label: String,
-    on: bool,
-    msg: AppMsg,
-    r: Rect,
-}
-impl Widget<AppMsg> for Tile {
-    fn measure(&mut self, _: &mut Ctx, max_w: u32, _: u32) -> (u32, u32) {
-        (max_w, TILE_H)
-    }
-    fn layout(&mut self, _: &mut Ctx, r: Rect) {
-        self.r = r;
-    }
-    fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
-        let r = self.r;
-        let fg = if self.on {
-            c.fill_rounded(r, RADIUS, INK);
-            PAPER
-        } else {
-            c.stroke_rounded(Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2)), RADIUS - 1.0, 2.0, INK);
-            INK
-        };
-        let style = if self.on { icons::Style::Solid } else { icons::Style::Outline };
-        icons::draw_style(c, self.icon, style, Rect::new(r.x + (r.w as i32 - ICON as i32) / 2, r.y + 16, ICON, ICON), fg);
-        let st = LABEL.color(fg);
-        cx.text.draw(c, &self.label, &st, Rect::new(r.x, r.y + 16 + ICON as i32 + 10, r.w, 36), rosie_ui::widget::TextAlign::Center, Some(1));
-    }
-    fn rect(&self) -> Rect {
-        self.r
-    }
-    fn tap(&self, x: i32, y: i32) -> Option<(AppMsg, Rect)> {
-        self.r.contains(x, y).then(|| (self.msg.clone(), self.r))
     }
 }
 

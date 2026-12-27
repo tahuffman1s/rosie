@@ -14,27 +14,12 @@ use rosie_ui::widget::*;
 
 pub type E = El<Msg>;
 
-/// Empty vertical space.
-pub fn gap(px: u32) -> E {
-    sized(None, Some(px), spacer_el()).el()
-}
+pub use rosie_ui::format::{ago, percent, thousands};
+pub use rosie_ui::widget::parts::gap;
 
 /// A small grey icon for the end of a row.
 pub fn icon_el(i: Icon) -> E {
     icon(i).grey(INK_2).el()
-}
-
-/// 1204 as "1,204".
-pub fn thousands(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// The status bar with clock, Wi-Fi and battery.
@@ -73,10 +58,6 @@ pub fn frame(app: &App, body: E, tab: Option<Tab>, rule: bool) -> E {
     col.el()
 }
 
-pub fn percent(f: f32) -> String {
-    format!("{} %", (f * 100.0).round() as u32)
-}
-
 /// The authors of a book, joined.
 pub fn author(b: &Book) -> String {
     if b.authors.is_empty() { "Unknown author".to_string() } else { b.authors.join(", ") }
@@ -95,18 +76,6 @@ pub fn byline(b: &Book) -> String {
 
 pub fn index(i: f64) -> String {
     if i.fract() == 0.0 { format!("{}", i as u32) } else { format!("{i}") }
-}
-
-/// "Today", "3 days ago", "2 months ago" for a time `then` seen from `now` (unix seconds).
-pub fn ago(now: i64, then: i64) -> String {
-    let days = ((now - then).max(0) / 86_400) as u32;
-    match days {
-        0 => "Today".to_string(),
-        1 => "Yesterday".to_string(),
-        2..=13 => format!("{days} days ago"),
-        14..=59 => format!("{} weeks ago", days / 7),
-        _ => format!("{} months ago", days / 30),
-    }
 }
 
 /// Short status text for lists.

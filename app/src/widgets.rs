@@ -1,55 +1,16 @@
-//! App-local widgets that rosie-ui does not have: filter chip, cover fan, bottom sheet
-//! panel, 2 px rule.
+//! Widgets of the library that rosie-ui does not have: the cover fan, a cover with its
+//! reading state, the cover of a book without one. (The filter chip, the bottom sheet and
+//! the rule are the SDK's, `rosie_ui::widget::parts`.)
 use rosie_ui::canvas::{Canvas, GreyImage};
 use rosie_ui::text::{Align, Text};
 use rosie_ui::theme::*;
 use rosie_ui::icons::{self, Icon};
-use rosie_ui::widget::{Ctx, El, Image, Widget};
+use rosie_ui::widget::{Ctx, Image, Widget};
 use rosie_ui::Rect;
 
+pub use rosie_ui::widget::parts::{chip, rule, sheet as panel};
+
 const ZERO: Rect = Rect::new(0, 0, 0, 0);
-
-fn draw_line(cx: &mut Ctx, c: &mut Canvas, s: &str, st: &TextStyle, r: Rect, al: Align) {
-    let (_, h) = cx.text.measure(s, st, Some(r.w.max(1)), Some(1));
-    let y = r.y + (r.h as i32 - h as i32) / 2;
-    cx.text.draw(c, s, st, Rect::new(r.x, y, r.w, h + h / 4), al, Some(1));
-}
-
-/// A filter chip: selected = black pill with white text, else text only. The target is
-/// `TARGET` tall; the pill is a little shorter.
-pub struct Chip<M> {
-    label: String,
-    selected: bool,
-    on_tap: M,
-    r: Rect,
-}
-pub fn chip<M>(label: impl Into<String>, selected: bool, on_tap: M) -> Chip<M> {
-    Chip { label: label.into(), selected, on_tap, r: ZERO }
-}
-impl<M: Clone> Widget<M> for Chip<M> {
-    fn measure(&mut self, cx: &mut Ctx, max_w: u32, _: u32) -> (u32, u32) {
-        let w = cx.text.width(&self.label, &LABEL) + 2 * L as u32;
-        (w.min(max_w), TARGET)
-    }
-    fn layout(&mut self, _: &mut Ctx, r: Rect) {
-        self.r = r;
-    }
-    fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
-        let r = self.r;
-        let pill = Rect::new(r.x, r.y + 6, r.w, r.h.saturating_sub(12));
-        if self.selected {
-            c.fill_rounded(pill, pill.h as f32 / 2.0, INK);
-        }
-        let st = LABEL.color(if self.selected { PAPER } else { INK });
-        draw_line(cx, c, &self.label, &st, r, Align::Center);
-    }
-    fn rect(&self) -> Rect {
-        self.r
-    }
-    fn tap(&self, x: i32, y: i32) -> Option<(M, Rect)> {
-        self.r.contains(x, y).then(|| (self.on_tap.clone(), self.r))
-    }
-}
 
 /// Up to three overlapping cover thumbnails; the first is in front.
 pub struct Fan {
@@ -90,73 +51,6 @@ impl<M> Widget<M> for Fan {
     }
     fn rect(&self) -> Rect {
         self.r
-    }
-}
-
-/// A white panel with a 2 px INK top edge that swallows taps inside it.
-pub struct Panel<M> {
-    child: El<M>,
-    swallow: M,
-    bottom: bool,
-    r: Rect,
-}
-pub fn panel<M>(child: El<M>, swallow: M) -> Panel<M> {
-    Panel { child, swallow, bottom: false, r: ZERO }
-}
-impl<M> Panel<M> {
-    /// The 2 px edge on the bottom instead (a bar along the top of the screen).
-    pub fn bottom_edge(mut self) -> Self {
-        self.bottom = true;
-        self
-    }
-}
-impl<M: Clone> Widget<M> for Panel<M> {
-    fn measure(&mut self, cx: &mut Ctx, max_w: u32, max_h: u32) -> (u32, u32) {
-        let (w, h) = self.child.measure(cx, max_w, max_h);
-        (w, h + 3)
-    }
-    fn layout(&mut self, cx: &mut Ctx, r: Rect) {
-        self.r = r;
-        let top = if self.bottom { 0 } else { 3 };
-        self.child.layout(cx, Rect::new(r.x, r.y + top, r.w, r.h.saturating_sub(3)));
-    }
-    fn draw(&self, cx: &mut Ctx, c: &mut Canvas) {
-        if self.bottom {
-            c.fill_rect(self.r, PAPER);
-            c.fill_rect(Rect::new(self.r.x, self.r.bottom() - 3, self.r.w, 3), INK);
-        } else {
-            // A paper strip above the border keeps cut-off content out of the edge.
-            c.fill_rect(Rect::new(self.r.x, self.r.y - 16, self.r.w, 16), PAPER);
-            c.fill_rect(self.r, PAPER);
-            c.fill_rect(Rect::new(self.r.x, self.r.y, self.r.w, 3), INK);
-        }
-        self.child.draw(cx, c);
-    }
-    fn rect(&self) -> Rect {
-        self.r
-    }
-    fn tap(&self, x: i32, y: i32) -> Option<(M, Rect)> {
-        self.child.tap(x, y).or_else(|| self.r.contains(x, y).then(|| (self.swallow.clone(), self.r)))
-    }
-}
-
-/// A full-width 2 px LINE rule.
-pub struct Rule(Rect);
-pub fn rule() -> Rule {
-    Rule(ZERO)
-}
-impl<M> Widget<M> for Rule {
-    fn measure(&mut self, _: &mut Ctx, max_w: u32, _: u32) -> (u32, u32) {
-        (max_w, 2)
-    }
-    fn layout(&mut self, _: &mut Ctx, r: Rect) {
-        self.0 = r;
-    }
-    fn draw(&self, _: &mut Ctx, c: &mut Canvas) {
-        c.fill_rect(self.0, LINE);
-    }
-    fn rect(&self) -> Rect {
-        self.0
     }
 }
 

@@ -29,7 +29,11 @@ Calibre support.
 
 ```
 rosie (binary)          the app: screens, navigation, settings, start-up
-  rosie-ui              drawing (8-bit grey canvas), text, layout, widgets, the refresh planner
+  rosie-ui              drawing (8-bit grey canvas), text, layout, widgets and the parts
+                        pages are made of (rows, sheets, chips), turning, the refresh planner
+  rosie-app             what apps are made with; Rosie's settings file and the button map
+                        are read there too, so that apps see what the user chose
+  rosie-markdown        Markdown drawn with rosie-ui (release notes)
   rosie-platform        what differs between devices: Display, Input, Light, Power,
                         Battery, Clock, Wi-Fi, Storage. Two implementations:
                           eros  the device (framebuffer + eros ioctls, evdev, sysfs, wpa_supplicant)

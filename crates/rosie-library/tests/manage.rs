@@ -422,7 +422,9 @@ fn delete_missing_file_succeeds_and_readonly_fails_without_changes() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let as_root = unsafe { libc::geteuid() } == 0;
     let r = lib.delete(stuck);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // (As root the file went, and the folder it left empty with it.)
+    let back = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+    assert!(as_root || back.is_ok(), "{back:?}");
     if !as_root {
         assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
         assert!(dir.join("stuck.epub").exists());

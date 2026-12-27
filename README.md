@@ -23,6 +23,7 @@ committed):
 ```toml
 [patch."https://github.com/tahuffman1s/rosie-sdk"]
 rosie-app = { path = "../rosie-sdk/crates/rosie-app" }
+rosie-markdown = { path = "../rosie-sdk/crates/rosie-markdown" }
 rosie-dict = { path = "../rosie-sdk/crates/rosie-dict" }
 rosie-platform = { path = "../rosie-sdk/crates/rosie-platform" }
 rosie-ui = { path = "../rosie-sdk/crates/rosie-ui" }

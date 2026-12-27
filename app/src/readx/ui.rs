@@ -265,34 +265,14 @@ impl Widget<AppMsg> for Bars {
 
 // ---------------------------------------------------------------- small helpers
 
+use rosie_ui::widget::parts::{seg_row, stepper, toggle_row};
+
 fn section(title: &str) -> E {
     padding((L, MARGIN, S, MARGIN), label(title, TITLE).el()).el()
 }
 
 fn note(text: impl Into<String>) -> E {
     padding((S, MARGIN, S, MARGIN), label(text, BODY.color(INK_2)).lines(4).el()).el()
-}
-
-/// "Name  [-] value [+]" in one 72 px row.
-fn stepper(name: &str, value: String, minus: AppMsg, plus: AppMsg, can_minus: bool, can_plus: bool) -> E {
-    let r = row(vec![sized(Some(200), None, label(name, BODY).el()).el()])
-        .spacer()
-        .push(icon_button(Icon::Minus, minus).enabled(can_minus).el())
-        .push(sized(Some(150), None, label(value, BODY).center().el()).el())
-        .push(icon_button(Icon::Plus, plus).enabled(can_plus).el())
-        .cross(Cross::Center);
-    sized(None, Some(ROW_H), padding((0, MARGIN, 0, MARGIN), r.el()).el()).el()
-}
-
-/// "Name  [segmented]" in one row.
-fn seg_row(name: &str, labels: &[&str], selected: usize, f: impl Fn(usize) -> AppMsg + 'static) -> E {
-    let seg = segmented(labels.iter().map(|s| s.to_string()).collect(), selected, f);
-    let r = row(vec![sized(Some(170), None, label(name, BODY).el()).el()]).flex(1, seg.el()).cross(Cross::Center);
-    sized(None, Some(ROW_H), padding((0, MARGIN, 0, MARGIN), r.el()).el()).el()
-}
-
-fn toggle_row(name: &str, on: bool, m: AppMsg) -> E {
-    list_row(name).trailing(Trailing::Toggle(on)).on_tap(m).el()
 }
 
 // ---------------------------------------------------------------- the reader menu

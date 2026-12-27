@@ -8,17 +8,14 @@
 use std::io;
 
 use crate::app::{App, Msg as AppMsg};
-use crate::prefs::Prefs;
 use rosie_platform::{Platform, Refresh};
-use rosie_ui::refresh::{Bias, Change, Decision, Policy};
+use rosie_ui::refresh::{Bias, Change, Decision};
 
-/// Settings keys.
-pub const BIAS: &str = "ui.refresh.bias"; // speed | balanced | quality
-pub const FAST: &str = "ui.refresh.fast"; // fast two-level mode
-pub const DU: &str = "ui.refresh.du"; // black/white mode for black/white content
-pub const GHOST: &str = "ui.refresh.ghost_full"; // full refresh when ghosting has built up
-pub const DIRECT: &str = "ui.refresh.direct"; // the direct mode in place of the fast one, where the panel has it
-pub const GREYS: &str = "ui.refresh.quick_greys"; // grey updates in the panel's own shorter mode
+/// Settings keys (the SDK's: apps refresh the panel as the user chose too).
+pub use rosie_app::prefs::{
+    quick_greys, refresh_policy as policy, REFRESH_BIAS as BIAS, REFRESH_DIRECT as DIRECT, REFRESH_DU as DU, REFRESH_FAST as FAST, REFRESH_GHOST as GHOST,
+    REFRESH_GREYS as GREYS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Msg {
@@ -28,27 +25,6 @@ pub enum Msg {
     ToggleGhost,
     ToggleDirect,
     ToggleGreys,
-}
-
-pub fn policy(prefs: &Prefs) -> Policy {
-    let bias = match prefs.str(BIAS) {
-        Some("speed") => Bias::Speed,
-        Some("quality") => Bias::Quality,
-        _ => Bias::Balanced,
-    };
-    Policy {
-        bias,
-        fast: prefs.bool(FAST, true),
-        du: prefs.bool(DU, true),
-        flash_promote: prefs.bool(GHOST, true),
-        direct: prefs.bool(DIRECT, true),
-    }
-}
-
-/// Grey updates in the panel's own shorter mode (`Display::quick_greys`). Off unless chosen:
-/// it has been seen to leave faint shadows.
-pub fn quick_greys(prefs: &Prefs) -> bool {
-    prefs.bool(GREYS, false)
 }
 
 pub fn bias_label(b: Bias) -> &'static str {

@@ -851,13 +851,8 @@ fn overlays(app: &mut App, page: E) -> E {
 /// (`crate::defaults`).
 pub fn notice_over(app: &App, page: E) -> E {
     let Some(text) = &app.apps.notice else { return page };
-    let col = column(vec![
-        padding((L, MARGIN, S, MARGIN), label("Heads up", TITLE).el()).el(),
-        note(text.clone(), BODY),
-        padding((L, MARGIN, L, MARGIN), row(vec![primary("OK", AppMsg::Apps(Msg::Dismiss)).el()]).justify(Justify::End).el()).el(),
-    ]);
-    let backdrop = column(vec![]).flex(1, tappable(spacer_el(), AppMsg::Apps(Msg::Dismiss)).el()).push(panel(col.el(), AppMsg::Swallow).el()).el();
-    overlay(vec![page, backdrop]).el()
+    let sheet = rosie_ui::widget::parts::notice_sheet("Heads up", text, "OK", AppMsg::Apps(Msg::Dismiss), AppMsg::Swallow);
+    rosie_ui::widget::parts::over(page, sheet, AppMsg::Apps(Msg::Dismiss))
 }
 
 fn details_view(app: &mut App, id: &str) -> E {
