@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "rosie"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "image",
  "png 0.18.1",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "rosie-calibre"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "rosie-djvu"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "cc",
  "rosie-djvu",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "rosie-library"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "rosie-reader"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "cc",
  "png 0.17.16",
