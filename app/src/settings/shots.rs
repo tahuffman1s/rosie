@@ -160,6 +160,16 @@ pub fn run(app: &mut App, p: &mut Platform, state: &SimHandle, out: &Path) -> io
     app.printers.draft = crate::printers::Draft { name: "Office".into(), addr: "ipp://192.168.1.20/ipp/print".into(), focus: crate::printers::Field::Addr, ..Default::default() };
     app.screen = Screen::Setting(Page::PrinterAdd);
     shot(app, p, state, out, "printer-add")?;
+    let found = |name: &str, place: &str, host: [u8; 4], addr: &str, driverless| crate::mdns::Found { name: name.into(), place: place.into(), host: host.into(), addr: addr.into(), driverless };
+    app.printers.found = vec![
+        found("Brother HL-L2350DW", "Hall", [192, 168, 1, 31], "ipp://192.168.1.31/ipp/print", true),
+        found("EPSON ET-2750 Series", "", [192, 168, 1, 20], "ipp://192.168.1.20/ipp/print", true),
+        found("LaserJet 4200", "Den", [192, 168, 1, 50], "socket://192.168.1.50:9100", false),
+    ];
+    app.screen = Screen::Setting(Page::PrinterFind);
+    shot(app, p, state, out, "printer-find")?;
+    app.printers.found.clear();
+    shot(app, p, state, out, "printer-find-none")?;
     app.printers.models = ["Epson ET-2750", "Epson ET-4750", "Epson Stylus C88", "Canon MX420", "Canon PIXMA iP4300"].iter().map(|n| (format!("gutenprint.5.3://{n}/expert"), format!("{n} - CUPS+Gutenprint v5.3.4"))).collect();
     app.printers.query = "epson".into();
     app.screen = Screen::Setting(Page::PrinterModels);

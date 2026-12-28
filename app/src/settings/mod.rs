@@ -86,6 +86,8 @@ pub enum Page {
     Printers,
     /// Set a printer up.
     PrinterAdd,
+    /// Look for printers on the network.
+    PrinterFind,
     /// Choose a printer's driver.
     PrinterModels,
 }
@@ -422,6 +424,7 @@ pub fn view(app: &mut App, page: Page) -> E {
         Page::Player => crate::player::view(app),
         Page::Printers => crate::printers::view(app),
         Page::PrinterAdd => crate::printers::add_view(app),
+        Page::PrinterFind => crate::printers::find_view(app),
         Page::PrinterModels => crate::printers::models_view(app),
     }
 }
@@ -527,6 +530,7 @@ fn open(app: &mut App, p: &mut Platform, pg: Page) -> io::Result<Change> {
         Page::Player => crate::player::on_open(app, p),
         Page::Printers => crate::printers::on_open(app),
         Page::PrinterAdd => crate::printers::on_open_add(app),
+        Page::PrinterFind => crate::printers::on_open_find(app, p),
         Page::PrinterModels => crate::printers::on_open_models(app),
         _ => {}
     }

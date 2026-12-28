@@ -29,6 +29,7 @@ mod hwkeys;
 mod player;
 mod pointer;
 mod power;
+mod mdns;
 mod printers;
 #[allow(dead_code)]
 mod mock;

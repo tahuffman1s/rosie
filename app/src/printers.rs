@@ -13,14 +13,20 @@
 //! that is switched off is waited for): it runs as a child that [`tick`] collects.
 //! Everything else answers at once and runs in place.
 //!
+//! Find printers (from the add page) asks the Wi-Fi network which printers there are
+//! (`crate::mdns`, on a thread that [`tick`] listens to); a tap on one fills the add page in.
+//!
 //! This is the setting-up only. Nothing in Rosie prints yet: the system takes PostScript
 //! and raster pages, and Rosie does not make either so far.
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::Duration;
 
 use crate::app::{App, Msg as AppMsg, Screen};
+use crate::mdns::{self, Found};
 use crate::settings::parts::*;
 use crate::settings::{Msg as SMsg, Page};
 use rosie_platform::Platform;
@@ -76,11 +82,13 @@ pub struct Draft {
     pub focus: Field,
     pub kb: KeyboardState,
     pub err: Option<String>,
+    /// The name a found printer was given here, as long as nobody typed another.
+    pub suggested: String,
 }
 
 impl Default for Draft {
     fn default() -> Self {
-        Draft { name: String::new(), addr: "ipp://".into(), model: (DRIVERLESS.into(), "Driverless".into()), focus: Field::Name, kb: Default::default(), err: None }
+        Draft { name: String::new(), addr: "ipp://".into(), model: (DRIVERLESS.into(), "Driverless".into()), focus: Field::Name, kb: Default::default(), err: None, suggested: String::new() }
     }
 }
 
@@ -103,6 +111,14 @@ pub struct State {
     /// A printer being set up, and its name.
     job: Option<(Child, String)>,
     next_poll: u64,
+    /// The printers found on the network.
+    pub found: Vec<Found>,
+    /// Why there was no search, or what ended it.
+    pub find_err: Option<String>,
+    /// A search that is running.
+    search: Option<Receiver<io::Result<Vec<Found>>>>,
+    /// Search from and at these instead of the Wi-Fi's address and everybody (tests).
+    search_at: Option<(Ipv4Addr, SocketAddr)>,
 }
 
 impl State {
@@ -114,6 +130,11 @@ impl State {
     /// The name of a printer being set up.
     pub fn adding(&self) -> Option<&str> {
         self.job.as_ref().map(|(_, n)| n.as_str())
+    }
+
+    /// The network is being asked for printers.
+    pub fn searching(&self) -> bool {
+        self.search.is_some()
     }
 
     fn run(&self, args: &[&str]) -> io::Result<(bool, String, String)> {
@@ -138,6 +159,10 @@ pub enum Msg {
     Key(KeyPress),
     /// Add page: set the printer up.
     Add,
+    /// Find page: search again.
+    Search,
+    /// Find page: use the printer at this address.
+    Use(String),
     /// Drivers page: a key for the search field.
     QueryKey(KeyPress),
     /// Drivers page: this model (its id).
@@ -275,6 +300,92 @@ pub fn on_open_models(app: &mut App) {
     }
 }
 
+/// The find page: search at once.
+pub fn on_open_find(app: &mut App, p: &mut Platform) {
+    app.page = 0;
+    search(app, p);
+}
+
+/// Ask the network for printers, unless that is going on already.
+fn search(app: &mut App, p: &mut Platform) {
+    if !app.printers.available || app.printers.searching() {
+        return;
+    }
+    app.printers.found.clear();
+    app.printers.find_err = None;
+    let (from, to) = match app.printers.search_at {
+        Some(at) => at,
+        None => {
+            crate::settings::wifi::refresh_status(app, p);
+            let wifi = &app.settings.wifi;
+            // By the Wi-Fi's own address: a VPN or the USB link may be the usual way out.
+            let ip = wifi.connected().and(wifi.status.as_ref()).and_then(|s| s.ip.as_deref()).and_then(|ip| ip.split('/').next()?.trim().parse().ok());
+            match ip {
+                Some(ip) => (ip, mdns::GROUP),
+                None => {
+                    app.printers.find_err = Some("Wi-Fi is not connected. Connect to the network the printer is on, then search again.".into());
+                    return;
+                }
+            }
+        }
+    };
+    // "Nothing found" says so when the firewall may be why.
+    crate::firewall::refresh(app);
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        if let Err(e) = mdns::search(from, to, &tx) {
+            let _ = tx.send(Err(e));
+        }
+    });
+    app.printers.search = Some(rx);
+}
+
+/// Take what the search has found. `true`: the find page shows something else now.
+fn collect(app: &mut App) -> bool {
+    let st = &mut app.printers;
+    let Some(rx) = &st.search else { return false };
+    let (mut changed, mut over) = (false, false);
+    loop {
+        match rx.try_recv() {
+            Ok(Ok(mut found)) => {
+                // Only what the add page would take.
+                found.retain(|f| addr_error(&f.addr).is_none());
+                changed |= found != st.found;
+                st.found = found;
+            }
+            Ok(Err(e)) => st.find_err = Some(format!("Could not search: {e}")),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                over = true;
+                break;
+            }
+        }
+    }
+    if over {
+        st.search = None;
+    }
+    changed || over
+}
+
+/// A name the system takes, from what a printer calls itself, that no printer here has.
+fn suggest(called: &str, taken: &[Printer]) -> String {
+    let mut name = String::new();
+    for c in called.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            name.push(c);
+        } else if !name.ends_with('_') {
+            name.push('_');
+        }
+    }
+    let name: String = name.trim_matches(['_', '-']).chars().take(36).collect();
+    let name = match name.trim_end_matches(['_', '-']) {
+        "" => "Printer",
+        n => n,
+    };
+    let free = |n: &String| !taken.iter().any(|p| p.name.eq_ignore_ascii_case(n));
+    std::iter::once(name.to_string()).chain((2..).map(|i| format!("{name}_{i}"))).find(free).unwrap_or_default()
+}
+
 fn quick(app: &mut App, args: &[&str], what: &str) {
     app.printers.note = match app.printers.run(args) {
         Ok((true, _, _)) => None,
@@ -355,6 +466,26 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
                 Err(e) => app.printers.draft.err = Some(format!("Could not start: {e}")),
             }
         }
+        Msg::Search => {
+            app.page = 0;
+            search(app, p);
+        }
+        Msg::Use(addr) => {
+            let st = &mut app.printers;
+            // A printer from the list, never anything else.
+            if let Some(f) = st.found.iter().find(|f| f.addr == addr) {
+                let d = &mut st.draft;
+                if d.name.is_empty() || d.name == d.suggested {
+                    d.name = suggest(&f.name, &st.st.printers);
+                    d.suggested = d.name.clone();
+                }
+                d.addr = addr;
+                d.model = Draft::default().model;
+                d.focus = Field::Name;
+                d.err = (!f.driverless).then(|| "This printer needs a driver: choose its model under Driver.".into());
+                return app.dispatch(p, AppMsg::Back).map(|_| Change::Screen);
+            }
+        }
         Msg::QueryKey(k) => {
             let st = &mut app.printers;
             st.query_kb.apply(k, &mut st.query);
@@ -375,11 +506,17 @@ pub fn update(app: &mut App, p: &mut Platform, msg: Msg) -> io::Result<Change> {
 /// For `App::run`: time to the next look; `None` when there is nothing to watch.
 pub fn poll_timeout(app: &App) -> Option<Duration> {
     let st = &app.printers;
+    if st.searching() {
+        return Some(POLL_JOB);
+    }
     (st.available && (st.job.is_some() || page_open(app))).then(|| Duration::from_millis(st.next_poll.saturating_sub(app.now_ms())))
 }
 
 /// Collect a printer that was being set up; look at the printers when due.
 pub fn tick(app: &mut App, _p: &mut Platform) -> io::Result<Option<Change>> {
+    if collect(app) && matches!(app.screen, Screen::Setting(Page::PrinterFind)) {
+        return Ok(Some(Change::Content));
+    }
     if !app.printers.available || (app.printers.job.is_none() && !page_open(app)) {
         return Ok(None);
     }
@@ -495,6 +632,7 @@ pub fn add_view(app: &mut App) -> E {
     let field = |text: &str, hint: &str, f: Field| padding((S, MARGIN, S, MARGIN), tappable(text_field(text, hint).focused(d.focus == f).el(), m(Msg::Focus(f))).el()).el();
     let mut col = column(vec![
         header("Add a printer").back(AppMsg::Back).el(),
+        nav_row("Find printers on the network", None, set(SMsg::Open(Page::PrinterFind)), true),
         field(&d.name, "Name, for example Office", Field::Name),
         field(&d.addr, "Address, for example ipp://192.168.1.20/ipp/print", Field::Addr),
         nav_row("Driver", Some(d.model.1.clone()), set(SMsg::Open(Page::PrinterModels)), true),
@@ -509,6 +647,40 @@ pub fn add_view(app: &mut App) -> E {
         col = col.push(keyboard(d.kb, |k| m(Msg::Key(k))).enter_label(if d.focus == Field::Name { "Next" } else { "Add" }).el());
     }
     crate::screens::frame(app, col.el(), None, false)
+}
+
+pub fn find_view(app: &mut App) -> E {
+    let st = &app.printers;
+    let mut rows: Vec<E> = vec![];
+    for f in &st.found {
+        let mut about = vec![f.host.to_string()];
+        if !f.place.is_empty() {
+            about.push(f.place.clone());
+        }
+        if st.st.printers.iter().any(|p| p.uri == f.addr) {
+            about.push("set up already".into());
+        } else if !f.driverless {
+            about.push("needs a driver".into());
+        }
+        rows.push(list_row(&f.name).subtitle(about.join(" \u{b7} ")).on_tap(m(Msg::Use(f.addr.clone()))).el());
+    }
+    if let Some(e) = &st.find_err {
+        rows.push(note(e.clone(), BODY));
+    } else if st.searching() {
+        rows.push(note("Searching\u{2026}", BODY.color(INK_2)));
+    } else if st.found.is_empty() {
+        rows.push(note("No printer answered. It has to be switched on and on the same Wi-Fi network; some guest networks keep devices apart.", BODY.color(INK_2)));
+        if app.firewall.enabled {
+            rows.push(note("The firewall is on and may keep the answers out: switch it off for the search.", BODY.color(INK_2)));
+        }
+    }
+    let again = !st.searching();
+    let list = crate::screens::paged_list(app).items(rows);
+    let mut body = column(vec![header("Find printers").back(AppMsg::Back).el()]).flex(1, list.el());
+    if again {
+        body = body.push(padding((S, MARGIN, M, MARGIN), secondary("Search again", m(Msg::Search)).el()).el());
+    }
+    crate::screens::frame(app, body.el(), None, false)
 }
 
 /// The models whose description has every word typed.

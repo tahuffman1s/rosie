@@ -337,3 +337,75 @@ fn a_keyboard_types_into_the_fields() {
     r.open(Page::PrinterModels);
     assert_eq!(crate::hwkeys::field_msg(&r.app, KeyPress::Literal('a')), Some(m(Msg::QueryKey(KeyPress::Literal('a')))));
 }
+
+#[test]
+fn a_printer_is_found_on_the_network_and_fills_the_page_in() {
+    let mut r = rig("off");
+    r.app.printers.search_at = Some((Ipv4Addr::LOCALHOST, mdns::tests::fake_printer()));
+    r.open(Page::Printers);
+    r.open(Page::PrinterAdd);
+    assert!(r.has(&set(SMsg::Open(Page::PrinterFind))));
+    r.open(Page::PrinterFind);
+    assert!(r.app.printers.searching());
+    assert_eq!(poll_timeout(&r.app), Some(POLL_JOB));
+    assert!(!r.has(&m(Msg::Search)), "one search at a time");
+    let start = std::time::Instant::now();
+    while r.app.printers.searching() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        tick(&mut r.app, &mut r.p).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(poll_timeout(&r.app), None);
+    r.app.redraw(&mut r.p, Change::Content).unwrap();
+    let hall = Msg::Use("ipp://127.0.0.1/ipp/print".into());
+    assert!(r.has(&m(hall.clone())) && r.has(&m(Msg::Search)));
+    // An address that is not in the list is not taken.
+    r.send(Msg::Use("ipp://10.6.6.6/".into()));
+    assert_eq!(r.app.screen, Screen::Setting(Page::PrinterFind));
+    r.send(hall);
+    assert_eq!(r.app.screen, Screen::Setting(Page::PrinterAdd));
+    assert_eq!(r.app.printers.draft.name, "Hall_Printer");
+    assert_eq!(r.app.printers.draft.err, None);
+    r.send(Msg::Add);
+    r.settle();
+    assert!(r.file("log").contains("add Hall_Printer ipp://127.0.0.1/ipp/print everywhere"));
+}
+
+#[test]
+fn a_found_printer_keeps_a_typed_name_and_asks_for_a_driver() {
+    let mut r = rig("off");
+    r.open(Page::PrinterAdd);
+    let old = |name: &str, n: u8| Found { name: name.into(), place: String::new(), host: [10, 0, 0, n].into(), addr: format!("socket://10.0.0.{n}:9100"), driverless: false };
+    r.app.printers.found = vec![old("LaserJet 4200", 1), old("Other", 2)];
+    for (n, name) in [(1, "LaserJet_4200"), (2, "Other")] {
+        r.app.push(Screen::Setting(Page::PrinterFind));
+        r.send(Msg::Use(format!("socket://10.0.0.{n}:9100")));
+        assert_eq!(r.app.printers.draft.name, name, "a suggestion makes way for the next");
+    }
+    assert!(r.app.printers.draft.err.as_deref().unwrap().contains("driver"));
+    r.type_text("s");
+    r.app.push(Screen::Setting(Page::PrinterFind));
+    r.send(Msg::Use("socket://10.0.0.1:9100".into()));
+    assert_eq!(r.app.printers.draft.name, "Others");
+    assert_eq!(r.app.printers.draft.addr, "socket://10.0.0.1:9100");
+}
+
+#[test]
+fn without_wifi_nothing_is_searched() {
+    let mut r = rig("off");
+    r.app.dispatch(&mut r.p, set(SMsg::Wifi(crate::settings::wifi::Msg::Disconnect))).unwrap();
+    r.open(Page::PrinterFind);
+    assert!(!r.app.printers.searching());
+    assert!(r.app.printers.find_err.as_deref().unwrap().starts_with("Wi-Fi is not connected"));
+    assert!(r.has(&m(Msg::Search)));
+}
+
+#[test]
+fn suggested_names_are_ones_the_system_takes() {
+    let taken = [Printer { name: "den".into(), ..Default::default() }];
+    for (called, want) in [("EPSON ET-2750 Series", "EPSON_ET-2750_Series"), ("Den", "Den_2"), ("Caf\u{e9} (2nd)", "Caf_2nd"), ("\u{6253}\u{5370}", "Printer"), ("--x", "x")] {
+        assert_eq!(suggest(called, &taken), want);
+        assert_eq!(name_error(&suggest(called, &taken)), None);
+    }
+    assert_eq!(name_error(&suggest(&"long name ".repeat(9), &[])), None);
+}
